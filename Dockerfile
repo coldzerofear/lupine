@@ -648,28 +648,9 @@ RUN chmod +x /opt/lupine/deploy/check_static_server.sh \
          /opt/lupine/build-static-server/lupine_driver_server \
          /opt/lupine/build-static-server/liblupine-server.so
 
-# Run-probe AT THE GLIBC FLOOR on a bare rockylinux8-minimal (glibc 2.28), which
-# is stricter than the final image's nvidia/cuda base: no libnghttp2, no
-# libstdc++, no CUDA env. main() validates LUPINE_PORT and exits before touching
-# the driver, so an invalid port is a complete load-and-run test -- a missing
-# dependency exits 127 from the loader, a working binary exits 1 from the
-# validation. The driver stub stands in for the injected libcuda. liblupine-
-# server.so (upstream #989) is not executable, so it only gets the dlopen half
-# of that test, via the same RTLD_NOW loadprobe the static client uses.
-FROM rockylinux:8-minimal AS server-static-runprobe
-
-COPY --from=server-static-build /opt/lupine/build-static-server/lupine_driver_server /probe/lupine_driver_server
-COPY --from=server-static-build /opt/lupine/build-static-server/liblupine-server.so /probe/liblupine-server.so
-COPY --from=server-static-build /usr/local/cuda/lib64/stubs/libcuda.so /probe/stubs/libcuda.so.1
-
-RUN LD_LIBRARY_PATH=/probe/stubs LUPINE_PORT=not-a-port /probe/lupine_driver_server; \
-    rc=$?; \
-    if [ "$rc" -ne 1 ]; then \
-      echo "FAIL: expected exit 1 from LUPINE_PORT validation, got $rc"; \
-      exit 1; \
-    fi; \
-    touch /probe/runprobe-passed
-
+# Load-probe helper for liblupine-server.so below, built here where gcc exists
+# (server-static-runprobe is a bare rockylinux8-minimal with none) and carried
+# across as a binary, exactly like the client-static-loadtest stage does.
 RUN printf '%s\n' \
       '#include <dlfcn.h>' \
       '#include <stdio.h>' \
@@ -683,8 +664,32 @@ RUN printf '%s\n' \
       '  }' \
       '  return 0;' \
       '}' > /tmp/loadprobe.c \
-    && gcc -o /probe/loadprobe /tmp/loadprobe.c -ldl \
-    && LD_LIBRARY_PATH=/probe/stubs /probe/loadprobe /probe/liblupine-server.so \
+    && gcc -o /opt/lupine/build-static-server/loadprobe /tmp/loadprobe.c -ldl
+
+# Run-probe AT THE GLIBC FLOOR on a bare rockylinux8-minimal (glibc 2.28), which
+# is stricter than the final image's nvidia/cuda base: no libnghttp2, no
+# libstdc++, no CUDA env. main() validates LUPINE_PORT and exits before touching
+# the driver, so an invalid port is a complete load-and-run test -- a missing
+# dependency exits 127 from the loader, a working binary exits 1 from the
+# validation. The driver stub stands in for the injected libcuda. liblupine-
+# server.so (upstream #989) is not executable, so it only gets the dlopen half
+# of that test, via the same RTLD_NOW loadprobe the static client uses.
+FROM rockylinux:8-minimal AS server-static-runprobe
+
+COPY --from=server-static-build /opt/lupine/build-static-server/lupine_driver_server /probe/lupine_driver_server
+COPY --from=server-static-build /opt/lupine/build-static-server/liblupine-server.so /probe/liblupine-server.so
+COPY --from=server-static-build /opt/lupine/build-static-server/loadprobe /probe/loadprobe
+COPY --from=server-static-build /usr/local/cuda/lib64/stubs/libcuda.so /probe/stubs/libcuda.so.1
+
+RUN LD_LIBRARY_PATH=/probe/stubs LUPINE_PORT=not-a-port /probe/lupine_driver_server; \
+    rc=$?; \
+    if [ "$rc" -ne 1 ]; then \
+      echo "FAIL: expected exit 1 from LUPINE_PORT validation, got $rc"; \
+      exit 1; \
+    fi; \
+    touch /probe/runprobe-passed
+
+RUN LD_LIBRARY_PATH=/probe/stubs /probe/loadprobe /probe/liblupine-server.so \
     && touch /probe/loadprobe-passed
 
 # Runtime base = NVIDIA's CUDA rockylinux8 (same glibc 2.28 floor as
