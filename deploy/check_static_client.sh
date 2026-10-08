@@ -93,7 +93,7 @@ check_exports() {
   local so="$1"
   local bad
   bad=$(nm -D --defined-only "$so" | awk '{print $3}' \
-        | grep -E '^(nghttp2_|SSL_|EVP_|CRYPTO_|BIO_|X509_|_ZSt|_ZNSt|LZ4_)' || true)
+        | grep -E '^(nghttp2_|SSL_|EVP_|CRYPTO_|BIO_|X509_|_ZSt|_ZNSt|ZSTD_)' || true)
   if [[ -n "$bad" ]]; then
     echo "[FAIL] $so leaks embedded dependency symbols into .dynsym:"
     echo "$bad" | head -10 | sed 's/^/         /'

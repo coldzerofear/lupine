@@ -25,56 +25,67 @@
 # interpose) and no TLS check (the server is plaintext by design -- front it
 # with a TLS proxy; only the client links OpenSSL).
 #
-# Usage: check_static_server.sh <lupine_driver_server> <max-glibc>
-#   e.g. check_static_server.sh build-static/lupine_driver_server 2.28
+# liblupine-server.so (upstream #989's embeddable server library) is built from
+# the same lupine_server_runtime object library as lupine_driver_server, so it
+# carries the identical guarantee and is checked the same way; it is simply
+# .so rather than an executable.
+#
+# Usage: check_static_server.sh <max-glibc> <artifact>...
+#   e.g. check_static_server.sh 2.28 build-static/lupine_driver_server \
+#          build-static/liblupine-server.so
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
-SERVER="${1:?usage: $0 <lupine_driver_server> <max-glibc>}"
-MAX_GLIBC="${2:?missing max glibc version (e.g. 2.28)}"
+MAX_GLIBC="${1:?usage: $0 <max-glibc> <artifact>...}"
+shift
+if [[ $# -eq 0 ]]; then
+  echo "usage: $0 <max-glibc> <artifact>..." >&2
+  exit 1
+fi
 
 fail=0
-
-test -f "$SERVER" || { echo "[FAIL] missing artifact: $SERVER"; exit 1; }
-test -x "$SERVER" || { echo "[FAIL] not executable: $SERVER"; exit 1; }
 
 # DT_NEEDED allowlist: the glibc family, the dynamic loader, and the driver
 # libraries the container runtime injects. libgcc_s and libstdc++ are
 # deliberately absent: -static-libgcc/-static-libstdc++ must have removed them.
 ALLOWED_RE='^(libc\.so|libm\.so|libpthread\.so|libdl\.so|librt\.so|ld-linux|linux-vdso|libcuda\.so|libnvidia-ml\.so)'
 
-needed=$(readelf -d "$SERVER" | awk '/NEEDED/{gsub(/[\[\]]/,"",$5); print $5}')
+for SERVER in "$@"; do
+  test -f "$SERVER" || { echo "[FAIL] missing artifact: $SERVER"; exit 1; }
 
-bad=$(echo "$needed" | grep -vE "${ALLOWED_RE}" || true)
-if [[ -n "$bad" ]]; then
-  echo "[FAIL] $SERVER has DT_NEEDED entries the minimal runtime image cannot satisfy:"
-  echo "$bad" | sed 's/^/         /'
-  fail=1
-else
-  echo "[ok] $SERVER DT_NEEDED confined to glibc + injected driver libraries"
-fi
+  needed=$(readelf -d "$SERVER" | awk '/NEEDED/{gsub(/[\[\]]/,"",$5); print $5}')
 
-if echo "$needed" | grep -qE '^libcuda\.so'; then
-  echo "[ok] $SERVER links the CUDA driver (injected at runtime)"
-else
-  echo "[FAIL] $SERVER does not link libcuda.so.1 -- CUDA::cuda_driver did not resolve"
-  fail=1
-fi
+  bad=$(echo "$needed" | grep -vE "${ALLOWED_RE}" || true)
+  if [[ -n "$bad" ]]; then
+    echo "[FAIL] $SERVER has DT_NEEDED entries the minimal runtime image cannot satisfy:"
+    echo "$bad" | sed 's/^/         /'
+    fail=1
+  else
+    echo "[ok] $SERVER DT_NEEDED confined to glibc + injected driver libraries"
+  fi
 
-# Highest GLIBC_x.y version referenced must not exceed the declared ceiling.
-max=$(readelf -V "$SERVER" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' \
-      | sort -uV | tail -1 | sed 's/GLIBC_//')
-if [[ -z "$max" ]]; then
-  echo "[FAIL] $SERVER: could not determine referenced glibc versions"
-  fail=1
-elif printf '%s\n%s\n' "$max" "$MAX_GLIBC" | sort -V | tail -1 | grep -qx "$MAX_GLIBC"; then
-  echo "[ok] $SERVER glibc ceiling $max <= $MAX_GLIBC"
-else
-  echo "[FAIL] $SERVER references GLIBC_$max > declared ceiling $MAX_GLIBC"
-  fail=1
-fi
+  if echo "$needed" | grep -qE '^libcuda\.so'; then
+    echo "[ok] $SERVER links the CUDA driver (injected at runtime)"
+  else
+    echo "[FAIL] $SERVER does not link libcuda.so.1 -- CUDA::cuda_driver did not resolve"
+    fail=1
+  fi
+
+  # Highest GLIBC_x.y version referenced must not exceed the declared ceiling.
+  max=$(readelf -V "$SERVER" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' \
+        | sort -uV | tail -1 | sed 's/GLIBC_//')
+  if [[ -z "$max" ]]; then
+    echo "[FAIL] $SERVER: could not determine referenced glibc versions"
+    fail=1
+  elif printf '%s\n%s\n' "$max" "$MAX_GLIBC" | sort -V | tail -1 | grep -qx "$MAX_GLIBC"; then
+    echo "[ok] $SERVER glibc ceiling $max <= $MAX_GLIBC"
+  else
+    echo "[FAIL] $SERVER references GLIBC_$max > declared ceiling $MAX_GLIBC"
+    fail=1
+  fi
+done
 
 if (( fail )); then
   echo "static server verification FAILED"

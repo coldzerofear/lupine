@@ -1,5 +1,6 @@
 #include "rpc.h"
 #include "lupine_log.h"
+#include "process_handoff.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -412,7 +413,6 @@ void rpc_conn_destroy(conn_t *conn) {
     return;
   }
   rpc_close_transport_socket(conn);
-  rpc_http2_destroy(conn);
   lupine_va_release(conn);
   conn->completed_async_sequences.clear();
   rpc_write_buffer_release(conn);
@@ -604,7 +604,7 @@ int rpc_dispatch(conn_t *conn, int parity) {
   int header[2] = {};
   for (;;) {
     int result = rpc_http2_read_stream(conn, stream_id, header, sizeof(header));
-    if (result != sizeof(header)) {
+    if (result != 0) {
       if (result != LUPINE_RPC_HTTP2_STREAM_END) {
         rpc_mark_connection_closed(conn);
       }
@@ -618,7 +618,7 @@ int rpc_dispatch(conn_t *conn, int parity) {
     uint64_t published = 0;
     if (header[1] != 0 ||
         rpc_http2_read_stream(conn, stream_id, &published, sizeof(published)) !=
-            sizeof(published) ||
+            0 ||
         rpc_async_sequence_wait(conn, published) < 0) {
       rpc_mark_connection_closed(conn);
       return -1;
@@ -647,8 +647,7 @@ int rpc_read_start(conn_t *conn, int write_id) {
   }
   int32_t stream_id = rpc_tls_io.response.stream_id;
   int header[2] = {};
-  if (rpc_http2_read_stream(conn, stream_id, header, sizeof(header)) !=
-          sizeof(header) ||
+  if (rpc_http2_read_stream(conn, stream_id, header, sizeof(header)) != 0 ||
       header[0] != write_id || header[1] != -1) {
     rpc_mark_connection_closed(conn);
     rpc_release_held_call_lock(conn);
@@ -659,31 +658,25 @@ int rpc_read_start(conn_t *conn, int write_id) {
   return 0;
 }
 
-static int rpc_read_into_context(conn_t *conn, void *data, size_t size,
-                                 int (*read)(conn_t *, void *, size_t)) {
-  void *destination = data;
-  bool host_allocation = false;
+void *rpc_host_allocation_alias(conn_t *conn, void *data, size_t size) {
   uintptr_t address = reinterpret_cast<uintptr_t>(data);
   if (conn->va_size != 0 && conn->w_offset != 0 &&
       lupine_va_contains(conn, address, size)) {
-    destination = reinterpret_cast<void *>(address + conn->w_offset);
-    host_allocation = true;
-  } else if (conn->va_size == 0 && conn->w_offset != 0) {
+    return reinterpret_cast<void *>(address + conn->w_offset);
+  }
+  if (conn->va_size == 0 && conn->w_offset != 0) {
     uintptr_t read_base =
         LUPINE_HOST_ALLOCATION_SERVER_BASE + LUPINE_HOST_ALLOCATION_R_OFFSET;
     if (address >= read_base && size <= LUPINE_HOST_ALLOCATION_WINDOW_SIZE &&
         address - read_base <= LUPINE_HOST_ALLOCATION_WINDOW_SIZE - size) {
       uintptr_t server_address = address - LUPINE_HOST_ALLOCATION_R_OFFSET;
-      destination = reinterpret_cast<void *>(server_address + conn->w_offset);
-      host_allocation = true;
+      return reinterpret_cast<void *>(server_address + conn->w_offset);
     }
   }
-  int result = read(conn, destination, size);
-  if (result < 0 || !host_allocation) {
-    return result;
-  }
+  return nullptr;
+}
 
-  size_t written = static_cast<size_t>(result);
+int rpc_note_host_allocation_write(conn_t *conn, void *data, size_t written) {
   if (pthread_mutex_lock(&conn->write_mutex) != 0) {
     return -1;
   }
@@ -709,10 +702,12 @@ static int rpc_read_into_context(conn_t *conn, void *data, size_t size,
     return -1;
   }
   if (written != 0) {
-    long configured_page_size = sysconf(_SC_PAGESIZE);
-    uintptr_t page_size = configured_page_size > 0
-                              ? static_cast<uintptr_t>(configured_page_size)
-                              : static_cast<uintptr_t>(4096);
+    static const uintptr_t page_size = []() {
+      long configured_page_size = sysconf(_SC_PAGESIZE);
+      return configured_page_size > 0
+                 ? static_cast<uintptr_t>(configured_page_size)
+                 : static_cast<uintptr_t>(4096);
+    }();
     uintptr_t page_start = start & ~(page_size - 1);
     uintptr_t page_end = (start + written + page_size - 1) & ~(page_size - 1);
     auto protected_range =
@@ -726,7 +721,7 @@ static int rpc_read_into_context(conn_t *conn, void *data, size_t size,
       return -1;
     }
   }
-  return result;
+  return 0;
 }
 
 static int rpc_read_http2(conn_t *conn, void *data, size_t size) {
@@ -736,7 +731,12 @@ static int rpc_read_http2(conn_t *conn, void *data, size_t size) {
 }
 
 int rpc_read(conn_t *conn, void *data, size_t size) {
-  return rpc_read_into_context(conn, data, size, rpc_read_http2);
+  void *alias = rpc_host_allocation_alias(conn, data, size);
+  int result = rpc_read_http2(conn, alias != nullptr ? alias : data, size);
+  if (result < 0 || alias == nullptr) {
+    return result;
+  }
+  return rpc_note_host_allocation_write(conn, data, size) < 0 ? -1 : 0;
 }
 
 int rpc_read_pitched(conn_t *conn, void *data, size_t width, size_t rows,
@@ -782,9 +782,6 @@ int rpc_read_end(conn_t *conn) {
     return read_id;
   }
   rpc_release_held_call_lock(conn);
-  if (conn != nullptr && !conn->closed) {
-    return -1;
-  }
   return -1;
 }
 
@@ -898,7 +895,9 @@ int rpc_write_start_request(conn_t *conn, const int op) {
   if (call_lock_result != 0) {
     return -1;
   }
-  if (conn->closed) {
+  bool callback = request_nested_in_response ||
+                  (rpc_tls_io.read_conn == conn && rpc_tls_io.read.op != -1);
+  if (lupine_handoff_request_begin(conn, op, callback) < 0 || conn->closed) {
     pthread_mutex_unlock(&conn->call_mutex);
     return -1;
   }

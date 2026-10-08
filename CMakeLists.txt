@@ -309,17 +309,20 @@ function(lupine_scaled_timeout out base)
     set(${out} ${scaled} PARENT_SCOPE)
 endfunction()
 
-# Vendored LZ4 keeps the neutral core independent of host package versions.
-add_library(lupine_lz4 STATIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lib/lz4.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lib/lz4frame.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lib/lz4hc.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lib/xxhash.c)
-set_target_properties(lupine_lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(lupine_lz4 PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lib)
+# Pin the codec implementation on every supported client/server platform.
+file(GLOB LUPINE_ZSTD_SOURCES CONFIGURE_DEPENDS
+    third_party/zstd/lib/common/*.c
+    third_party/zstd/lib/compress/*.c
+    third_party/zstd/lib/decompress/*.c)
+add_library(lupine_zstd STATIC ${LUPINE_ZSTD_SOURCES})
+set_target_properties(lupine_zstd PROPERTIES
+    POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_include_directories(lupine_zstd PUBLIC third_party/zstd/lib)
+target_compile_definitions(lupine_zstd PRIVATE
+    ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0
+    ZSTDLIB_VISIBLE= ZSTDERRORLIB_VISIBLE=)
 if(NOT MSVC AND NOT CMAKE_BUILD_TYPE)
-    target_compile_options(lupine_lz4 PRIVATE -O2)
+    target_compile_options(lupine_zstd PRIVATE -O2)
 endif()
 
 # Accelerator-neutral wire protocol, HTTP/2, compression, and platform IPC.
@@ -335,7 +338,7 @@ target_include_directories(lupine_rpc_core
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     PRIVATE ${NGHTTP2_INCLUDE_DIR})
 target_link_libraries(lupine_rpc_core PUBLIC
-    Threads::Threads ${NGHTTP2_LIBRARY} lupine_lz4)
+    Threads::Threads ${NGHTTP2_LIBRARY} lupine_zstd)
 if(LUPINE_MANYLINUX)
     add_dependencies(lupine_rpc_core lupine_manylinux_openssl_external)
 endif()
@@ -406,6 +409,8 @@ if(LUPINE_BUILD_CUDA)
         lupine_client_transport lupine_cuda_checkpoint lupine_ipc
         ${CMAKE_DL_LIBS})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(lupine_cuda_client PRIVATE
+            device_ioctl_client.cpp device_ioctl_proxy.cpp device_ioctl_preload.cpp)
         # shm_open/shm_unlink live in librt before glibc 2.34.
         target_link_libraries(lupine_cuda_client PRIVATE rt)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
@@ -633,6 +638,10 @@ if(LUPINE_BUILD_SERVER)
             ${CUDAToolkit_INCLUDE_DIRS})
         target_compile_definitions(lupine_cuda_server PRIVATE
             LUPINE_RPC_SERVER)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_sources(lupine_cuda_server PRIVATE
+                device_ioctl_server.cpp)
+        endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LUPINE_BUILD_NVML)
             target_compile_definitions(lupine_cuda_server PRIVATE
                 LUPINE_MONITORING_ENABLED)
@@ -681,23 +690,23 @@ if(LUPINE_BUILD_SERVER)
         target_link_libraries(lupine_hip_server PRIVATE lupine_server_core)
     endif()
 
-    add_executable(lupine_driver_server
+    add_library(lupine_server_runtime OBJECT
         ${CMAKE_CURRENT_SOURCE_DIR}/server.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/registry.cpp)
+    lupine_internal_target(lupine_server_runtime)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LUPINE_BUILD_CUDA AND
        LUPINE_BUILD_NVML)
-        target_sources(lupine_driver_server PRIVATE
+        target_sources(lupine_server_runtime PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/monitor_server.cpp)
-        target_compile_definitions(lupine_driver_server PRIVATE
+        target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_MONITORING_ENABLED)
     endif()
-    target_include_directories(lupine_driver_server PRIVATE
+    target_include_directories(lupine_server_runtime PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen
         ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_libraries(lupine_driver_server PRIVATE
+    target_link_libraries(lupine_server_runtime PRIVATE
         lupine_server_core lupine_ipc ${CMAKE_DL_LIBS})
-    target_link_options(lupine_driver_server PRIVATE ${LUPINE_STATIC_RUNTIME_LINK_OPTIONS})
     if(LUPINE_CLIENT_BUNDLE_INPUT)
         if(NOT IS_DIRECTORY "${LUPINE_CLIENT_BUNDLE_INPUT}")
             message(FATAL_ERROR
@@ -747,7 +756,7 @@ if(LUPINE_BUILD_SERVER)
                         ${inputs}
                 COMMENT "Embedding ${tag} client bundle"
                 VERBATIM)
-            target_sources(lupine_driver_server PRIVATE ${source})
+            target_sources(lupine_server_runtime PRIVATE ${source})
         endfunction()
 
         lupine_embed_client_bundle(linux-x86_64 "linux/amd64"
@@ -761,42 +770,67 @@ if(LUPINE_BUILD_SERVER)
             nvcuda.dll nvml.dll)
         lupine_embed_client_bundle(win-arm64 "windows/arm64"
             nvcuda.dll nvml.dll)
-        target_compile_definitions(lupine_driver_server PRIVATE
+        target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_EMBED_CLIENT_BUNDLES)
         message(STATUS
             "Embedding server client bundles from: ${LUPINE_CLIENT_BUNDLE_INPUT}")
     endif()
     if(LUPINE_BUILD_CUDA)
-        target_compile_definitions(lupine_driver_server PRIVATE
+        target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_CUDA_BACKEND
             LUPINE_RPC_SERVER
             LUPINE_BACKEND_VERSION="${CUDAToolkit_VERSION}")
-        target_link_libraries(lupine_driver_server PRIVATE lupine_cuda_server)
+        target_link_libraries(lupine_server_runtime PRIVATE lupine_cuda_server)
         if(LUPINE_BUILD_NCCL)
-            target_compile_definitions(lupine_driver_server PRIVATE
+            target_compile_definitions(lupine_server_runtime PRIVATE
                 LUPINE_BUILD_NCCL_BACKEND NCCL_OS_LINUX)
-            target_include_directories(lupine_driver_server PRIVATE
+            target_include_directories(lupine_server_runtime PRIVATE
                 ${LUPINE_NCCL_INCLUDE_DIR})
-            target_link_libraries(lupine_driver_server PRIVATE
+            target_link_libraries(lupine_server_runtime PRIVATE
                 lupine_nccl_server)
         endif()
     endif()
     if(LUPINE_BUILD_NVML)
-        target_compile_definitions(lupine_driver_server PRIVATE
+        target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_NVML_BACKEND)
-        target_link_libraries(lupine_driver_server PRIVATE lupine_nvml_server)
+        target_link_libraries(lupine_server_runtime PRIVATE lupine_nvml_server)
     endif()
     if(LUPINE_BUILD_HIP)
-        target_compile_definitions(lupine_driver_server PRIVATE
+        target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_HIP_BACKEND)
-        target_link_libraries(lupine_driver_server PRIVATE lupine_hip_server)
+        target_link_libraries(lupine_server_runtime PRIVATE lupine_hip_server)
     endif()
+    add_executable(lupine_driver_server ${CMAKE_CURRENT_SOURCE_DIR}/server_main.cpp)
+    target_link_libraries(lupine_driver_server PRIVATE lupine_server_runtime)
+    target_link_options(lupine_driver_server PRIVATE ${LUPINE_STATIC_RUNTIME_LINK_OPTIONS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_library(lupine_server SHARED)
+        target_link_libraries(lupine_server PRIVATE lupine_server_runtime)
+        target_link_options(lupine_server PRIVATE ${LUPINE_STATIC_RUNTIME_LINK_OPTIONS})
+        set_target_properties(lupine_server PROPERTIES OUTPUT_NAME lupine-server)
+        add_dependencies(lupine_driver_server lupine_server)
+    endif()
+
 endif()
 
 # Tests that build wherever the project does. The Linux-only block below leans
 # on socketpair(), MAP_FIXED_NOREPLACE and memfd_create(); anything free of
 # those belongs here instead, so it covers every platform the client ships for.
 if(BUILD_TESTING)
+    add_executable(fatbin_filter_test fatbin_filter_test.cpp)
+    lupine_apply_sanitizer(fatbin_filter_test)
+    add_test(NAME fatbin_filter_test COMMAND fatbin_filter_test)
+
+    if(LUPINE_BUILD_CUDA)
+        add_executable(deviceptr_allocations_test
+            ${CMAKE_CURRENT_SOURCE_DIR}/deviceptr_allocations_test.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/cache.cpp)
+        target_include_directories(deviceptr_allocations_test PRIVATE
+            ${CUDAToolkit_INCLUDE_DIRS})
+        lupine_apply_sanitizer(deviceptr_allocations_test)
+        add_test(NAME deviceptr_allocations_test COMMAND deviceptr_allocations_test)
+    endif()
+
     add_executable(transport_test
         ${CMAKE_CURRENT_SOURCE_DIR}/transport_test.cpp)
     target_link_libraries(transport_test PRIVATE lupine_rpc_core)
@@ -856,8 +890,21 @@ endif()
 # mappings with MAP_FIXED_NOREPLACE and back them with memfd_create(), none of
 # which macOS has. Portable tests belong in the block above.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(device_ioctl_proxy_test device_ioctl_proxy_test.cpp
+        device_ioctl_proxy.cpp device_ioctl_preload.cpp)
+    target_link_libraries(device_ioctl_proxy_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    lupine_apply_sanitizer(device_ioctl_proxy_test)
+    add_test(NAME device_ioctl_proxy_test COMMAND device_ioctl_proxy_test)
 
     if(LUPINE_BUILD_CUDA)
+        add_executable(device_ioctl_rpc_test device_ioctl_rpc_test.cpp
+            device_ioctl_client.cpp device_ioctl_proxy.cpp
+            device_ioctl_server.cpp)
+        target_include_directories(device_ioctl_rpc_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(device_ioctl_rpc_test PRIVATE lupine_rpc_core)
+        lupine_apply_sanitizer(device_ioctl_rpc_test)
+        add_test(NAME device_ioctl_rpc_test COMMAND device_ioctl_rpc_test)
+        set_tests_properties(device_ioctl_rpc_test PROPERTIES TIMEOUT 15)
         add_executable(events_test
             ${CMAKE_CURRENT_SOURCE_DIR}/events.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/events_test.cpp)
@@ -908,6 +955,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 ${CMAKE_CURRENT_BINARY_DIR}/missing-liblupinecr.so missing)
     set_tests_properties(server_checkpoint_missing_provider_test PROPERTIES
         TIMEOUT ${sckpt_timeout})
+
+    if(TARGET lupine_server)
+        add_test(NAME server_library_test COMMAND python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_server_library.py
+            $<TARGET_FILE:lupine_server>)
+        set_tests_properties(server_library_test PROPERTIES
+            TIMEOUT 10 SKIP_RETURN_CODE 77)
+    endif()
 
     if(TARGET lupine_driver_server AND LUPINE_BUILD_CUDA)
         add_executable(server_sigterm_test

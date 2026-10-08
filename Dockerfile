@@ -253,6 +253,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* /tmp/*.deb
 
 COPY --from=server-build /opt/lupine/build/lupine_driver_server /opt/lupine/bin/lupine_driver_server
+COPY --from=server-build /opt/lupine/build/liblupine-server.so /opt/lupine/lib/liblupine-server.so
+COPY server_api.h checkpoint_provider.h /opt/lupine/include/
 
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/compat:/usr/local/cuda/lib64:/opt/rocm/lib
 ENV LUPINE_PORT=14833
@@ -642,19 +644,22 @@ RUN set -eux; \
       --target lupine_driver_server
 
 RUN chmod +x /opt/lupine/deploy/check_static_server.sh \
-    && /opt/lupine/deploy/check_static_server.sh \
+    && /opt/lupine/deploy/check_static_server.sh "${MAX_GLIBC}" \
          /opt/lupine/build-static-server/lupine_driver_server \
-         "${MAX_GLIBC}"
+         /opt/lupine/build-static-server/liblupine-server.so
 
 # Run-probe AT THE GLIBC FLOOR on a bare rockylinux8-minimal (glibc 2.28), which
 # is stricter than the final image's nvidia/cuda base: no libnghttp2, no
 # libstdc++, no CUDA env. main() validates LUPINE_PORT and exits before touching
 # the driver, so an invalid port is a complete load-and-run test -- a missing
 # dependency exits 127 from the loader, a working binary exits 1 from the
-# validation. The driver stub stands in for the injected libcuda.
+# validation. The driver stub stands in for the injected libcuda. liblupine-
+# server.so (upstream #989) is not executable, so it only gets the dlopen half
+# of that test, via the same RTLD_NOW loadprobe the static client uses.
 FROM rockylinux:8-minimal AS server-static-runprobe
 
 COPY --from=server-static-build /opt/lupine/build-static-server/lupine_driver_server /probe/lupine_driver_server
+COPY --from=server-static-build /opt/lupine/build-static-server/liblupine-server.so /probe/liblupine-server.so
 COPY --from=server-static-build /usr/local/cuda/lib64/stubs/libcuda.so /probe/stubs/libcuda.so.1
 
 RUN LD_LIBRARY_PATH=/probe/stubs LUPINE_PORT=not-a-port /probe/lupine_driver_server; \
@@ -664,6 +669,23 @@ RUN LD_LIBRARY_PATH=/probe/stubs LUPINE_PORT=not-a-port /probe/lupine_driver_ser
       exit 1; \
     fi; \
     touch /probe/runprobe-passed
+
+RUN printf '%s\n' \
+      '#include <dlfcn.h>' \
+      '#include <stdio.h>' \
+      'int main(int argc, char **argv) {' \
+      '  for (int i = 1; i < argc; i++) {' \
+      '    if (!dlopen(argv[i], RTLD_NOW | RTLD_LOCAL)) {' \
+      '      fprintf(stderr, "FAIL %s: %s\n", argv[i], dlerror());' \
+      '      return 1;' \
+      '    }' \
+      '    printf("ok %s\n", argv[i]);' \
+      '  }' \
+      '  return 0;' \
+      '}' > /tmp/loadprobe.c \
+    && gcc -o /probe/loadprobe /tmp/loadprobe.c -ldl \
+    && LD_LIBRARY_PATH=/probe/stubs /probe/loadprobe /probe/liblupine-server.so \
+    && touch /probe/loadprobe-passed
 
 # Runtime base = NVIDIA's CUDA rockylinux8 (same glibc 2.28 floor as
 # rockylinux8-minimal, so the binary's ceiling still holds), NOT the minimal
@@ -686,10 +708,13 @@ LABEL org.opencontainers.image.version="${CUDA_VERSION}-static"
 LABEL io.lupine.cuda-version="${CUDA_VERSION}"
 LABEL io.lupine.min-glibc="${MAX_GLIBC}"
 
-# The run-probe produces no artifact we ship; copying its marker makes it a hard
-# build dependency so the probe cannot be skipped by stage pruning.
+# The run-probes produce no artifact we ship; copying their markers makes them
+# hard build dependencies so neither probe can be skipped by stage pruning.
 COPY --from=server-static-runprobe /probe/runprobe-passed /opt/lupine/.runprobe-passed
+COPY --from=server-static-runprobe /probe/loadprobe-passed /opt/lupine/.loadprobe-passed
 COPY --from=server-static-build /opt/lupine/build-static-server/lupine_driver_server /opt/lupine/bin/lupine_driver_server
+COPY --from=server-static-build /opt/lupine/build-static-server/liblupine-server.so /opt/lupine/lib/liblupine-server.so
+COPY server_api.h checkpoint_provider.h /opt/lupine/include/
 
 # The NCCL server component dlopens the real libnccl, which ships outside the
 # toolkit: install just its runtime .so (no headers/static libs, unlike the

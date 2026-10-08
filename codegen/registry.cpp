@@ -17,7 +17,6 @@
   HANDLER(RPC_cuDevicePrimaryCtxReset_v2, handle_cuDevicePrimaryCtxReset_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxCreate_v2, handle_cuCtxCreate_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxDestroy_v2, handle_cuCtxDestroy_v2, rpc_backend::cuda) \
-  HANDLER(RPC_cuCtxSynchronize, handle_cuCtxSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxAttach, handle_cuCtxAttach, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxDetach, handle_cuCtxDetach, rpc_backend::cuda) \
   HANDLER(RPC_cuModuleLoad, handle_cuModuleLoad, rpc_backend::cuda) \
@@ -46,6 +45,7 @@
   HANDLER(RPC_cuMemcpy3DPeer, handle_cuMemcpy3DPeer, rpc_backend::cuda) \
   HANDLER(RPC_cuMemcpyHtoDAsync_v2, handle_cuMemcpyHtoDAsync_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuMemcpyDtoHAsync_v2, handle_cuMemcpyDtoHAsync_v2, rpc_backend::cuda) \
+  HANDLER(RPC_cuMemcpyAtoHAsync_v2, handle_cuMemcpyAtoHAsync_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuMemcpy2DAsync_v2, handle_cuMemcpy2DAsync_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuMemcpy3DAsync_v2, handle_cuMemcpy3DAsync_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuMemcpy3DPeerAsync, handle_cuMemcpy3DPeerAsync, rpc_backend::cuda) \
@@ -63,11 +63,9 @@
   HANDLER(RPC_cuStreamAddCallback, handle_cuStreamAddCallback, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamBeginCapture_v2, handle_cuStreamBeginCapture, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamEndCapture, handle_cuStreamEndCapture, rpc_backend::cuda) \
-  HANDLER(RPC_cuStreamSynchronize, handle_cuStreamSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuEventRecord, handle_cuEventRecord, rpc_backend::cuda) \
   HANDLER(RPC_cuEventRecordWithFlags, handle_cuEventRecordWithFlags, rpc_backend::cuda) \
   HANDLER(RPC_cuEventQuery, handle_cuEventQuery, rpc_backend::cuda) \
-  HANDLER(RPC_cuEventSynchronize, handle_cuEventSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuEventDestroy_v2, handle_cuEventDestroy_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuLaunchKernel, handle_cuLaunchKernel, rpc_backend::cuda) \
   HANDLER(RPC_cuLaunchKernelEx, handle_cuLaunchKernelEx, rpc_backend::cuda) \
@@ -100,8 +98,8 @@
   HANDLER(LUPINE_RPC_lupineFunctionAttributeSnapshot, handle_lupineFunctionAttributeSnapshot, rpc_backend::cuda) \
   HANDLER(LUPINE_RPC_cuGraphConditionalHandleCreate, handle_cuGraphConditionalHandleCreate, rpc_backend::cuda) \
   HANDLER(RPC_cuGraphAddNode_v2, handle_cuGraphAddNode, rpc_backend::cuda) \
-  HANDLER(LUPINE_RPC_lupineEventQueryBatch, handle_lupineEventQueryBatch, rpc_backend::cuda) \
   HANDLER(LUPINE_RPC_lupineStreamPoolInit, handle_lupineStreamPoolInit, rpc_backend::cuda) \
+  HANDLER(LUPINE_RPC_lupineEventCreateBatch, handle_lupineEventCreateBatch, rpc_backend::cuda) \
   HANDLER(LUPINE_RPC_lupineLibraryLoadBatch, handle_lupineLibraryLoadBatch, rpc_backend::cuda) \
   HANDLER(LUPINE_RPC_cuStreamBeginCaptureToGraph, handle_cuStreamBeginCaptureToGraph, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamUpdateCaptureDependencies_v2, handle_cuStreamUpdateCaptureDependencies, rpc_backend::cuda) \
@@ -139,6 +137,7 @@
   HANDLER(RPC_cuCtxGetDevice, handle_cuCtxGetDevice, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxGetFlags, handle_cuCtxGetFlags, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxGetId, handle_cuCtxGetId, rpc_backend::cuda) \
+  HANDLER(RPC_cuCtxSynchronize, handle_cuCtxSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxSetLimit, handle_cuCtxSetLimit, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxGetLimit, handle_cuCtxGetLimit, rpc_backend::cuda) \
   HANDLER(RPC_cuCtxGetCacheConfig, handle_cuCtxGetCacheConfig, rpc_backend::cuda) \
@@ -154,7 +153,6 @@
   HANDLER(RPC_cuModuleGetFunction, handle_cuModuleGetFunction, rpc_backend::cuda) \
   HANDLER(RPC_cuModuleGetTexRef, handle_cuModuleGetTexRef, rpc_backend::cuda) \
   HANDLER(RPC_cuModuleGetSurfRef, handle_cuModuleGetSurfRef, rpc_backend::cuda) \
-  HANDLER(RPC_cuLibraryLoadFromFile, handle_cuLibraryLoadFromFile, rpc_backend::cuda) \
   HANDLER(RPC_cuLibraryGetKernel, handle_cuLibraryGetKernel, rpc_backend::cuda) \
   HANDLER(RPC_cuKernelGetFunction, handle_cuKernelGetFunction, rpc_backend::cuda) \
   HANDLER(RPC_cuKernelGetLibrary, handle_cuKernelGetLibrary, rpc_backend::cuda) \
@@ -212,6 +210,7 @@
   HANDLER(RPC_cuMipmappedArrayCreate, handle_cuMipmappedArrayCreate, rpc_backend::cuda) \
   HANDLER(RPC_cuMipmappedArrayGetLevel, handle_cuMipmappedArrayGetLevel, rpc_backend::cuda) \
   HANDLER(RPC_cuMipmappedArrayDestroy, handle_cuMipmappedArrayDestroy, rpc_backend::cuda) \
+  HANDLER(RPC_cuMemGetHandleForAddressRange, handle_cuMemGetHandleForAddressRange, rpc_backend::cuda) \
   HANDLER(RPC_cuMemAddressReserve, handle_cuMemAddressReserve, rpc_backend::cuda) \
   HANDLER(RPC_cuMemAddressFree, handle_cuMemAddressFree, rpc_backend::cuda) \
   HANDLER(RPC_cuMemCreate, handle_cuMemCreate, rpc_backend::cuda) \
@@ -246,11 +245,13 @@
   HANDLER(RPC_cuStreamIsCapturing, handle_cuStreamIsCapturing, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamAttachMemAsync, handle_cuStreamAttachMemAsync, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamQuery, handle_cuStreamQuery, rpc_backend::cuda) \
+  HANDLER(RPC_cuStreamSynchronize, handle_cuStreamSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamDestroy_v2, handle_cuStreamDestroy_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamCopyAttributes, handle_cuStreamCopyAttributes, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamGetAttribute, handle_cuStreamGetAttribute, rpc_backend::cuda) \
   HANDLER(RPC_cuStreamSetAttribute, handle_cuStreamSetAttribute, rpc_backend::cuda) \
   HANDLER(RPC_cuEventCreate, handle_cuEventCreate, rpc_backend::cuda) \
+  HANDLER(RPC_cuEventSynchronize, handle_cuEventSynchronize, rpc_backend::cuda) \
   HANDLER(RPC_cuEventElapsedTime_v2, handle_cuEventElapsedTime_v2, rpc_backend::cuda) \
   HANDLER(RPC_cuImportExternalMemory, handle_cuImportExternalMemory, rpc_backend::cuda) \
   HANDLER(RPC_cuExternalMemoryGetMappedBuffer, handle_cuExternalMemoryGetMappedBuffer, rpc_backend::cuda) \
@@ -276,10 +277,10 @@
   HANDLER(RPC_cuParamSetSize, handle_cuParamSetSize, rpc_backend::cuda) \
   HANDLER(RPC_cuParamSeti, handle_cuParamSeti, rpc_backend::cuda) \
   HANDLER(RPC_cuParamSetf, handle_cuParamSetf, rpc_backend::cuda) \
+  HANDLER(RPC_cuParamSetv, handle_cuParamSetv, rpc_backend::cuda) \
   HANDLER(RPC_cuLaunch, handle_cuLaunch, rpc_backend::cuda) \
   HANDLER(RPC_cuLaunchGrid, handle_cuLaunchGrid, rpc_backend::cuda) \
   HANDLER(RPC_cuLaunchGridAsync, handle_cuLaunchGridAsync, rpc_backend::cuda) \
-  HANDLER(RPC_cuLaunchCooperativeKernelMultiDevice, handle_cuLaunchCooperativeKernelMultiDevice, rpc_backend::cuda) \
   HANDLER(RPC_cuParamSetTexRef, handle_cuParamSetTexRef, rpc_backend::cuda) \
   HANDLER(RPC_cuFuncSetSharedMemConfig, handle_cuFuncSetSharedMemConfig, rpc_backend::cuda) \
   HANDLER(RPC_cuGraphCreate, handle_cuGraphCreate, rpc_backend::cuda) \
@@ -761,13 +762,13 @@
   int handler(conn_t *conn);
 #ifdef LUPINE_BUILD_CUDA_BACKEND
 LUPINE_CUDA_RPC_HANDLERS(LUPINE_DECLARE_HANDLER)
-#if CUDA_VERSION >= 13000
-LUPINE_DECLARE_HANDLER(RPC_cuCtxSynchronize_v2, handle_cuCtxSynchronize_v2,
-                       rpc_backend::cuda)
-#endif
 #if CUDA_VERSION >= 12000
 LUPINE_DECLARE_HANDLER(RPC_cuTensorMapEncodeTiled,
                        handle_cuTensorMapEncodeTiled, rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 12000
+LUPINE_DECLARE_HANDLER(RPC_cuTensorMapEncodeIm2col,
+                       handle_cuTensorMapEncodeIm2col, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12090
 LUPINE_DECLARE_HANDLER(RPC_cuLogsRegisterCallback,
@@ -777,8 +778,24 @@ LUPINE_DECLARE_HANDLER(RPC_cuLogsRegisterCallback,
 LUPINE_DECLARE_HANDLER(RPC_cuLogsUnregisterCallback,
                        handle_cuLogsUnregisterCallback, rpc_backend::cuda)
 #endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineDeviceOpen, handle_lupineDeviceOpen,
+                       rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineDeviceClose, handle_lupineDeviceClose,
+                       rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineDeviceIoctl, handle_lupineDeviceIoctl,
+                       rpc_backend::cuda)
+#endif
 #if CUDA_VERSION >= 13000
 LUPINE_DECLARE_HANDLER(RPC_cuCtxGetDevice_v2, handle_cuCtxGetDevice_v2,
+                       rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 13000
+LUPINE_DECLARE_HANDLER(RPC_cuCtxSynchronize_v2, handle_cuCtxSynchronize_v2,
                        rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12050
@@ -823,6 +840,10 @@ LUPINE_DECLARE_HANDLER(RPC_cuGraphNodeSetParams, handle_cuGraphNodeSetParams,
 #if CUDA_VERSION >= 12020
 LUPINE_DECLARE_HANDLER(RPC_cuGraphExecNodeSetParams,
                        handle_cuGraphExecNodeSetParams, rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 12000
+LUPINE_DECLARE_HANDLER(RPC_cuTensorMapReplaceAddress,
+                       handle_cuTensorMapReplaceAddress, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12010
 LUPINE_DECLARE_HANDLER(RPC_cuCoredumpGetAttributeGlobal,
@@ -1112,11 +1133,11 @@ const rpc_handler_registry &lupine_rpc_handlers() {
   static const rpc_handler_registry handlers = {
 #ifdef LUPINE_BUILD_CUDA_BACKEND
       LUPINE_CUDA_RPC_HANDLERS(LUPINE_REGISTER_HANDLER)
-#if CUDA_VERSION >= 13000
-      LUPINE_REGISTER_HANDLER(RPC_cuCtxSynchronize_v2, handle_cuCtxSynchronize_v2, rpc_backend::cuda)
-#endif
 #if CUDA_VERSION >= 12000
       LUPINE_REGISTER_HANDLER(RPC_cuTensorMapEncodeTiled, handle_cuTensorMapEncodeTiled, rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 12000
+      LUPINE_REGISTER_HANDLER(RPC_cuTensorMapEncodeIm2col, handle_cuTensorMapEncodeIm2col, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12090
       LUPINE_REGISTER_HANDLER(RPC_cuLogsRegisterCallback, handle_cuLogsRegisterCallback, rpc_backend::cuda)
@@ -1124,8 +1145,20 @@ const rpc_handler_registry &lupine_rpc_handlers() {
 #if CUDA_VERSION >= 12090
       LUPINE_REGISTER_HANDLER(RPC_cuLogsUnregisterCallback, handle_cuLogsUnregisterCallback, rpc_backend::cuda)
 #endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineDeviceOpen, handle_lupineDeviceOpen, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineDeviceClose, handle_lupineDeviceClose, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineDeviceIoctl, handle_lupineDeviceIoctl, rpc_backend::cuda)
+#endif
 #if CUDA_VERSION >= 13000
       LUPINE_REGISTER_HANDLER(RPC_cuCtxGetDevice_v2, handle_cuCtxGetDevice_v2, rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 13000
+      LUPINE_REGISTER_HANDLER(RPC_cuCtxSynchronize_v2, handle_cuCtxSynchronize_v2, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12050
       LUPINE_REGISTER_HANDLER(RPC_cuCtxRecordEvent, handle_cuCtxRecordEvent, rpc_backend::cuda)
@@ -1159,6 +1192,9 @@ const rpc_handler_registry &lupine_rpc_handlers() {
 #endif
 #if CUDA_VERSION >= 12020
       LUPINE_REGISTER_HANDLER(RPC_cuGraphExecNodeSetParams, handle_cuGraphExecNodeSetParams, rpc_backend::cuda)
+#endif
+#if CUDA_VERSION >= 12000
+      LUPINE_REGISTER_HANDLER(RPC_cuTensorMapReplaceAddress, handle_cuTensorMapReplaceAddress, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 12010
       LUPINE_REGISTER_HANDLER(RPC_cuCoredumpGetAttributeGlobal, handle_cuCoredumpGetAttributeGlobal, rpc_backend::cuda)

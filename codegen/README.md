@@ -11,7 +11,10 @@ Specifically, the order of `@param` annotations indicates the order in which the
 available are `NULL_TERMINATED` (to indicate that this is a null-terminated string), or `LENGTH:<param>` and
 `SIZE:<value>` to specify the size (aka width) of the parameter. If `LENGTH:<param>` is specified, `<param>` must
 be placed in front of the parameter referencing it, otherwise the generated code will not compile.
-`NULLABLE` marks a pointer that may be null. It composes with `LENGTH` on a
+`NULLABLE` marks a pointer that may be null. Alone, it is one optional value
+led on the wire by a presence byte; an out-value also travels in with the
+caller's contents, so a call that fails without writing it leaves the
+caller's variable as it was. It composes with `LENGTH` on a
 `RECV_ONLY` pointer to declare an optional out-array, and on a `SEND_ONLY`
 pointer to declare an optional in-array the caller may leave null
 (`ncclCommInitAll`'s `devlist`), which leads with a presence byte on the wire. A pointer count marked
@@ -76,6 +79,15 @@ Inverse CUDA device lookups use `@routingkey ALL <output>`. The generated
 client tries each local and remote route, then translates the successful
 route-local device back to its virtual client ordinal before returning it.
 
+`@deeparray <param> <array-member> <count-member>` copies an embedded array
+along with its struct. SEND_RECV returns the struct's scalar fields and preserves
+the caller's input array pointer and contents. RECV_ONLY provides client-owned
+array storage owned by the graph node already identified by routing metadata.
+All graph-node parameter getters share this storage, which remains valid until
+the node's parameters change or the node is destroyed. Graph destruction
+collects node handles only when cached arrays exist, then releases their storage
+after CUDA successfully destroys the graph.
+
 `@disabled client` leaves server/RPC generation enabled while requiring a
 manual client implementation with the original API name. These manual symbols
 remain part of the generated client function map.
@@ -107,6 +119,8 @@ routes through the client-side cross-server copy helper.
 `@graphexecnode <graph-exec> <node>` translates an original graph node to the
 private graph clone associated with an executable before the generated server
 handler calls CUDA.
+`@graphexecupdate <graph-exec> <graph>` moves an executable's server-side graph
+resources to the update graph's after CUDA reports success.
 
 Functions that need custom client-side code around the generated call may be
 written as definitions instead of declarations. The body must contain one
@@ -135,9 +149,11 @@ Client-dirty mapped pages are flushed centrally before each CUDA RPC request.
 `@routingfallback <kind> <param>` can be paired with stream routing for APIs
 that route by stream when a stream is supplied and by another object otherwise.
 `@synchronize [DEFERRED_DTOH] [STDOUT]` refreshes mapped host allocations after
-a successful call.
-The optional flags consume response fields emitted by a manual server handler
-before the generated wrapper reads the CUDA result.
+a successful call. `DEFERRED_DTOH` returns the deferred device-to-host copies a
+successful call completes, scoped by the routing key (current context, context,
+stream or event), and `STDOUT` returns the device printf output captured around
+the call. Both sides are generated: the server writes these fields ahead of the
+CUDA result and the client reads them in the same order.
 
 Keep function-specific code in manual files when the behavior cannot be
 described by annotations without embedding C++ for that exact API. Typical
@@ -176,5 +192,4 @@ need an escape hatch.
 
 Some improvements that can be made:
 
-- [ ] Currently, the RPC ID is not deterministic. This is fine for now as we are still in demo-phase but this won't work for backwards compatibility.
 - [ ] We could use C++ annotations to make the processing a little more "C++"-y. Worth investigating for a bit.

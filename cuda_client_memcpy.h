@@ -42,12 +42,15 @@ extern "C" int lupine_write_cross_route_device_source(conn_t *destination_conn,
                                                       int request_id,
                                                       CUdeviceptr source,
                                                       size_t bytes);
-CUresult lupine_translate_mapped_host_pointer(lupine_route route,
-                                              CUdeviceptr pointer,
-                                              CUdeviceptr *translated);
+bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
+CUresult lupine_prepare_portable_host_allocations(lupine_route route,
+                                                  bool expose_portable);
 extern "C" CUresult lupine_sync_mapped_device_to_host();
-extern "C" int lupine_read_deferred_host_copy(conn_t *conn, void *destination,
-                                              size_t bytes);
+extern "C" void lupine_invalidate_launched_managed(CUdeviceptr pointer,
+                                                   CUstream stream);
+extern thread_local bool lupine_in_host_callback;
+// Reads one deferred device-to-host copy: its lupine_host_rows, then the rows.
+int lupine_read_deferred_rows(conn_t *conn);
 extern "C" void lupine_materialize_host_allocations();
 
 extern "C" void lupine_stream_capture_begin();
