@@ -40,8 +40,6 @@
 
 namespace {
 
-constexpr uint32_t kRegistryMagic = 0x4c504d52;
-constexpr uint32_t kRegistryVersion = 1;
 constexpr size_t kMaxServerChildren = 4096;
 constexpr uint64_t kProcessUtilizationWindowUs = 2 * 1000 * 1000;
 constexpr uint32_t kSlotFree = 0;
@@ -53,11 +51,10 @@ struct alignas(64) monitor_slot {
   int32_t host_pid;
   char client_address[64];
   lupine_client_metadata metadata;
+  char workload_id[LUPINE_WORKLOAD_ID_MAX_BYTES + 1];
 };
 
 struct monitor_registry {
-  uint32_t magic;
-  uint32_t version;
   uint64_t dropped_connections;
   uint64_t host_pid_discovery_failures;
   uint64_t host_pid_discovery_ambiguities;
@@ -71,6 +68,7 @@ struct child_snapshot {
   int32_t host_pid = 0;
   char client_address[64] = {};
   lupine_client_metadata metadata = {};
+  char workload_id[LUPINE_WORKLOAD_ID_MAX_BYTES + 1] = {};
 };
 
 monitor_registry *registry = nullptr;
@@ -86,6 +84,42 @@ bool lock_shared_mutex(pthread_mutex_t *mutex) {
     return false;
   }
   return status == 0;
+}
+
+class shared_mutex_lock {
+public:
+  explicit shared_mutex_lock(pthread_mutex_t *mutex)
+      : mutex_(mutex != nullptr && lock_shared_mutex(mutex) ? mutex : nullptr) {
+  }
+  shared_mutex_lock(shared_mutex_lock &&other) noexcept
+      : mutex_(other.mutex_) {
+    other.mutex_ = nullptr;
+  }
+  ~shared_mutex_lock() {
+    if (mutex_ != nullptr) {
+      pthread_mutex_unlock(mutex_);
+    }
+  }
+  explicit operator bool() const { return mutex_ != nullptr; }
+
+private:
+  pthread_mutex_t *mutex_;
+};
+
+shared_mutex_lock registry_lock() {
+  return shared_mutex_lock(registry ? &registry->registry_mutex : nullptr);
+}
+
+monitor_slot *active_slot(int slot_index) {
+  if (slot_index < 0) {
+    return nullptr;
+  }
+  monitor_slot *slot = &registry->slots[slot_index];
+  return slot->state == kSlotActive ? slot : nullptr;
+}
+
+const char *or_unknown(const char *value) {
+  return value[0] == '\0' ? "unknown" : value;
 }
 
 uint64_t current_time_us() {
@@ -113,7 +147,14 @@ std::string peer_address(lupine_socket_t socket) {
   if (address.ss_family == AF_INET) {
     source = &reinterpret_cast<const sockaddr_in *>(&address)->sin_addr;
   } else if (address.ss_family == AF_INET6) {
-    source = &reinterpret_cast<const sockaddr_in6 *>(&address)->sin6_addr;
+    // The dual-stack listener reports IPv4 clients as ::ffff:a.b.c.d.
+    const in6_addr *v6 =
+        &reinterpret_cast<const sockaddr_in6 *>(&address)->sin6_addr;
+    source = v6;
+    if (IN6_IS_ADDR_V4MAPPED(v6)) {
+      address.ss_family = AF_INET;
+      source = &v6->s6_addr[12];
+    }
   }
   if (source == nullptr ||
       inet_ntop(address.ss_family, source, text, sizeof(text)) == nullptr) {
@@ -123,43 +164,33 @@ std::string peer_address(lupine_socket_t socket) {
 }
 
 bool store_metadata(int slot_index, const lupine_client_metadata &metadata,
-                    const char *client_address) {
-  if (registry == nullptr || slot_index < 0 ||
-      slot_index >= static_cast<int>(kMaxServerChildren)) {
+                    const char *client_address, const char *workload_id) {
+  auto lock = registry_lock();
+  monitor_slot *slot = lock ? active_slot(slot_index) : nullptr;
+  if (slot == nullptr) {
     return false;
   }
-  if (!lock_shared_mutex(&registry->registry_mutex)) {
-    return false;
+  slot->metadata = metadata;
+  memcpy(slot->workload_id, workload_id, sizeof(slot->workload_id));
+  memset(slot->client_address, 0, sizeof(slot->client_address));
+  if (client_address != nullptr) {
+    size_t length = strnlen(client_address, sizeof(slot->client_address) - 1);
+    memcpy(slot->client_address, client_address, length);
   }
-  monitor_slot *slot = &registry->slots[slot_index];
-  bool stored = slot->state == kSlotActive;
-  if (stored) {
-    slot->metadata = metadata;
-    memset(slot->client_address, 0, sizeof(slot->client_address));
-    if (client_address != nullptr) {
-      size_t length = strnlen(client_address, sizeof(slot->client_address) - 1);
-      memcpy(slot->client_address, client_address, length);
-    }
-  }
-  pthread_mutex_unlock(&registry->registry_mutex);
-  return stored;
+  return true;
 }
 
 bool store_host_pid(int slot_index, int32_t host_pid) {
-  if (registry == nullptr || slot_index < 0 || host_pid <= 0 ||
-      slot_index >= static_cast<int>(kMaxServerChildren)) {
+  if (host_pid <= 0) {
     return false;
   }
-  if (!lock_shared_mutex(&registry->registry_mutex)) {
+  auto lock = registry_lock();
+  monitor_slot *slot = lock ? active_slot(slot_index) : nullptr;
+  if (slot == nullptr) {
     return false;
   }
-  monitor_slot *slot = &registry->slots[slot_index];
-  bool stored = slot->state == kSlotActive;
-  if (stored) {
-    slot->host_pid = host_pid;
-  }
-  pthread_mutex_unlock(&registry->registry_mutex);
-  return stored;
+  slot->host_pid = host_pid;
+  return true;
 }
 
 struct registry_snapshot {
@@ -171,18 +202,15 @@ struct registry_snapshot {
 
 registry_snapshot snapshot_registry() {
   registry_snapshot result;
-  if (registry == nullptr) {
-    return result;
-  }
-  if (!lock_shared_mutex(&registry->registry_mutex)) {
+  auto lock = registry_lock();
+  if (!lock) {
     return result;
   }
   result.dropped_connections = registry->dropped_connections;
   result.host_pid_discovery_failures = registry->host_pid_discovery_failures;
   result.host_pid_discovery_ambiguities =
       registry->host_pid_discovery_ambiguities;
-  for (size_t index = 0; index < kMaxServerChildren; ++index) {
-    const monitor_slot &slot = registry->slots[index];
+  for (const monitor_slot &slot : registry->slots) {
     if (slot.state != kSlotActive || slot.server_pid <= 0) {
       continue;
     }
@@ -192,11 +220,12 @@ registry_snapshot snapshot_registry() {
     memcpy(snapshot.client_address, slot.client_address,
            sizeof(snapshot.client_address));
     snapshot.metadata = slot.metadata;
+    memcpy(snapshot.workload_id, slot.workload_id,
+           sizeof(snapshot.workload_id));
     terminate_strings(&snapshot.metadata);
     snapshot.client_address[sizeof(snapshot.client_address) - 1] = '\0';
     result.children.push_back(snapshot);
   }
-  pthread_mutex_unlock(&registry->registry_mutex);
   return result;
 }
 
@@ -284,43 +313,25 @@ std::vector<nvmlProcessInfo_t> running_processes(nvmlDevice_t device,
   return {};
 }
 
-bool lock_host_pid_discovery() {
-  if (registry == nullptr) {
-    return false;
-  }
-  return lock_shared_mutex(&registry->host_pid_discovery_mutex);
-}
-
 bool slot_has_host_pid(int slot_index) {
-  if (registry == nullptr || slot_index < 0 ||
-      slot_index >= static_cast<int>(kMaxServerChildren) ||
-      !lock_shared_mutex(&registry->registry_mutex)) {
-    return false;
-  }
-  const monitor_slot &slot = registry->slots[slot_index];
-  bool found = slot.state == kSlotActive && slot.host_pid > 0;
-  pthread_mutex_unlock(&registry->registry_mutex);
-  return found;
+  auto lock = registry_lock();
+  monitor_slot *slot = lock ? active_slot(slot_index) : nullptr;
+  return slot != nullptr && slot->host_pid > 0;
 }
 
 bool host_pid_owned_by_other_slot(int32_t host_pid, int slot_index) {
-  if (registry == nullptr || host_pid <= 0 ||
-      !lock_shared_mutex(&registry->registry_mutex)) {
+  auto lock = host_pid > 0 ? registry_lock() : shared_mutex_lock(nullptr);
+  if (!lock) {
     return false;
   }
-  bool found = false;
   for (size_t index = 0; index < kMaxServerChildren; ++index) {
     const monitor_slot &slot = registry->slots[index];
-    if (static_cast<int>(index) == slot_index || slot.state != kSlotActive) {
-      continue;
-    }
-    if (slot.host_pid == host_pid) {
-      found = true;
-      break;
+    if (static_cast<int>(index) != slot_index && slot.state == kSlotActive &&
+        slot.host_pid == host_pid) {
+      return true;
     }
   }
-  pthread_mutex_unlock(&registry->registry_mutex);
-  return found;
+  return false;
 }
 
 struct host_pid_probe {
@@ -328,7 +339,7 @@ struct host_pid_probe {
   std::optional<nvml_session> session;
   nvmlDevice_t device = nullptr;
   std::set<unsigned int> before_pids;
-  bool lock_held = false;
+  std::optional<shared_mutex_lock> lock;
 };
 
 thread_local std::unique_ptr<host_pid_probe> active_host_pid_probe;
@@ -341,9 +352,8 @@ bool in_initial_pid_namespace() {
 }
 
 void note_discovery_failure() {
-  if (registry != nullptr && lock_shared_mutex(&registry->registry_mutex)) {
+  if (auto lock = registry_lock()) {
     ++registry->host_pid_discovery_failures;
-    pthread_mutex_unlock(&registry->registry_mutex);
   }
 }
 
@@ -358,7 +368,9 @@ bool primary_context_active(int cuda_device) {
          active != 0;
 }
 
-void begin_context_probe(int cuda_device) {
+} // namespace
+
+void lupine_monitoring_begin_context_create(int cuda_device) {
   if (registry == nullptr || child_slot < 0 || slot_has_host_pid(child_slot) ||
       active_host_pid_probe != nullptr || primary_context_active(cuda_device)) {
     return;
@@ -383,20 +395,19 @@ void begin_context_probe(int cuda_device) {
     note_discovery_failure();
     return;
   }
-  if (!lock_host_pid_discovery()) {
+  probe->lock.emplace(&registry->host_pid_discovery_mutex);
+  if (!*probe->lock) {
     note_discovery_failure();
     return;
   }
-  probe->lock_held = true;
   if (slot_has_host_pid(child_slot)) {
-    pthread_mutex_unlock(&registry->host_pid_discovery_mutex);
     return;
   }
   bool query_ok = false;
   std::vector<nvmlProcessInfo_t> before =
       running_processes(probe->device, &query_ok);
   if (!query_ok) {
-    pthread_mutex_unlock(&registry->host_pid_discovery_mutex);
+    probe->lock.reset();
     note_discovery_failure();
     return;
   }
@@ -407,7 +418,7 @@ void begin_context_probe(int cuda_device) {
   active_host_pid_probe = std::move(probe);
 }
 
-void end_context_probe(bool context_created) {
+void lupine_monitoring_end_context_create(bool context_created) {
   std::unique_ptr<host_pid_probe> probe = std::move(active_host_pid_probe);
   if (probe == nullptr) {
     return;
@@ -445,18 +456,18 @@ void end_context_probe(bool context_created) {
       usleep(20 * 1000);
     }
   }
-  if (probe->lock_held && registry != nullptr) {
-    pthread_mutex_unlock(&registry->host_pid_discovery_mutex);
-  }
+  probe->lock.reset();
   if (context_created && !resolved) {
-    if (ambiguous && registry != nullptr &&
-        lock_shared_mutex(&registry->registry_mutex)) {
-      ++registry->host_pid_discovery_ambiguities;
-      pthread_mutex_unlock(&registry->registry_mutex);
+    if (ambiguous) {
+      if (auto lock = registry_lock()) {
+        ++registry->host_pid_discovery_ambiguities;
+      }
     }
     note_discovery_failure();
   }
 }
+
+namespace {
 
 using process_util_map = std::unordered_map<unsigned int, unsigned int>;
 
@@ -567,13 +578,12 @@ struct process_sample {
   bool utilization_valid = false;
 };
 
-std::string client_id_for(const child_snapshot &child) {
+// Groups connections from one client process. Not exported.
+std::string process_key_for(const child_snapshot &child) {
   const auto &metadata = child.metadata;
   std::ostringstream out;
   if (metadata.client_pid > 0) {
-    out << child.client_address << ':'
-        << (metadata.client_hostname[0] == '\0' ? "unknown"
-                                                : metadata.client_hostname);
+    out << child.client_address << ':' << or_unknown(metadata.client_hostname);
     if (metadata.client_pid_namespace_inode > 0) {
       out << ':' << metadata.client_pid_namespace_inode;
     }
@@ -584,21 +594,27 @@ std::string client_id_for(const child_snapshot &child) {
          std::to_string(child.server_pid);
 }
 
+// PID by default. LUPINE_WORKLOAD_ID replaces it for every connection that
+// reports the same value.
+std::string client_id_for(const child_snapshot &child) {
+  if (child.workload_id[0] != '\0') {
+    return child.workload_id;
+  }
+  if (child.metadata.client_pid > 0) {
+    return std::to_string(child.metadata.client_pid);
+  }
+  return std::string("connection:") + child.client_address + ':' +
+         std::to_string(child.server_pid);
+}
+
 client_key client_key_for(const child_snapshot &child,
                           const device_snapshot &device) {
-  client_key key;
-  key.client_id = client_id_for(child);
-  key.client_address =
-      child.client_address[0] == '\0' ? "unknown" : child.client_address;
-  key.client_hostname = child.metadata.client_hostname[0] == '\0'
-                            ? "unknown"
-                            : child.metadata.client_hostname;
-  key.client_process_name = child.metadata.client_process_name[0] == '\0'
-                                ? "unknown"
-                                : child.metadata.client_process_name;
-  key.device_index = device.index;
-  key.device_uuid = device.uuid;
-  return key;
+  return {client_id_for(child),
+          or_unknown(child.client_address),
+          or_unknown(child.metadata.client_hostname),
+          or_unknown(child.metadata.client_process_name),
+          device.index,
+          device.uuid};
 }
 
 std::string client_labels(const client_key &key) {
@@ -627,40 +643,14 @@ bool lupine_monitoring_initialize() {
   }
   registry = static_cast<monitor_registry *>(memory);
   memset(registry, 0, sizeof(*registry));
-  registry->magic = kRegistryMagic;
-  registry->version = kRegistryVersion;
 
   pthread_mutexattr_t attributes;
-  int status = pthread_mutexattr_init(&attributes);
-  bool initialized = status == 0;
-  if (status == 0) {
-    status = pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
-  }
-  if (status == 0) {
-    status = pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
-  }
-  bool registry_mutex_initialized = false;
-  if (status == 0) {
-    status = pthread_mutex_init(&registry->registry_mutex, &attributes);
-    registry_mutex_initialized = status == 0;
-  }
-  if (status == 0) {
-    status =
-        pthread_mutex_init(&registry->host_pid_discovery_mutex, &attributes);
-  }
-  if (initialized) {
-    pthread_mutexattr_destroy(&attributes);
-  }
-  if (status != 0) {
-    LUPINE_LOG_ERROR(
-        "Unable to initialize monitoring mutex: " << strerror(status));
-    if (registry_mutex_initialized) {
-      pthread_mutex_destroy(&registry->registry_mutex);
-    }
-    munmap(registry, sizeof(*registry));
-    registry = nullptr;
-    return false;
-  }
+  pthread_mutexattr_init(&attributes);
+  pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+  pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+  pthread_mutex_init(&registry->registry_mutex, &attributes);
+  pthread_mutex_init(&registry->host_pid_discovery_mutex, &attributes);
+  pthread_mutexattr_destroy(&attributes);
   return true;
 }
 
@@ -676,11 +666,11 @@ void lupine_monitoring_shutdown() {
 
 void lupine_monitoring_register_child() {
   child_slot = -1;
-  if (registry == nullptr || registry->magic != kRegistryMagic ||
-      registry->version != kRegistryVersion) {
+  if (registry == nullptr) {
     return;
   }
-  if (!lock_shared_mutex(&registry->registry_mutex)) {
+  auto lock = registry_lock();
+  if (!lock) {
     return;
   }
   for (size_t index = 0; index < kMaxServerChildren; ++index) {
@@ -695,36 +685,32 @@ void lupine_monitoring_register_child() {
     }
     slot->state = kSlotActive;
     child_slot = static_cast<int>(index);
-    pthread_mutex_unlock(&registry->registry_mutex);
     return;
   }
   ++registry->dropped_connections;
-  pthread_mutex_unlock(&registry->registry_mutex);
 }
 
 void lupine_monitoring_unregister_pid(int64_t server_pid) {
-  if (registry == nullptr || server_pid <= 0) {
+  auto lock = server_pid > 0 ? registry_lock() : shared_mutex_lock(nullptr);
+  if (!lock) {
     return;
   }
-  if (!lock_shared_mutex(&registry->registry_mutex)) {
-    return;
-  }
-  for (size_t index = 0; index < kMaxServerChildren; ++index) {
-    monitor_slot *slot = &registry->slots[index];
-    if (slot->state == kSlotActive && slot->server_pid == server_pid) {
-      memset(slot, 0, sizeof(*slot));
+  for (monitor_slot &slot : registry->slots) {
+    if (slot.state == kSlotActive && slot.server_pid == server_pid) {
+      memset(&slot, 0, sizeof(slot));
       break;
     }
   }
-  pthread_mutex_unlock(&registry->registry_mutex);
 }
 
+// Unanswered: the metadata is stored before the request's ticket is released.
 int handle_lupine_client_metadata(conn_t *conn) {
   lupine_client_metadata_header header = {};
   if (conn == nullptr || rpc_read(conn, &header, sizeof(header)) != 0) {
     return -1;
   }
   lupine_client_metadata metadata = {};
+  char workload_id[LUPINE_WORKLOAD_ID_MAX_BYTES + 1] = {};
   if (header.payload_size > LUPINE_CLIENT_METADATA_MAX_PAYLOAD) {
     if (rpc_drain(conn, header.payload_size) < 0) {
       return -1;
@@ -735,28 +721,33 @@ int handle_lupine_client_metadata(conn_t *conn) {
         rpc_read(conn, payload.data(), header.payload_size) != 0) {
       return -1;
     }
-    if (header.version == LUPINE_CLIENT_METADATA_VERSION &&
-        header.payload_size >= sizeof(metadata)) {
-      memcpy(&metadata, payload.data(), sizeof(metadata));
+    if (lupine_decode_client_metadata(header, payload.data(), &metadata,
+                                      workload_id)) {
       terminate_strings(&metadata);
       std::string address = peer_address(conn->connfd);
-      store_metadata(child_slot, metadata, address.c_str());
+      store_metadata(child_slot, metadata, address.c_str(), workload_id);
     }
   }
   return rpc_read_end(conn) < 0 ? -1 : 0;
 }
 
-void lupine_monitoring_begin_context_create(int cuda_device) {
-  begin_context_probe(cuda_device);
-}
-
-void lupine_monitoring_end_context_create(bool context_created) {
-  end_context_probe(context_created);
-}
-
 std::string lupine_monitoring_render_metrics() {
   registry_snapshot registry_values = snapshot_registry();
-  const std::vector<child_snapshot> &children = registry_values.children;
+  std::vector<child_snapshot> &children = registry_values.children;
+  // CUDA and NVML connections from one process must agree. A disagreement
+  // leaves client_id as the process id.
+  std::map<std::string, std::string> identities;
+  std::set<std::string> conflicts;
+  for (const auto &child : children) {
+    const std::string id = process_key_for(child);
+    auto result = identities.emplace(id, child.workload_id);
+    if (!result.second && result.first->second != child.workload_id)
+      conflicts.insert(id);
+  }
+  for (auto &child : children) {
+    if (conflicts.count(process_key_for(child)))
+      child.workload_id[0] = '\0';
+  }
   nvml_session session;
   std::vector<device_snapshot> devices;
 

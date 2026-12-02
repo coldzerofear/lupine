@@ -24,15 +24,12 @@ several arrays may share one count.
 `ON_ERROR` may be added to a `RECV_ONLY NULLABLE LENGTH` buffer when CUDA only
 writes the buffer on failure. The generated response preserves the caller's
 buffer on success.
-`SCALAR` marks a pointer that a library's residence argument places on the host
-or on the device (`ncclRedOpCreatePreMulSum`'s `scalar`). The residence belongs to the
-call's first parameter, or to the parameter named by `SCALAR:<param>`. The
+`SCALAR:<owner> SIZE:<expr>` marks a SEND_ONLY pointer that the `<owner>` parameter
+(`ncclRedOpCreatePreMulSum`'s `residence`) places on the host or on the device. The
 generated client asks `scalar_on_host(<owner>, "<name>")` and sends the value
 in host mode or the address in device mode, with the width leading on the wire
-so the server can tell which. `SEND_RECV SCALAR` brings a host value back, and
-`RECV_ONLY SCALAR` only brings it back. A `void` scalar carries its width as
-`SIZE:<expr>`, a C++ expression the client evaluates over the call's arguments
-(`SIZE:nccl_type_width(datatype)`).
+so the server can tell which. `SIZE:<expr>` is a C++ expression the client
+evaluates over the call's arguments (`SIZE:nccl_type_width(datatype)`).
 
 `VERSIONED` marks an optional pointer to a size-led, append-only configuration
 struct (NCCL's `ncclConfig_t`). The caller's `size` bytes travel, then each
@@ -42,12 +39,16 @@ the client addresses named in `CLEARED:<member>,...`. A member some supported
 headers lack takes `MEMBERGUARD:<member>=<condition>`; its length still travels,
 so client and server built against different headers share one wire format.
 
-`@async` on a forwarding backend that sets `async_success` makes the call's
-submission a choice: the generated wrapper asks `submit_async(conn)` and, when
-it says yes, sends the call fire-and-forget with an async ticket and returns
-that status; otherwise it sends an ordinary request that carries the all-ones
-ticket and waits for the library's result. NCCL uses this for calls inside a
-group, which the library only queues.
+A call whose only answer is its status, with every parameter `SEND_ONLY` and no
+`@synchronize`, is sent with `rpc_write_end` and not waited for. Such a request
+carries a ticket: its handler sends no answer and keeps a failure for the
+client's next synchronize, and a later request from any lane is dispatched only
+once the call has been submitted. A request sent with `rpc_wait_for_response`
+carries no ticket and is answered. Mark the exceptions `@blocking`: calls whose
+contract is the wait itself, whose status is their result, or whose server call
+waits on the GPU. On a forwarding backend that sets `async_success` the choice
+is made at run time: the generated wrapper asks `submit_async(conn)`. NCCL uses
+this for calls inside a group, which the library only queues.
 
 Client routing can also be annotated for handles that belong to a specific LUPINE
 server connection. `@routingkey <kind> <param>` selects the connection for the
@@ -119,8 +120,10 @@ routes through the client-side cross-server copy helper.
 `@graphexecnode <graph-exec> <node>` translates an original graph node to the
 private graph clone associated with an executable before the generated server
 handler calls CUDA.
-`@graphexecupdate <graph-exec> <graph>` moves an executable's server-side graph
-resources to the update graph's after CUDA reports success.
+`@graphexecupdate <graph-exec> <graph> <error>` updates the executable from a
+private rebound clone of the graph, as instantiation does, moves its server-side
+graph resources to the update graph's after CUDA reports success, and maps
+error nodes in `<error>` back to the caller's graph.
 
 Functions that need custom client-side code around the generated call may be
 written as definitions instead of declarations. The body must contain one
@@ -148,12 +151,15 @@ generated (connections that cannot reserve the identity arena fail at connect).
 Client-dirty mapped pages are flushed centrally before each CUDA RPC request.
 `@routingfallback <kind> <param>` can be paired with stream routing for APIs
 that route by stream when a stream is supplied and by another object otherwise.
-`@synchronize [DEFERRED_DTOH] [STDOUT]` refreshes mapped host allocations after
-a successful call. `DEFERRED_DTOH` returns the deferred device-to-host copies a
-successful call completes, scoped by the routing key (current context, context,
-stream or event), and `STDOUT` returns the device printf output captured around
-the call. Both sides are generated: the server writes these fields ahead of the
+`@synchronize [STDOUT]` refreshes mapped host allocations after a successful
+call. Its answer carries the push watermark, so the client applies the pushed
+device-to-host copies the call waited for before it returns, and `STDOUT`
+returns the device printf output captured around the call. Both sides are generated: the server writes these fields ahead of the
 CUDA result and the client reads them in the same order.
+`@synchronize DEVICEPTR <param>` marks an address the call writes from the
+device, as a copy or memset does. It does not synchronize: when the address
+names a mapped host allocation, the next synchronize refreshes the client's
+view of it, as it does for an allocation a kernel was given.
 
 Keep function-specific code in manual files when the behavior cannot be
 described by annotations without embedding C++ for that exact API. Typical

@@ -2,10 +2,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,6 +17,10 @@
 #include "lupine_log.h"
 #include "rpc.h"
 #include "transport.h"
+
+static hipError_t lupine_rpc_hipGetDeviceCount(conn_t *conn, int *count);
+static hipError_t lupine_rpc_hipDeviceGet(conn_t *conn, int *device,
+                                          int ordinal);
 
 namespace {
 
@@ -32,17 +36,6 @@ uint64_t devices_generation = 0;
 std::atomic<uint64_t> connection_generation{1};
 
 hipError_t rpc_error() { return hipErrorUnknown; }
-
-void *hip_transport_dispatch(void *argument) {
-  auto *connection = static_cast<conn_t *>(argument);
-  while (!connection->closed) {
-    int op = rpc_dispatch(connection, 1);
-    if (op < 0 || connection->closed || rpc_read_end(connection) < 0) {
-      break;
-    }
-  }
-  return nullptr;
-}
 
 // Teardown can hold the transport mutex while invoking this callback. An
 // atomic generation invalidates the cache without taking devices_mutex in the
@@ -62,7 +55,6 @@ const lupine_client_transport_config &hip_transport_config() {
     config.dial_policy = lupine_client_dial_policy::single_attempt;
     config.strict_endpoints = true;
     config.log_missing_server = true;
-    config.dispatch = hip_transport_dispatch;
     config.connection_closed = hip_connection_closed;
     return config;
   }();
@@ -91,37 +83,6 @@ int open_connections() {
   return lupine_client_transport_open(hip_transport_config());
 }
 
-hipError_t call_int_out_on(conn_t *conn, int op, int *value) {
-  hipError_t result = rpc_error();
-  int remote_value = 0;
-  if (conn == nullptr || rpc_write_start_request(conn, op) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_value, sizeof(remote_value)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return rpc_error();
-  }
-  if (value != nullptr) {
-    *value = remote_value;
-  }
-  return result;
-}
-
-hipError_t call_device_get_on(conn_t *conn, int ordinal, int *device) {
-  hipError_t result = rpc_error();
-  int remote_device = 0;
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_hipDeviceGet) < 0 ||
-      rpc_write(conn, &ordinal, sizeof(ordinal)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_device, sizeof(remote_device)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return rpc_error();
-  }
-  if (device != nullptr) {
-    *device = remote_device;
-  }
-  return result;
-}
-
 // devices_mutex must be held by the caller. Keeping discovery under this lock
 // makes the virtual ordinal table immutable while another thread is routing a
 // device-scoped request.
@@ -139,7 +100,7 @@ hipError_t ensure_devices_locked() {
   for (unsigned int i = 0; i < connection_count; ++i) {
     conn_t *conn = lupine_client_transport_connection(i);
     int count = 0;
-    hipError_t result = call_int_out_on(conn, RPC_hipGetDeviceCount, &count);
+    hipError_t result = lupine_rpc_hipGetDeviceCount(conn, &count);
     if (result != hipSuccess) {
       return result;
     }
@@ -148,7 +109,7 @@ hipError_t ensure_devices_locked() {
     }
     for (int ordinal = 0; ordinal < count; ++ordinal) {
       int remote_device = 0;
-      result = call_device_get_on(conn, ordinal, &remote_device);
+      result = lupine_rpc_hipDeviceGet(conn, &remote_device, ordinal);
       if (result != hipSuccess) {
         return result;
       }
@@ -205,14 +166,8 @@ extern "C" hipError_t hipInit(unsigned int flags) {
   hipError_t first_error = hipSuccess;
   unsigned int connection_count = lupine_client_transport_size();
   for (unsigned int i = 0; i < connection_count; ++i) {
-    conn_t *conn = lupine_client_transport_connection(i);
-    hipError_t result = rpc_error();
-    if (rpc_write_start_request(conn, RPC_hipInit) < 0 ||
-        rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-        rpc_wait_for_response(conn) < 0 ||
-        rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-      result = rpc_error();
-    }
+    hipError_t result =
+        lupine_rpc_hipInit(lupine_client_transport_connection(i), flags);
     if (result != hipSuccess && first_error == hipSuccess) {
       first_error = result;
     }
@@ -258,13 +213,7 @@ extern "C" hipError_t hipSetDevice(int deviceId) {
   if (conn == nullptr) {
     return hipErrorInvalidDevice;
   }
-  hipError_t result = rpc_error();
-  if (rpc_write_start_request(conn, RPC_hipSetDevice) < 0 ||
-      rpc_write(conn, &remote_device, sizeof(remote_device)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return rpc_error();
-  }
+  hipError_t result = lupine_rpc_hipSetDevice(conn, remote_device);
   if (result == hipSuccess) {
     current_device = deviceId;
   }
@@ -280,13 +229,7 @@ extern "C" hipError_t hipGetDevice(int *deviceId) {
 }
 
 extern "C" hipError_t hipDeviceReset() {
-  conn_t *conn = connection();
-  hipError_t result = rpc_error();
-  if (rpc_write_start_request(conn, RPC_hipDeviceReset) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return rpc_error();
-  }
+  hipError_t result = lupine_rpc_hipDeviceReset(connection());
   if (result == hipSuccess) {
     connection_generation.fetch_add(1, std::memory_order_acq_rel);
   }
@@ -307,23 +250,28 @@ thread_local std::vector<hip_launch_configuration> launch_configurations;
 struct hip_remote_module {
   uint64_t generation = 0;
   hipModule_t module = nullptr;
-  std::map<std::string, hipFunction_t> functions;
+};
+
+struct hip_remote_function {
+  uint64_t generation = 0;
+  hipFunction_t function = nullptr;
 };
 
 struct hip_registration {
   const void *image;
-  std::map<int, hip_remote_module> modules;
+  std::vector<hip_remote_module> modules;
 };
 
 struct hip_registered_kernel {
   hip_registration *registration;
   std::string name;
+  std::vector<hip_remote_function> functions;
 };
 
 struct hip_registrations {
   std::mutex mutex;
-  std::map<void **, std::unique_ptr<hip_registration>> images;
-  std::map<const void *, hip_registered_kernel> kernels;
+  std::unordered_map<void **, std::unique_ptr<hip_registration>> images;
+  std::unordered_map<const void *, hip_registered_kernel> kernels;
 };
 
 hip_registrations &registrations() {
@@ -335,26 +283,48 @@ hip_registrations &registrations() {
 
 const char *error_text(hipError_t error, bool name) {
   static std::mutex mutex;
-  static std::map<std::pair<int, bool>, std::string> cache;
-  std::lock_guard<std::mutex> lock(mutex);
-  auto key = std::make_pair(static_cast<int>(error), name);
-  auto found = cache.find(key);
-  if (found != cache.end()) {
-    return found->second.c_str();
+  static std::unordered_map<uint64_t, std::string> cache;
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(error)) << 1) |
+      (name ? 1u : 0u);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto found = cache.find(key);
+    if (found != cache.end()) {
+      return found->second.c_str();
+    }
   }
   // Error descriptions don't require a GPU or a selected device.
   if (open_connections() == 0) {
     conn_t *conn = lupine_client_transport_connection(0);
-    uint64_t size = 0;
-    int op = name ? RPC_hipGetErrorName : RPC_hipGetErrorString;
-    if (rpc_write_start_request(conn, op) >= 0 &&
+    const int op = name ? RPC_hipGetErrorName : RPC_hipGetErrorString;
+    if (conn != nullptr && rpc_write_start_request(conn, op) >= 0 &&
         rpc_write(conn, &error, sizeof(error)) >= 0 &&
-        rpc_wait_for_response(conn) >= 0 &&
-        rpc_read(conn, &size, sizeof(size)) >= 0 && size > 0 && size <= 4096) {
-      std::string text(static_cast<size_t>(size), '\0');
-      if (rpc_read(conn, text.data(), text.size()) >= 0 &&
-          rpc_read_end(conn) >= 0 && text.back() == '\0') {
-        return cache.emplace(key, std::move(text)).first->second.c_str();
+        rpc_wait_for_response(conn) >= 0) {
+      uint64_t size = 0;
+      if (rpc_read(conn, &size, sizeof(size)) < 0) {
+        rpc_shutdown_transport_socket(conn);
+        (void)rpc_read_end(conn);
+      } else if (size == 0) {
+        (void)rpc_read_end(conn);
+      } else if (size > 4096) {
+        constexpr uint64_t kMaxDrainBytes = 1ULL << 20;
+        if (size > kMaxDrainBytes ||
+            rpc_drain(conn, static_cast<size_t>(size)) < 0) {
+          rpc_shutdown_transport_socket(conn);
+        }
+        (void)rpc_read_end(conn);
+      } else {
+        std::string text(static_cast<size_t>(size), '\0');
+        const bool read_ok = rpc_read(conn, text.data(), text.size()) >= 0;
+        if (!read_ok) {
+          rpc_shutdown_transport_socket(conn);
+        }
+        const bool end_ok = rpc_read_end(conn) >= 0;
+        if (read_ok && end_ok && text.back() == '\0') {
+          std::lock_guard<std::mutex> lock(mutex);
+          return cache.emplace(key, std::move(text)).first->second.c_str();
+        }
       }
     }
   }
@@ -409,7 +379,8 @@ extern "C" void __hipRegisterFunction(void **handle, const void *host_function,
   auto image = state.images.find(handle);
   if (image != state.images.end()) {
     state.kernels.insert_or_assign(
-        host_function, hip_registered_kernel{image->second.get(), device_name});
+        host_function,
+        hip_registered_kernel{image->second.get(), device_name, {}});
   }
 }
 
@@ -467,12 +438,20 @@ extern "C" hipError_t hipModuleLoadData(hipModule_t *module,
   conn_t *conn = connection();
   hipModule_t remote_module = nullptr;
   hipError_t result = rpc_error();
-  if (rpc_write_start_request(conn, RPC_hipModuleLoadData) < 0 ||
+  if (conn == nullptr ||
+      rpc_write_start_request(conn, RPC_hipModuleLoadData) < 0 ||
       rpc_write(conn, &size, sizeof(size)) < 0 ||
       rpc_write(conn, image, static_cast<size_t>(size)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_module, sizeof(remote_module)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      rpc_wait_for_response(conn) < 0) {
+    return rpc_error();
+  }
+  if (rpc_read(conn, &remote_module, sizeof(remote_module)) < 0 ||
+      rpc_read(conn, &result, sizeof(result)) < 0) {
+    rpc_shutdown_transport_socket(conn);
+    (void)rpc_read_end(conn);
+    return rpc_error();
+  }
+  if (rpc_read_end(conn) < 0) {
     return rpc_error();
   }
   if (result == hipSuccess) {
@@ -494,14 +473,22 @@ hipModuleLaunchKernel(hipFunction_t function, unsigned int grid_x,
                                      block_x, block_y, block_z};
   conn_t *conn = connection();
   hipError_t result = rpc_error();
-  if (rpc_write_start_request(conn, RPC_hipModuleLaunchKernel) < 0 ||
+  if (conn == nullptr ||
+      rpc_write_start_request(conn, RPC_hipModuleLaunchKernel) < 0 ||
       rpc_write(conn, &function, sizeof(function)) < 0 ||
       rpc_write(conn, dimensions, sizeof(dimensions)) < 0 ||
       rpc_write(conn, &shared_memory, sizeof(shared_memory)) < 0 ||
       rpc_write(conn, &stream, sizeof(stream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 ||
-      lupine_read_captured_stdout(conn) < 0 || rpc_read_end(conn) < 0) {
+      rpc_wait_for_response(conn) < 0) {
+    return rpc_error();
+  }
+  if (rpc_read(conn, &result, sizeof(result)) < 0 ||
+      lupine_read_captured_stdout(conn) < 0) {
+    rpc_shutdown_transport_socket(conn);
+    (void)rpc_read_end(conn);
+    return rpc_error();
+  }
+  if (rpc_read_end(conn) < 0) {
     return rpc_error();
   }
   return result;
@@ -514,39 +501,56 @@ extern "C" hipError_t hipLaunchKernel(const void *host_function, dim3 grid,
   if (shared_memory > std::numeric_limits<unsigned int>::max()) {
     return hipErrorInvalidValue;
   }
+  if (host_function == nullptr) {
+    return hipErrorInvalidDeviceFunction;
+  }
   // Clang passes a non-null args array even for a zero-argument kernel. The
   // native module launch validates its signature with null kernelParams and
   // rejects kernels requiring arguments; client pointers never cross the wire.
   (void)args;
-  auto &state = registrations();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  auto kernel = state.kernels.find(host_function);
-  if (kernel == state.kernels.end()) {
-    return hipErrorInvalidDeviceFunction;
-  }
-  if (connection() == nullptr) {
-    return rpc_error();
-  }
-  uint64_t generation = connection_generation.load(std::memory_order_acquire);
-  auto &remote = kernel->second.registration->modules[current_device];
-  if (remote.generation != generation) {
-    remote = {};
-    remote.generation = generation;
-  }
-  if (remote.module == nullptr) {
-    hipError_t result =
-        hipModuleLoadData(&remote.module, kernel->second.registration->image);
-    if (result != hipSuccess) {
-      return result;
+  hipFunction_t function = nullptr;
+  {
+    auto &state = registrations();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto kernel = state.kernels.find(host_function);
+    if (kernel == state.kernels.end()) {
+      return hipErrorInvalidDeviceFunction;
     }
-  }
-  auto &function = remote.functions[kernel->second.name];
-  if (function == nullptr) {
-    hipError_t result = hipModuleGetFunction(&function, remote.module,
-                                             kernel->second.name.c_str());
-    if (result != hipSuccess) {
-      return result;
+    if (connection() == nullptr) {
+      return rpc_error();
     }
+    const size_t device = static_cast<size_t>(current_device);
+    const uint64_t generation =
+        connection_generation.load(std::memory_order_acquire);
+    auto &functions = kernel->second.functions;
+    if (functions.size() <= device) {
+      functions.resize(device + 1);
+    }
+    auto &remote_fn = functions[device];
+    if (remote_fn.generation != generation || remote_fn.function == nullptr) {
+      auto &modules = kernel->second.registration->modules;
+      if (modules.size() <= device) {
+        modules.resize(device + 1);
+      }
+      auto &remote_mod = modules[device];
+      if (remote_mod.generation != generation || remote_mod.module == nullptr) {
+        hipModule_t loaded = nullptr;
+        hipError_t result =
+            hipModuleLoadData(&loaded, kernel->second.registration->image);
+        if (result != hipSuccess) {
+          return result;
+        }
+        remote_mod = {generation, loaded};
+      }
+      hipFunction_t resolved = nullptr;
+      hipError_t result = hipModuleGetFunction(&resolved, remote_mod.module,
+                                               kernel->second.name.c_str());
+      if (result != hipSuccess) {
+        return result;
+      }
+      remote_fn = {generation, resolved};
+    }
+    function = remote_fn.function;
   }
   return hipModuleLaunchKernel(function, grid.x, grid.y, grid.z, block.x,
                                block.y, block.z, shared_memory, stream, nullptr,

@@ -1,4 +1,3 @@
-#include "client_bundle.h"
 #include "lupine_log.h"
 #include "process_handoff.h"
 #include "rpc.h"
@@ -20,13 +19,30 @@
 #ifdef LUPINE_TLS_OPENSSL
 #include <openssl/ssl.h>
 #endif
-#include <sstream>
+#include <cstdio>
 #include <stdint.h>
 #include <string.h>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+// Grow/retain/shrink polling as in KVM halt polling. These bounds are a CPU
+// spending policy; the connection learns its current budget from idle times.
+void h2_writer_poll_policy::observe(std::chrono::nanoseconds idle_time) {
+  constexpr std::chrono::nanoseconds max_poll = std::chrono::microseconds(32);
+  constexpr std::chrono::nanoseconds initial_poll =
+      std::chrono::microseconds(1);
+  if (idle_time > max_poll) {
+    budget_ /= 2;
+    if (budget_ < initial_poll) {
+      budget_ = std::chrono::nanoseconds{0};
+    }
+  } else if (idle_time > budget_) {
+    budget_ = std::min(max_poll, std::max(initial_poll, budget_ * 2));
+  }
+}
 
 namespace {
 
@@ -43,8 +59,10 @@ constexpr int kH2ZstdWindowLog = 19;
 // Bound input per compression step so large compressible writes start
 // reaching the socket before their whole payload is compressed.
 constexpr size_t kH2CompressionBlockBytes = 256 * 1024;
+// Cursors up to this size are copied for the write thread to compress, so a
+// request writer never waits on a block compression it did not need.
+constexpr size_t kH2StagedCursorBytes = 4096;
 constexpr size_t kH2MaxDataFrameBytes = 1024 * 1024;
-constexpr size_t kH2DecodeBufferBytes = 64 * 1024;
 // Retained capacity for drained staging buffers, a few frames' worth.
 constexpr size_t kH2StagingPoolBytes = 4 * 1024 * 1024;
 // Output nghttp2 may produce ahead of the socket before request writers block.
@@ -55,6 +73,10 @@ constexpr std::array<uint8_t, 8> kH2ShutdownPing = {'l', 'u', 'p', 'i',
 // timeout. Keeping response waits below the usual 200 ms minimum RTO avoids
 // collapsing the congestion window between bursts on high-latency links.
 constexpr long kH2HeartbeatIntervalMs = 100;
+
+// Content coding of a body. A missing content-encoding header means identity;
+// any coding but zstd fails the connection.
+enum class h2_encoding : uint8_t { identity, zstd };
 
 struct h2_buffer {
   std::vector<unsigned char> data;
@@ -72,22 +94,33 @@ struct h2_stream {
   bool remote_end = false;
   bool response_received = false;
   bool response_sent = false;
-  bool content_encoding_seen = false;
-  bool zstd_encoded = false;
+  h2_encoding recv_encoding = h2_encoding::identity;
   bool encoder_started = false;
   bool encoder_finished = false;
   bool decoder_finished = false;
+  // Compressed bytes no reader has asked for yet. They are decoded straight
+  // into the reader's buffer: decoding ahead of the reader stages the whole
+  // decoded body, and a compressible body is far larger than its window.
+  std::vector<unsigned char> pending;
+  size_t pending_offset = 0;
+  // The last decode filled its buffer, so zstd may still hold output.
+  bool decoder_full = false;
   // One DATA item carries the stream's whole body. It defers whenever
   // `encoded` runs dry and is resumed when more output lands.
   bool provider_submitted = false;
   bool provider_deferred = false;
   bool flush_queued = false;
   // Compressed output nghttp2 has not framed yet: valid up to encoded_size,
-  // consumed up to encoded_offset. Capacity is retained across bursts.
-  std::vector<unsigned char> encoded;
+  // consumed up to encoded_offset. Capacity is retained across bursts without
+  // zero-filling newly reserved capacity.
+  std::unique_ptr<unsigned char[]> encoded;
+  size_t encoded_capacity = 0;
   size_t encoded_size = 0;
   size_t encoded_offset = 0;
+  // Stays null once started for an identity body.
   ZSTD_CCtx *encoder = nullptr;
+  // Input ahead of anything compressed later on this stream.
+  std::vector<unsigned char> staged;
   ZSTD_DCtx *decoder = nullptr;
   int response_status = 0;
   std::string requested_va_base;
@@ -98,6 +131,7 @@ struct h2_transport {
   lupine_socket_t netfd = LUPINE_INVALID_SOCKET;
   void *tls = nullptr; // Borrowed SSL* (owned by conn_t).
   bool server = false;
+  h2_encoding send_encoding = h2_encoding::zstd;
   bool request_received = false;
   bool request_handled = false;
   int request_status = 0;
@@ -119,9 +153,26 @@ struct h2_transport {
   // flushes them before each send, so every message queued while one send is
   // in flight shares a block instead of paying a block and a flush each.
   std::vector<int32_t> flush_pending;
+  // Owned by whichever thread set write_busy: the write thread, or a caller
+  // sending its own message while the writer sleeps. That thread runs
+  // `encoding`'s encoder outside session_mutex; nothing else touches it until
+  // this is cleared.
+  h2_stream *encoding = nullptr;
+  std::vector<unsigned char> sending;
+  std::vector<int32_t> flushing;
+  std::vector<unsigned char> encode_input;
+  std::vector<unsigned char> encode_output;
   std::atomic<uint64_t> output_generation{0};
+  // Protected by session_mutex. Record the first output arrival during an
+  // idle wait so the polling policy does not learn scheduler wakeup latency.
+  bool writer_idle = false;
+  bool writer_sleeping = false;
+  std::chrono::steady_clock::time_point writer_output_ready;
   pthread_mutex_t session_mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t session_progress = PTHREAD_COND_INITIALIZER;
+  // Process controls and incoming lanes wake their idle waiters here rather
+  // than on session_progress, which every send and read pass broadcasts.
+  pthread_cond_t control_progress = PTHREAD_COND_INITIALIZER;
   pthread_cond_t heartbeat_progress = PTHREAD_COND_INITIALIZER;
   pthread_cond_t writer_ready = PTHREAD_COND_INITIALIZER;
   pthread_cond_t outbound_progress = PTHREAD_COND_INITIALIZER;
@@ -136,7 +187,6 @@ struct h2_transport {
   bool read_stop = false;
   bool checkpoint_pending = false;
   std::atomic<bool> requests_paused{false};
-  bool socket_parked = false;
   // OpenSSL does not allow concurrent calls on one SSL object, and the reader
   // and writer threads share the connection's. Every SSL call holds tls_mutex;
   // see h2_own_tls_socket.
@@ -154,14 +204,9 @@ struct h2_transport {
   bool shutdown_acknowledged = false;
   std::string peer_cuda_version;
   std::string peer_bulk_token;
-  std::string peer_client_etag;
-  std::string client_etag;
-  std::string client_platform;
-  std::string expected_client_etag;
-  const lupine_client_bundle_registry *client_bundles = nullptr;
   std::string server_version;
   std::string server_bulk_token;
-  std::string session_id;
+  std::string workload_id;
   std::string peer_va_base;
   std::string peer_va_size;
   std::string local_va_base;
@@ -186,6 +231,7 @@ void h2_fail_transport_locked(h2_transport *transport) {
     pthread_cond_broadcast(&entry.second.read_ready);
   }
   pthread_cond_broadcast(&transport->session_progress);
+  pthread_cond_broadcast(&transport->control_progress);
 }
 
 bool h2_retryable_handshake_rejection(const h2_transport *transport,
@@ -236,6 +282,14 @@ void receive_bytes(h2_transport *transport, int32_t stream_id,
   stream.local_out.push_back(std::move(buffer));
 }
 
+// Called under session_mutex, only once per client writer idle interval.
+void h2_note_output_ready_locked(h2_transport *transport) {
+  if (transport->writer_idle) {
+    transport->writer_output_ready = std::chrono::steady_clock::now();
+    transport->writer_idle = false;
+  }
+}
+
 // Callers hold session_mutex, as every nghttp2_session_send does.
 void h2_queue_output(h2_transport *transport, const struct iovec *iov,
                      int iov_count) {
@@ -244,6 +298,11 @@ void h2_queue_output(h2_transport *transport, const struct iovec *iov,
     transport->outbound.insert(transport->outbound.end(), data,
                                data + iov[i].iov_len);
   }
+  // Whoever holds write_busy sends or hands off this output when it finishes.
+  if (transport->write_busy) {
+    return;
+  }
+  h2_note_output_ready_locked(transport);
   transport->output_generation.fetch_add(1, std::memory_order_release);
   pthread_cond_broadcast(&transport->writer_ready);
 }
@@ -349,6 +408,10 @@ ssize_t h2_data_source_read_callback(nghttp2_session *, int32_t stream_id,
   h2_stream &stream = h2_get_stream(transport, stream_id);
   size_t available = stream.encoded_size - stream.encoded_offset;
   if (available == 0) {
+    if (stream.encoder_finished) {
+      *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+      return 0;
+    }
     stream.provider_deferred = true;
     return NGHTTP2_ERR_DEFERRED;
   }
@@ -368,7 +431,7 @@ int h2_send_data_callback(nghttp2_session *, nghttp2_frame *frame,
 
   std::array<struct iovec, 2> iov = {{
       {const_cast<uint8_t *>(framehd), kH2FrameHeaderLen},
-      {stream.encoded.data() + stream.encoded_offset, length},
+      {stream.encoded.get() + stream.encoded_offset, length},
   }};
   h2_queue_output(transport, iov.data(), static_cast<int>(iov.size()));
 
@@ -400,12 +463,40 @@ ssize_t h2_data_source_read_length_callback(nghttp2_session *, uint8_t,
   return static_cast<ssize_t>(std::max<size_t>(1, max_len));
 }
 
+// Decodes `source` into [destination, destination + remaining) until either
+// runs out, advancing both.
+int h2_decode_locked(h2_stream &stream, ZSTD_inBuffer &source,
+                     unsigned char *&destination, size_t &remaining) {
+  while (remaining > 0 && !stream.decoder_finished) {
+    ZSTD_outBuffer output{destination, remaining, 0};
+    size_t result = ZSTD_decompressStream(stream.decoder, &output, &source);
+    if (ZSTD_isError(result)) {
+      return -1;
+    }
+    destination += output.pos;
+    remaining -= output.pos;
+    stream.decoder_full = output.pos == output.size;
+    if (result == 0) {
+      stream.decoder_finished = true;
+      return source.pos == source.size ? 0 : -1;
+    }
+    if (source.pos == source.size && !stream.decoder_full) {
+      break;
+    }
+  }
+  return 0;
+}
+
 int h2_on_data_chunk_recv_callback(nghttp2_session *, uint8_t,
                                    int32_t stream_id, const uint8_t *data,
                                    size_t len, void *user_data) {
   auto *transport = static_cast<h2_transport *>(user_data);
   h2_stream &stream = h2_get_stream(transport, stream_id);
-  if (!stream.zstd_encoded || stream.decoder_finished) {
+  if (stream.recv_encoding == h2_encoding::identity) {
+    receive_bytes(transport, stream_id, data, len);
+    return 0;
+  }
+  if (stream.recv_encoding != h2_encoding::zstd || stream.decoder_finished) {
     return NGHTTP2_ERR_CALLBACK_FAILURE;
   }
   if (stream.decoder == nullptr) {
@@ -417,49 +508,24 @@ int h2_on_data_chunk_recv_callback(nghttp2_session *, uint8_t,
     }
   }
 
-  size_t offset = 0;
-  std::array<unsigned char, kH2DecodeBufferBytes> output;
-  for (;;) {
-    bool direct = stream.read_remaining > 0;
-    unsigned char *dst = direct ? stream.read_destination : output.data();
-    size_t dst_capacity = direct ? stream.read_remaining : output.size();
-    ZSTD_inBuffer source{data + offset, len - offset, 0};
-    ZSTD_outBuffer destination{dst, dst_capacity, 0};
-    size_t result =
-        ZSTD_decompressStream(stream.decoder, &destination, &source);
-    size_t input = source.pos;
-    size_t produced = destination.pos;
-    if (ZSTD_isError(result)) {
+  ZSTD_inBuffer source{data, len, 0};
+  if (stream.pending_offset == stream.pending.size() && !stream.decoder_full &&
+      stream.read_remaining > 0) {
+    if (h2_decode_locked(stream, source, stream.read_destination,
+                         stream.read_remaining) < 0) {
       return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
-    if (direct) {
-      stream.read_destination += produced;
-      stream.read_remaining -= produced;
-      if (stream.read_remaining == 0) {
-        pthread_cond_broadcast(&stream.read_ready);
-      }
-    } else {
-      receive_bytes(transport, stream_id, dst, produced);
+    if (stream.read_remaining == 0) {
+      pthread_cond_broadcast(&stream.read_ready);
     }
-    offset += input;
-    if (result == 0) {
-      if (offset != len) {
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-      }
-      stream.decoder_finished = true;
-      break;
+  }
+  if (source.pos < source.size) {
+    if (stream.pending_offset * 2 >= stream.pending.size()) {
+      stream.pending.erase(stream.pending.begin(),
+                           stream.pending.begin() + stream.pending_offset);
+      stream.pending_offset = 0;
     }
-    if (input == 0 && produced == 0) {
-      if (offset != len) {
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-      }
-      break;
-    }
-    // Zstd can consume the complete encoded block while retaining decoded
-    // output internally. Drain it before waiting for the next DATA frame.
-    if (offset == len && produced < dst_capacity) {
-      break;
-    }
+    stream.pending.insert(stream.pending.end(), data + source.pos, data + len);
   }
   return 0;
 }
@@ -479,40 +545,29 @@ const char *h2_request_scheme(const conn_t *conn) {
 }
 
 constexpr char kLupineCudaVersionHeader[] = "x-lupine-cuda-version";
-constexpr char kLupineSessionHeader[] = "x-lupine-session";
+constexpr char kLupineWorkloadIdHeader[] = "x-lupine-workload-id";
 constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
-constexpr char kLupineClientEtagHeader[] = "x-lupine-client-etag";
-constexpr char kLupineClientPlatformHeader[] = "x-lupine-client-platform";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
 constexpr char kContentEncodingHeader[] = "content-encoding";
+constexpr char kAcceptEncodingHeader[] = "accept-encoding";
 constexpr char kZstdEncoding[] = "zstd";
+constexpr char kIdentityEncoding[] = "identity";
 
 std::string h2_hex(uint64_t value) {
-  std::ostringstream result;
-  result << std::hex << value;
-  return result.str();
-}
-
-bool h2_parse_hex64(const std::string &value, uint64_t *parsed) {
-  if (value.empty() || parsed == nullptr) {
-    return false;
-  }
-  char *end = nullptr;
-  errno = 0;
-  unsigned long long number = strtoull(value.c_str(), &end, 16);
-  if (errno != 0 || end == value.c_str() || *end != '\0') {
-    return false;
-  }
-  *parsed = static_cast<uint64_t>(number);
-  return true;
+  char buf[17];
+  int len = snprintf(buf, sizeof(buf), "%llx",
+                     static_cast<unsigned long long>(value));
+  return std::string(buf, static_cast<size_t>(len > 0 ? len : 0));
 }
 
 bool h2_parse_hex(const std::string &value, uintptr_t *parsed) {
-  uint64_t number = 0;
-  if (parsed == nullptr || !h2_parse_hex64(value, &number) ||
+  char *end = nullptr;
+  errno = 0;
+  unsigned long long number = strtoull(value.c_str(), &end, 16);
+  if (errno != 0 || end == value.c_str() || *end != '\0' ||
       number > UINTPTR_MAX) {
     return false;
   }
@@ -536,24 +591,20 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
     status_text = "200";
   } else if (status == 409) {
     status_text = "409";
-  } else if (status == 426) {
-    status_text = "426";
   }
-  std::vector<nghttp2_nv> headers = {h2_nv(":status", status_text)};
-  if (!end_stream) {
-    headers.push_back(h2_nv(kContentEncodingHeader, kZstdEncoding));
+  std::array<nghttp2_nv, 9> headers;
+  size_t count = 0;
+  headers[count++] = h2_nv(":status", status_text);
+  if (!end_stream && transport->send_encoding == h2_encoding::zstd) {
+    headers[count++] = h2_nv(kContentEncodingHeader, kZstdEncoding);
   }
   if (!transport->server_version.empty()) {
-    headers.push_back(
-        h2_nv(kLupineCudaVersionHeader, transport->server_version.c_str()));
-  }
-  if (!transport->expected_client_etag.empty()) {
-    headers.push_back(h2_nv(kLupineClientEtagHeader,
-                            transport->expected_client_etag.c_str()));
+    headers[count++] =
+        h2_nv(kLupineCudaVersionHeader, transport->server_version.c_str());
   }
   if (!transport->server_bulk_token.empty()) {
-    headers.push_back(
-        h2_nv(kLupineBulkTokenHeader, transport->server_bulk_token.c_str()));
+    headers[count++] =
+        h2_nv(kLupineBulkTokenHeader, transport->server_bulk_token.c_str());
   }
   // State the window on every response, probe included: the client has to know
   // it before it reserves anything, and no single constant fits both platforms.
@@ -561,23 +612,23 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (window.size != 0) {
     transport->local_window_base = h2_hex(window.base);
     transport->local_window_size = h2_hex(window.size);
-    headers.push_back(
-        h2_nv(kLupineVaWindowBaseHeader, transport->local_window_base.c_str()));
-    headers.push_back(
-        h2_nv(kLupineVaWindowSizeHeader, transport->local_window_size.c_str()));
+    headers[count++] =
+        h2_nv(kLupineVaWindowBaseHeader, transport->local_window_base.c_str());
+    headers[count++] =
+        h2_nv(kLupineVaWindowSizeHeader, transport->local_window_size.c_str());
   }
   if (status == 200 && transport->conn != nullptr &&
       transport->conn->va_size != 0) {
     transport->local_va_base = h2_hex(transport->conn->va_base);
     transport->local_va_size = h2_hex(transport->conn->va_size);
-    headers.push_back(
-        h2_nv(kLupineVaBaseHeader, transport->local_va_base.c_str()));
-    headers.push_back(
-        h2_nv(kLupineVaSizeHeader, transport->local_va_size.c_str()));
+    headers[count++] =
+        h2_nv(kLupineVaBaseHeader, transport->local_va_base.c_str());
+    headers[count++] =
+        h2_nv(kLupineVaSizeHeader, transport->local_va_size.c_str());
   }
   uint8_t flags = end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
   if (nghttp2_submit_headers(transport->session, flags, stream_id, nullptr,
-                             headers.data(), headers.size(), nullptr) != 0) {
+                             headers.data(), count, nullptr) != 0) {
     return -1;
   }
   stream.response_sent = true;
@@ -611,11 +662,6 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     }
     if (command == 'P' && !transport->checkpoint_pending) {
       transport->checkpoint_pending = true;
-    } else if (command == 'C' && transport->checkpoint_pending) {
-      transport->socket_parked = true;
-    } else if (command == 'F' && transport->checkpoint_pending) {
-      // GPU work, including host callbacks, has finished. The client can now
-      // acknowledge the final socket barrier before the CPU image is taken.
     } else if (command == 'X' && transport->checkpoint_pending) {
       transport->checkpoint_pending = false;
       transport->writer_paused = false;
@@ -624,7 +670,7 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
       return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     transport->process_controls.emplace_back(command, std::move(checkpoint));
-    pthread_cond_broadcast(&transport->session_progress);
+    pthread_cond_broadcast(&transport->control_progress);
     return 0;
   }
   if (transport->server && frame->hd.type == NGHTTP2_PING &&
@@ -635,22 +681,19 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
   }
   if (!transport->server && frame->hd.type == NGHTTP2_GOAWAY &&
       lupine_h2_debug_enabled()) {
-    std::string debug;
+    std::string message = "LUPINE remote server sent HTTP/2 GOAWAY error_code=";
+    message += std::to_string(frame->goaway.error_code);
     if (frame->goaway.opaque_data != nullptr &&
         frame->goaway.opaque_data_len > 0) {
-      debug.assign(reinterpret_cast<const char *>(frame->goaway.opaque_data),
-                   frame->goaway.opaque_data_len);
-    }
-    std::ostringstream message;
-    message << "LUPINE remote server sent HTTP/2 GOAWAY"
-            << " error_code=" << frame->goaway.error_code;
-    if (!debug.empty()) {
-      message << " debug=\"" << debug << "\"";
+      message += " debug=\"";
+      message.append(reinterpret_cast<const char *>(frame->goaway.opaque_data),
+                     frame->goaway.opaque_data_len);
+      message += '"';
     }
     if (lupine_trace_stream() != nullptr) {
-      LUPINE_TRACE_LOG(message.str());
+      LUPINE_TRACE_LOG(message);
     } else {
-      LUPINE_LOG_DEBUG(message.str());
+      LUPINE_LOG_DEBUG(message);
     }
   }
   if (transport->server && frame->hd.type == NGHTTP2_HEADERS &&
@@ -658,27 +701,7 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     h2_stream &stream = h2_get_stream(transport, frame->hd.stream_id);
     transport->request_received = true;
     bool probe = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
-    int status = stream.zstd_encoded || probe ? 200 : 400;
-    if (status == 400) {
-      LUPINE_LOG_ERROR("LUPINE RPC request requires content-encoding: zstd; "
-                       "update the client and server together");
-    }
-    if (!probe && status == 200 &&
-        (!transport->client_etag.empty() ||
-         !transport->client_platform.empty())) {
-      bool complete = !transport->client_etag.empty() &&
-                      !transport->client_platform.empty();
-      const lupine_client_bundle_payload *bundle =
-          complete ? lupine_client_bundle_lookup(transport->client_bundles,
-                                                 transport->client_platform)
-                   : nullptr;
-      if (bundle != nullptr) {
-        transport->expected_client_etag = bundle->etag;
-      }
-      if (bundle == nullptr || transport->client_etag != bundle->etag) {
-        status = 426;
-      }
-    }
+    int status = 200;
     bool has_va_base = !stream.requested_va_base.empty();
     bool has_va_size = !stream.requested_va_size.empty();
     if (!probe && (has_va_base || has_va_size)) {
@@ -701,6 +724,7 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
       transport->dispatch_stream_id = frame->hd.stream_id;
     } else if (status == 200 && !probe) {
       transport->incoming_streams.push_back(frame->hd.stream_id);
+      pthread_cond_broadcast(&transport->control_progress);
     }
     if (!stream.response_sent &&
         h2_submit_server_response(transport, frame->hd.stream_id, status,
@@ -710,19 +734,15 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
   } else if (!transport->server && frame->hd.type == NGHTTP2_HEADERS &&
              frame->headers.cat == NGHTTP2_HCAT_RESPONSE) {
     h2_stream &stream = h2_get_stream(transport, frame->hd.stream_id);
-    if ((frame->hd.flags & NGHTTP2_FLAG_END_STREAM) == 0 &&
-        !stream.zstd_encoded) {
-      LUPINE_LOG_ERROR("LUPINE RPC response requires content-encoding: zstd; "
-                       "update the client and server together");
-      return NGHTTP2_ERR_CALLBACK_FAILURE;
-    }
     stream.response_received = true;
     pthread_cond_broadcast(&stream.read_ready);
   }
   if ((frame->hd.type == NGHTTP2_DATA || frame->hd.type == NGHTTP2_HEADERS) &&
       (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
     h2_stream &stream = h2_get_stream(transport, frame->hd.stream_id);
-    if (stream.zstd_encoded && !stream.decoder_finished) {
+    if (stream.recv_encoding == h2_encoding::zstd && !stream.decoder_finished &&
+        stream.pending_offset == stream.pending.size() &&
+        !stream.decoder_full) {
       return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     stream.remote_end = true;
@@ -741,11 +761,32 @@ int h2_on_stream_close_callback(nghttp2_session *, int32_t stream_id, uint32_t,
                                 void *user_data) {
   auto *transport = static_cast<h2_transport *>(user_data);
   h2_stream &stream = h2_get_stream(transport, stream_id);
+  if (transport->encoding == &stream) {
+    stream.encoder = nullptr; // Its encoding thread frees it.
+  }
+  // A reader that took exactly the body's last bytes has not seen its frame
+  // end yet. Settle that here: the decoder does not outlive the stream, and a
+  // read after close must still tell a complete body from a truncated one.
+  if (stream.decoder != nullptr && !stream.decoder_finished) {
+    ZSTD_inBuffer source{stream.pending.data(), stream.pending.size(),
+                         stream.pending_offset};
+    unsigned char none;
+    ZSTD_outBuffer output{&none, 0, 0};
+    stream.decoder_finished =
+        ZSTD_decompressStream(stream.decoder, &output, &source) == 0 &&
+        source.pos == source.size;
+  }
+  stream.decoder_full = false;
   h2_release_codecs(stream);
   // The entry stays: lookup recreates missing streams, so a late reader would
   // wait on a fresh stream forever instead of seeing it closed.
-  std::vector<unsigned char>().swap(stream.encoded);
+  stream.encoded.reset();
+  stream.encoded_capacity = 0;
+  stream.encoded_size = 0;
+  stream.encoded_offset = 0;
   stream.local_out.clear();
+  stream.pending.clear();
+  stream.pending_offset = 0;
   stream.closed = true;
   pthread_cond_broadcast(&stream.read_ready);
   bool retryable_rejection =
@@ -757,6 +798,17 @@ int h2_on_stream_close_callback(nghttp2_session *, int32_t stream_id, uint32_t,
   return 0;
 }
 
+void h2_store_header(
+    std::string_view header, std::string_view text,
+    std::initializer_list<std::pair<const char *, std::string *>> fields) {
+  for (const auto &[field, destination] : fields) {
+    if (header == field) {
+      destination->assign(text);
+      return;
+    }
+  }
+}
+
 int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
                           const uint8_t *name, size_t namelen,
                           const uint8_t *value, size_t valuelen, uint8_t,
@@ -766,97 +818,51 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
     return 0;
   }
   h2_stream &stream = h2_get_stream(transport, frame->hd.stream_id);
-  if (namelen == strlen(kContentEncodingHeader) &&
-      memcmp(name, kContentEncodingHeader, namelen) == 0) {
-    stream.zstd_encoded = !stream.content_encoding_seen &&
-                          valuelen == strlen(kZstdEncoding) &&
-                          memcmp(value, kZstdEncoding, valuelen) == 0;
-    stream.content_encoding_seen = true;
+  std::string_view header(reinterpret_cast<const char *>(name), namelen);
+  std::string_view text(reinterpret_cast<const char *>(value), valuelen);
+  if (header == kContentEncodingHeader) {
+    if (text != kZstdEncoding) {
+      return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
+    stream.recv_encoding = h2_encoding::zstd;
     return 0;
   }
   if (transport->server) {
-    if (frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
-      if (namelen == strlen(kLupineSessionHeader) &&
-          memcmp(name, kLupineSessionHeader, namelen) == 0) {
-        transport->session_id.assign(reinterpret_cast<const char *>(value),
-                                     valuelen);
-      } else if (namelen == strlen(kLupineClientEtagHeader) &&
-                 memcmp(name, kLupineClientEtagHeader, namelen) == 0) {
-        transport->client_etag.assign(reinterpret_cast<const char *>(value),
-                                      valuelen);
-      } else if (namelen == strlen(kLupineClientPlatformHeader) &&
-                 memcmp(name, kLupineClientPlatformHeader, namelen) == 0) {
-        transport->client_platform.assign(reinterpret_cast<const char *>(value),
-                                          valuelen);
-      } else if (namelen == strlen(kLupineVaBaseHeader) &&
-                 memcmp(name, kLupineVaBaseHeader, namelen) == 0) {
-        stream.requested_va_base.assign(reinterpret_cast<const char *>(value),
-                                        valuelen);
-      } else if (namelen == strlen(kLupineVaSizeHeader) &&
-                 memcmp(name, kLupineVaSizeHeader, namelen) == 0) {
-        stream.requested_va_size.assign(reinterpret_cast<const char *>(value),
-                                        valuelen);
-      }
+    if (frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
+      return 0;
     }
+    if (header == kAcceptEncodingHeader) {
+      transport->send_encoding = text.find(kZstdEncoding) != text.npos
+                                     ? h2_encoding::zstd
+                                     : h2_encoding::identity;
+      return 0;
+    }
+    h2_store_header(header, text,
+                    {{kLupineWorkloadIdHeader, &transport->workload_id},
+                     {kLupineVaBaseHeader, &stream.requested_va_base},
+                     {kLupineVaSizeHeader, &stream.requested_va_size}});
     return 0;
   }
   if (frame->headers.cat != NGHTTP2_HCAT_RESPONSE) {
     return 0;
   }
-  if (namelen == strlen(kLupineCudaVersionHeader) &&
-      memcmp(name, kLupineCudaVersionHeader, namelen) == 0) {
-    transport->peer_cuda_version.assign(reinterpret_cast<const char *>(value),
-                                        valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineClientEtagHeader) &&
-      memcmp(name, kLupineClientEtagHeader, namelen) == 0) {
-    transport->peer_client_etag.assign(reinterpret_cast<const char *>(value),
-                                       valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineBulkTokenHeader) &&
-      memcmp(name, kLupineBulkTokenHeader, namelen) == 0) {
-    transport->peer_bulk_token.assign(reinterpret_cast<const char *>(value),
-                                      valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineVaWindowBaseHeader) &&
-      memcmp(name, kLupineVaWindowBaseHeader, namelen) == 0) {
-    transport->peer_window_base.assign(reinterpret_cast<const char *>(value),
-                                       valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineVaWindowSizeHeader) &&
-      memcmp(name, kLupineVaWindowSizeHeader, namelen) == 0) {
-    transport->peer_window_size.assign(reinterpret_cast<const char *>(value),
-                                       valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineVaBaseHeader) &&
-      memcmp(name, kLupineVaBaseHeader, namelen) == 0) {
-    transport->peer_va_base.assign(reinterpret_cast<const char *>(value),
-                                   valuelen);
-    return 0;
-  }
-  if (namelen == strlen(kLupineVaSizeHeader) &&
-      memcmp(name, kLupineVaSizeHeader, namelen) == 0) {
-    transport->peer_va_size.assign(reinterpret_cast<const char *>(value),
-                                   valuelen);
-    return 0;
-  }
-  if (namelen != 7 || memcmp(name, ":status", namelen) != 0) {
-    return 0;
-  }
-
-  stream.response_status = 0;
-  for (size_t i = 0; i < valuelen; ++i) {
-    if (value[i] < '0' || value[i] > '9') {
-      return 0;
+  if (header == ":status") {
+    stream.response_status = 0;
+    for (char digit : text) {
+      if (digit < '0' || digit > '9') {
+        return 0;
+      }
+      stream.response_status = stream.response_status * 10 + (digit - '0');
     }
-    stream.response_status =
-        stream.response_status * 10 + static_cast<int>(value[i] - '0');
+    return 0;
   }
+  h2_store_header(header, text,
+                  {{kLupineCudaVersionHeader, &transport->peer_cuda_version},
+                   {kLupineBulkTokenHeader, &transport->peer_bulk_token},
+                   {kLupineVaWindowBaseHeader, &transport->peer_window_base},
+                   {kLupineVaWindowSizeHeader, &transport->peer_window_size},
+                   {kLupineVaBaseHeader, &transport->peer_va_base},
+                   {kLupineVaSizeHeader, &transport->peer_va_size}});
   return 0;
 }
 
@@ -867,13 +873,37 @@ int h2_flush_session_locked(h2_transport *transport) {
 
 unsigned char *h2_reserve_encoded(h2_stream &stream, size_t capacity) {
   size_t required = stream.encoded_size + capacity;
-  if (stream.encoded.size() < required) {
-    stream.encoded.resize(required);
+  // A peer whose window credits trail the writer keeps the backlog from ever
+  // draining to empty, so reclaim the framed prefix (frames copy the bytes out)
+  // once it is at least as long as the unframed suffix that has to move.
+  size_t backlog = stream.encoded_size - stream.encoded_offset;
+  if (stream.encoded_capacity < required && stream.encoded_offset != 0 &&
+      stream.encoded_offset >= backlog) {
+    if (backlog != 0)
+      memmove(stream.encoded.get(),
+              stream.encoded.get() + stream.encoded_offset, backlog);
+    stream.encoded_size = backlog;
+    stream.encoded_offset = 0;
+    required = backlog + capacity;
   }
-  return stream.encoded.data() + stream.encoded_size;
+  if (stream.encoded_capacity < required) {
+    size_t grown = std::max(required, stream.encoded_capacity * 2);
+    std::unique_ptr<unsigned char[]> next(new unsigned char[grown]);
+    if (backlog != 0)
+      memcpy(next.get(), stream.encoded.get() + stream.encoded_offset, backlog);
+    stream.encoded = std::move(next);
+    stream.encoded_capacity = grown;
+    stream.encoded_size = backlog;
+    stream.encoded_offset = 0;
+  }
+  return stream.encoded.get() + stream.encoded_size;
 }
 
-int h2_start_encoder_locked(h2_stream &stream) {
+int h2_start_encoder_locked(h2_transport *transport, h2_stream &stream) {
+  if (transport->send_encoding == h2_encoding::identity) {
+    stream.encoder_started = true;
+    return 0;
+  }
   stream.encoder = ZSTD_createCCtx();
   if (stream.encoder == nullptr ||
       ZSTD_isError(ZSTD_CCtx_setParameter(stream.encoder,
@@ -888,6 +918,11 @@ int h2_start_encoder_locked(h2_stream &stream) {
 
 int h2_encode_locked(h2_stream &stream, const unsigned char *data,
                      size_t input) {
+  if (stream.encoder == nullptr) {
+    memcpy(h2_reserve_encoded(stream, input), data, input);
+    stream.encoded_size += input;
+    return 0;
+  }
   ZSTD_inBuffer source{data, input, 0};
   do {
     size_t capacity = ZSTD_CStreamOutSize();
@@ -904,6 +939,10 @@ int h2_encode_locked(h2_stream &stream, const unsigned char *data,
 }
 
 int h2_encode_terminal_locked(h2_stream &stream, bool finish) {
+  if (stream.encoder == nullptr) {
+    stream.encoder_finished = stream.encoder_finished || finish;
+    return 0;
+  }
   ZSTD_inBuffer source{nullptr, 0, 0};
   size_t remaining;
   do {
@@ -923,13 +962,32 @@ int h2_encode_terminal_locked(h2_stream &stream, bool finish) {
   return 0;
 }
 
+// Compresses what the write thread has not taken, so later input stays behind
+// it.
+int h2_encode_staged_locked(h2_transport *transport, h2_stream &stream) {
+  while (transport->encoding == &stream) {
+    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
+  }
+  if (stream.closed) {
+    return -1;
+  }
+  if (stream.staged.empty()) {
+    return 0;
+  }
+  int result =
+      h2_encode_locked(stream, stream.staged.data(), stream.staged.size());
+  stream.staged.clear();
+  return result;
+}
+
 // Hands the stream's encoded bytes to nghttp2. The stream's DATA item is
 // submitted on first use and resumed from its deferral after that; whatever
 // the peer's window does not cover stays encoded until the read thread pumps
 // the session after the next WINDOW_UPDATE.
 int h2_pump_stream_locked(h2_transport *transport, int32_t stream_id,
                           h2_stream &stream) {
-  if (stream.encoded_offset == stream.encoded_size) {
+  if (stream.encoded_offset == stream.encoded_size &&
+      !stream.encoder_finished) {
     return 0;
   }
   if (!stream.provider_submitted) {
@@ -953,13 +1011,16 @@ int h2_pump_stream_locked(h2_transport *transport, int32_t stream_id,
 // short of a block stays with the encoder for the write thread to flush, so
 // every message queued while one send is in flight shares a block.
 int h2_write_stream_locked(h2_transport *transport, int32_t stream_id,
-                           std::vector<rpc_write_cursor> &cursors) {
+                           rpc_write_cursor *cursors, size_t count) {
   h2_stream &stream = h2_get_stream(transport, stream_id);
   if (stream.closed || stream.encoder_finished ||
-      (!stream.encoder_started && h2_start_encoder_locked(stream) < 0)) {
+      (!stream.encoder_started &&
+       h2_start_encoder_locked(transport, stream) < 0)) {
     return -1;
   }
-  for (rpc_write_cursor &cursor : cursors) {
+  size_t consumed = 0;
+  for (size_t i = 0; i < count; ++i) {
+    rpc_write_cursor &cursor = cursors[i];
     for (;;) {
       if (cursor.size == 0) {
         if (cursor.refill == nullptr) {
@@ -980,11 +1041,28 @@ int h2_write_stream_locked(h2_transport *transport, int32_t stream_id,
         continue;
       }
       size_t input = std::min(cursor.size, kH2CompressionBlockBytes);
-      size_t encoded_before = stream.encoded_size;
-      if (h2_encode_locked(stream, cursor.data, input) < 0 ||
-          (stream.encoded_size != encoded_before &&
-           h2_pump_stream_locked(transport, stream_id, stream) < 0)) {
-        return -1;
+      bool staged = stream.encoder != nullptr && cursor.refill == nullptr &&
+                    input <= kH2StagedCursorBytes;
+      if (staged) {
+        stream.staged.insert(stream.staged.end(), cursor.data,
+                             cursor.data + input);
+      }
+      if (!staged || stream.staged.size() >= kH2CompressionBlockBytes) {
+        size_t backlog = stream.encoded_size - stream.encoded_offset;
+        if (h2_encode_staged_locked(transport, stream) < 0 ||
+            (!staged && h2_encode_locked(stream, cursor.data, input) < 0)) {
+          return -1;
+        }
+        // Identity bytes short of a block wait for the write thread's flush,
+        // as they would inside the compressor, so launches keep sharing
+        // frames.
+        size_t unsent = stream.encoded_size - stream.encoded_offset;
+        bool ready = stream.encoder == nullptr
+                         ? unsent >= kH2CompressionBlockBytes
+                         : unsent != backlog;
+        if (ready && h2_pump_stream_locked(transport, stream_id, stream) < 0) {
+          return -1;
+        }
       }
       cursor.data += input;
       cursor.size -= input;
@@ -994,8 +1072,19 @@ int h2_write_stream_locked(h2_transport *transport, int32_t stream_id,
         pthread_cond_wait(&transport->session_progress,
                           &transport->session_mutex);
       }
+      // The write thread takes the outbound queue under session_mutex, which
+      // this loop holds. Input that compresses well never reaches the outbound
+      // limit, so hand the queue over every limit's worth of input instead of
+      // keeping the whole body off the wire until it is compressed.
+      consumed += input;
+      bool handoff = consumed >= kH2OutboundLimitBytes;
+      if (handoff) {
+        consumed = 0;
+      }
       while (!transport->write_failed &&
-             transport->outbound.size() > kH2OutboundLimitBytes) {
+             (transport->outbound.size() > kH2OutboundLimitBytes ||
+              (handoff && !transport->outbound.empty() &&
+               !transport->writer_paused))) {
         pthread_cond_wait(&transport->outbound_progress,
                           &transport->session_mutex);
       }
@@ -1012,6 +1101,9 @@ int h2_write_stream_locked(h2_transport *transport, int32_t stream_id,
 }
 
 int h2_flush_pending_locked(h2_transport *transport) {
+  while (transport->encoding != nullptr) {
+    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
+  }
   int result = 0;
   for (int32_t stream_id : transport->flush_pending) {
     h2_stream &stream = h2_get_stream(transport, stream_id);
@@ -1019,7 +1111,8 @@ int h2_flush_pending_locked(h2_transport *transport) {
     if (stream.closed || stream.encoder_finished) {
       continue;
     }
-    if (h2_encode_terminal_locked(stream, false) < 0 ||
+    if (h2_encode_staged_locked(transport, stream) < 0 ||
+        h2_encode_terminal_locked(stream, false) < 0 ||
         h2_pump_stream_locked(transport, stream_id, stream) < 0) {
       result = -1;
     }
@@ -1028,9 +1121,125 @@ int h2_flush_pending_locked(h2_transport *transport) {
   return result;
 }
 
+int h2_compress_flush(ZSTD_CCtx *encoder, const std::vector<unsigned char> &in,
+                      std::vector<unsigned char> &out, size_t *produced) {
+  size_t bound = ZSTD_compressBound(in.size()) + ZSTD_CStreamOutSize();
+  if (out.size() < bound) {
+    out.resize(bound);
+  }
+  ZSTD_inBuffer source{in.data(), in.size(), 0};
+  ZSTD_outBuffer destination{out.data(), out.size(), 0};
+  size_t remaining;
+  do {
+    if (destination.pos == destination.size) {
+      out.resize(out.size() * 2);
+      destination.dst = out.data();
+      destination.size = out.size();
+    }
+    remaining =
+        ZSTD_compressStream2(encoder, &destination, &source, ZSTD_e_flush);
+    if (ZSTD_isError(remaining)) {
+      return -1;
+    }
+  } while (remaining != 0);
+  *produced = destination.pos;
+  return 0;
+}
+
+// The write_busy holder's flush. Compression runs outside session_mutex, so
+// request writers keep staging input on the same stream instead of waiting for
+// it.
+int h2_writer_flush_locked(h2_transport *transport) {
+  std::vector<int32_t> &flushing = transport->flushing;
+  flushing.clear();
+  flushing.swap(transport->flush_pending);
+  int result = 0;
+  for (int32_t stream_id : flushing) {
+    h2_stream &stream = h2_get_stream(transport, stream_id);
+    stream.flush_queued = false;
+    if (stream.closed || stream.encoder_finished) {
+      continue;
+    }
+    ZSTD_CCtx *encoder = stream.encoder;
+    if (encoder != nullptr) {
+      transport->encode_input.clear();
+      transport->encode_input.swap(stream.staged);
+      transport->encoding = &stream;
+      pthread_mutex_unlock(&transport->session_mutex);
+      size_t produced = 0;
+      int encoded = h2_compress_flush(encoder, transport->encode_input,
+                                      transport->encode_output, &produced);
+      pthread_mutex_lock(&transport->session_mutex);
+      transport->encoding = nullptr;
+      pthread_cond_broadcast(&transport->session_progress);
+      if (stream.encoder != encoder) {
+        ZSTD_freeCCtx(encoder);
+        continue;
+      }
+      if (encoded < 0) {
+        result = -1;
+        continue;
+      }
+      memcpy(h2_reserve_encoded(stream, produced),
+             transport->encode_output.data(), produced);
+      stream.encoded_size += produced;
+    }
+    if (h2_pump_stream_locked(transport, stream_id, stream) < 0) {
+      result = -1;
+    }
+  }
+  return result;
+}
+
+// Flushes pending encoders and sends what is queued, releasing session_mutex
+// for the socket write. The caller found write_busy clear.
+int h2_send_outbound_locked(h2_transport *transport) {
+  transport->write_busy = true;
+  int result = h2_writer_flush_locked(transport);
+  if (result == 0 && !transport->outbound.empty()) {
+    std::vector<unsigned char> &chunk = transport->sending;
+    chunk.clear();
+    bool pause = transport->pause_after_bytes != 0;
+    if (pause) {
+      auto end = transport->outbound.begin() + transport->pause_after_bytes;
+      chunk.assign(transport->outbound.begin(), end);
+      transport->outbound.erase(transport->outbound.begin(), end);
+      transport->pause_after_bytes = 0;
+      transport->writer_paused = true;
+    } else {
+      chunk.swap(transport->outbound);
+    }
+    // Writers blocked on the outbound limit compress the next batch while
+    // this one is on the wire.
+    pthread_cond_broadcast(&transport->outbound_progress);
+    pthread_mutex_unlock(&transport->session_mutex);
+    result = h2_write_socket(transport, chunk.data(), chunk.size());
+    pthread_mutex_lock(&transport->session_mutex);
+    pthread_cond_broadcast(&transport->session_progress);
+  }
+  transport->write_busy = false;
+  if (result < 0) {
+    transport->write_failed = true;
+    h2_fail_transport_locked(transport);
+  } else if (!transport->outbound.empty() ||
+             !transport->flush_pending.empty()) {
+    h2_note_output_ready_locked(transport);
+    transport->output_generation.fetch_add(1, std::memory_order_release);
+    pthread_cond_broadcast(&transport->writer_ready);
+  }
+  pthread_cond_broadcast(&transport->outbound_progress);
+  return result;
+}
+
+bool h2_writer_waits_locked(const h2_transport *transport) {
+  return ((transport->outbound.empty() && transport->flush_pending.empty()) ||
+          transport->write_busy) &&
+         !transport->write_stop;
+}
+
 void *h2_write_main(void *arg) {
   auto *transport = static_cast<h2_transport *>(arg);
-  std::vector<unsigned char> chunk;
+  h2_writer_poll_policy poll_policy;
   pthread_mutex_lock(&transport->session_mutex);
   // transport_failed alone does not stop the drain: a rejected handshake
   // sets it while the GOAWAY and shutdown PING are still queued.
@@ -1038,14 +1247,18 @@ void *h2_write_main(void *arg) {
     while (transport->writer_paused && !transport->write_stop) {
       pthread_cond_wait(&transport->writer_ready, &transport->session_mutex);
     }
-    while (transport->outbound.empty() && transport->flush_pending.empty() &&
-           !transport->write_stop) {
+    while (h2_writer_waits_locked(transport)) {
+      std::chrono::steady_clock::time_point idle_start;
       if (!transport->server) {
+        idle_start = std::chrono::steady_clock::now();
+        transport->writer_idle = true;
+        transport->writer_output_ready = {};
+      }
+      if (!transport->server && poll_policy.budget().count() != 0) {
         uint64_t seen =
             transport->output_generation.load(std::memory_order_relaxed);
         pthread_mutex_unlock(&transport->session_mutex);
-        auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::microseconds(5);
+        auto deadline = idle_start + poll_policy.budget();
         uint32_t spin = 0;
         while (transport->output_generation.load(std::memory_order_acquire) ==
                seen) {
@@ -1062,9 +1275,19 @@ void *h2_write_main(void *arg) {
         }
         pthread_mutex_lock(&transport->session_mutex);
       }
-      if (transport->outbound.empty() && transport->flush_pending.empty() &&
-          !transport->write_stop) {
+      transport->writer_sleeping = true;
+      while (h2_writer_waits_locked(transport)) {
         pthread_cond_wait(&transport->writer_ready, &transport->session_mutex);
+      }
+      transport->writer_sleeping = false;
+      transport->writer_idle = false;
+      if (!transport->server && !transport->write_stop &&
+          !transport->writer_paused &&
+          transport->writer_output_ready !=
+              std::chrono::steady_clock::time_point{}) {
+        poll_policy.observe(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                transport->writer_output_ready - idle_start));
       }
     }
     if (transport->write_stop) {
@@ -1073,34 +1296,9 @@ void *h2_write_main(void *arg) {
     if (transport->writer_paused) {
       continue;
     }
-    int result = h2_flush_pending_locked(transport);
-    if (result == 0 && !transport->outbound.empty()) {
-      chunk.clear();
-      bool pause = transport->pause_after_bytes != 0;
-      if (pause) {
-        auto end = transport->outbound.begin() + transport->pause_after_bytes;
-        chunk.assign(transport->outbound.begin(), end);
-        transport->outbound.erase(transport->outbound.begin(), end);
-        transport->pause_after_bytes = 0;
-      } else {
-        chunk.swap(transport->outbound);
-      }
-      transport->write_busy = true;
-      if (pause) {
-        transport->writer_paused = true;
-      }
-      pthread_mutex_unlock(&transport->session_mutex);
-      result = h2_write_socket(transport, chunk.data(), chunk.size());
-      pthread_mutex_lock(&transport->session_mutex);
-      transport->write_busy = false;
-      pthread_cond_broadcast(&transport->session_progress);
-    }
-    if (result < 0) {
-      transport->write_failed = true;
-      h2_fail_transport_locked(transport);
+    if (h2_send_outbound_locked(transport) < 0) {
       break;
     }
-    pthread_cond_broadcast(&transport->outbound_progress);
   }
   pthread_cond_broadcast(&transport->outbound_progress);
   pthread_mutex_unlock(&transport->session_mutex);
@@ -1232,17 +1430,6 @@ void *h2_read_main(void *arg) {
                                       transport->freeze_checkpoint, true);
       transport->freeze_checkpoint.clear();
     }
-    // Retain the reader along with the HTTP/2 session. No I/O may use the
-    // old socket/TLS object while the checkpoint thread replaces it.
-    pthread_cond_broadcast(&transport->session_progress);
-    while (transport->socket_parked && !transport->read_stop) {
-      pthread_cond_wait(&transport->session_progress,
-                        &transport->session_mutex);
-    }
-    if (transport->read_stop) {
-      pthread_mutex_unlock(&transport->session_mutex);
-      return nullptr;
-    }
     // Wake acceptors and flow-controlled writers after the complete batch
     // is applied and the mutex is available to them.
     pthread_mutex_unlock(&transport->session_mutex);
@@ -1250,57 +1437,51 @@ void *h2_read_main(void *arg) {
   }
 }
 
+// Request headers for a client body in `encoding`, asking for responses in the
+// same coding.
+size_t h2_encoding_headers(h2_encoding encoding, nghttp2_nv *headers) {
+  if (encoding == h2_encoding::identity) {
+    headers[0] = h2_nv(kAcceptEncodingHeader, kIdentityEncoding);
+    return 1;
+  }
+  headers[0] = h2_nv(kContentEncodingHeader, kZstdEncoding);
+  headers[1] = h2_nv(kAcceptEncodingHeader, kZstdEncoding);
+  return 2;
+}
+
 int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
                                    bool probe) {
   transport->peer_cuda_version.clear();
   transport->peer_bulk_token.clear();
-  transport->peer_client_etag.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
   transport->peer_window_base.clear();
   transport->peer_window_size.clear();
 
-  std::vector<nghttp2_nv> headers = {
-      h2_nv(":method", probe ? "HEAD" : "POST"),
-      h2_nv(":scheme", h2_request_scheme(conn)),
-      h2_nv(":path", "/"),
-      h2_nv(":authority", "lupine"),
-  };
+  std::array<nghttp2_nv, 11> headers;
+  size_t count = 0;
+  headers[count++] = h2_nv(":method", probe ? "HEAD" : "POST");
+  headers[count++] = h2_nv(":scheme", h2_request_scheme(conn));
+  headers[count++] = h2_nv(":path", "/");
+  headers[count++] = h2_nv(":authority", "lupine");
   if (!probe) {
-    headers.push_back(h2_nv(kContentEncodingHeader, kZstdEncoding));
-    const char *client_etag = getenv("LUPINE_CLIENT_ETAG");
-    const char *client_platform = getenv("LUPINE_CLIENT_PLATFORM");
-    const char *session_id = getenv("LUPINE_SESSION");
-    transport->client_etag =
-        client_etag == nullptr ? std::string() : client_etag;
-    transport->client_platform =
-        client_platform == nullptr ? std::string() : client_platform;
-    transport->session_id = session_id == nullptr ? std::string() : session_id;
-    if (!transport->client_etag.empty()) {
-      headers.push_back(
-          h2_nv(kLupineClientEtagHeader, transport->client_etag.c_str()));
-    }
-    if (!transport->client_platform.empty()) {
-      headers.push_back(h2_nv(kLupineClientPlatformHeader,
-                              transport->client_platform.c_str()));
-    }
-    if (!transport->session_id.empty()) {
-      headers.push_back(
-          h2_nv(kLupineSessionHeader, transport->session_id.c_str()));
+    count += h2_encoding_headers(transport->send_encoding, &headers[count]);
+    if (!conn->workload_id.empty()) {
+      headers[count++] =
+          h2_nv(kLupineWorkloadIdHeader, conn->workload_id.c_str());
     }
     if (conn->va_size != 0) {
       transport->local_va_base = h2_hex(conn->va_base);
       transport->local_va_size = h2_hex(conn->va_size);
-      headers.push_back(
-          h2_nv(kLupineVaBaseHeader, transport->local_va_base.c_str()));
-      headers.push_back(
-          h2_nv(kLupineVaSizeHeader, transport->local_va_size.c_str()));
+      headers[count++] =
+          h2_nv(kLupineVaBaseHeader, transport->local_va_base.c_str());
+      headers[count++] =
+          h2_nv(kLupineVaSizeHeader, transport->local_va_size.c_str());
     }
   }
   uint8_t flags = probe ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
-  int32_t stream_id =
-      nghttp2_submit_headers(transport->session, flags, -1, nullptr,
-                             headers.data(), headers.size(), nullptr);
+  int32_t stream_id = nghttp2_submit_headers(
+      transport->session, flags, -1, nullptr, headers.data(), count, nullptr);
   if (stream_id >= 0) {
     transport->dispatch_stream_id = stream_id;
     h2_get_stream(transport, stream_id);
@@ -1333,20 +1514,25 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   transport->conn = conn;
   transport->tls = conn->tls_session;
   transport->server = server;
+  const char *compression = getenv("LUPINE_COMPRESSION");
+  if (!server && compression != nullptr && strcmp(compression, "none") == 0) {
+    transport->send_encoding = h2_encoding::identity;
+  }
   if (metadata != nullptr && metadata->backend_version != nullptr) {
     transport->server_version = metadata->backend_version;
   }
   if (metadata != nullptr && metadata->bulk_token != nullptr) {
     transport->server_bulk_token = metadata->bulk_token;
   }
-  if (metadata != nullptr) {
-    transport->client_bundles = metadata->client_bundles;
-  }
 
-  nghttp2_session_callbacks *callbacks = nullptr;
-  if (nghttp2_session_callbacks_new(&callbacks) != 0) {
+  auto fail = [transport] {
+    nghttp2_session_del(transport->session);
     delete transport;
     return -1;
+  };
+  nghttp2_session_callbacks *callbacks = nullptr;
+  if (nghttp2_session_callbacks_new(&callbacks) != 0) {
+    return fail();
   }
   nghttp2_session_callbacks_set_send_callback(callbacks, h2_send_callback);
   nghttp2_session_callbacks_set_send_data_callback(callbacks,
@@ -1385,8 +1571,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   nghttp2_option *options = nullptr;
   if (nghttp2_option_new(&options) != 0) {
     nghttp2_session_callbacks_del(callbacks);
-    delete transport;
-    return -1;
+    return fail();
   }
   nghttp2_option_set_user_recv_extension_type(options,
                                               LUPINE_HANDOFF_CONTROL_FRAME);
@@ -1399,8 +1584,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   nghttp2_option_del(options);
   nghttp2_session_callbacks_del(callbacks);
   if (session_result != 0) {
-    delete transport;
-    return -1;
+    return fail();
   }
 
   const uint32_t window = server ? kH2ServerWindow : kH2ClientWindow;
@@ -1412,18 +1596,9 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
                               2) != 0 ||
       nghttp2_session_set_local_window_size(
           transport->session, NGHTTP2_FLAG_NONE, 0,
-          static_cast<int32_t>(window)) != 0) {
-    nghttp2_session_del(transport->session);
-    delete transport;
-    return -1;
-  }
-
-  if (!server) {
-    if (h2_submit_client_handshake(transport, conn, probe) < 0) {
-      nghttp2_session_del(transport->session);
-      delete transport;
-      return -1;
-    }
+          static_cast<int32_t>(window)) != 0 ||
+      (!server && h2_submit_client_handshake(transport, conn, probe) < 0)) {
+    return fail();
   }
 
   conn->http2 = transport;
@@ -1432,9 +1607,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
                      transport) != 0) {
     h2_own_tls_socket(transport, false);
     conn->http2 = nullptr;
-    nghttp2_session_del(transport->session);
-    delete transport;
-    return -1;
+    return fail();
   }
   pthread_mutex_lock(&transport->session_mutex);
   int flush_result = h2_flush_session_locked(transport);
@@ -1444,9 +1617,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
     conn->http2 = nullptr;
     h2_stop_write_thread(transport);
     h2_own_tls_socket(transport, false);
-    nghttp2_session_del(transport->session);
-    delete transport;
-    return -1;
+    return fail();
   }
   return 0;
 }
@@ -1454,16 +1625,17 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 } // namespace
 
 int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
-                          size_t size) {
+                          size_t size, size_t *ahead) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
   auto *out = static_cast<unsigned char *>(data);
   size_t copied = 0;
+  size_t capacity = size + (ahead != nullptr ? *ahead : 0);
   pthread_mutex_lock(&transport->session_mutex);
   h2_stream &stream = h2_get_stream(transport, stream_id);
-  while (!stream.local_out.empty() && copied < size) {
+  while (!stream.local_out.empty() && copied < capacity) {
     h2_buffer &front = stream.local_out.front();
     size_t available = front.data.size() - front.offset;
-    size_t chunk = std::min(available, size - copied);
+    size_t chunk = std::min(available, capacity - copied);
     memcpy(out + copied, front.data.data() + front.offset, chunk);
     front.offset += chunk;
     copied += chunk;
@@ -1476,7 +1648,33 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
       stream.local_out.pop_front();
     }
   }
-  if (copied == size) {
+  // Pending bytes follow everything in local_out. They are decoded only into
+  // room this reader provides, read-ahead included.
+  if (copied < capacity && stream.local_out.empty() &&
+      (stream.pending_offset < stream.pending.size() || stream.decoder_full)) {
+    ZSTD_inBuffer source{stream.pending.data(), stream.pending.size(),
+                         stream.pending_offset};
+    unsigned char *destination = out + copied;
+    size_t remaining = capacity - copied;
+    if (h2_decode_locked(stream, source, destination, remaining) < 0) {
+      pthread_mutex_unlock(&transport->session_mutex);
+      return -1;
+    }
+    stream.pending_offset = source.pos;
+    if (stream.pending_offset == stream.pending.size()) {
+      stream.pending_offset = 0;
+      if (stream.pending.capacity() > kH2StagingPoolBytes) {
+        std::vector<unsigned char>().swap(stream.pending);
+      } else {
+        stream.pending.clear();
+      }
+    }
+    copied = capacity - remaining;
+  }
+  if (ahead != nullptr) {
+    *ahead = copied > size ? copied - size : 0;
+  }
+  if (copied >= size) {
     pthread_mutex_unlock(&transport->session_mutex);
     return 0;
   }
@@ -1485,8 +1683,13 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
     pthread_mutex_unlock(&transport->session_mutex);
     return -1;
   }
+  // A zstd body that ended with pending bytes is only valid once they decode
+  // to the end of its frame.
+  bool ended =
+      stream.remote_end &&
+      (stream.recv_encoding != h2_encoding::zstd || stream.decoder_finished);
   if (transport->transport_failed || stream.closed || stream.remote_end) {
-    int result = stream.remote_end ? LUPINE_RPC_HTTP2_STREAM_END : -1;
+    int result = ended ? LUPINE_RPC_HTTP2_STREAM_END : -1;
     pthread_mutex_unlock(&transport->session_mutex);
     return result;
   }
@@ -1506,7 +1709,8 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
   int result = -1;
   if (complete) {
     result = 0;
-  } else if (stream.remote_end) {
+  } else if (stream.remote_end && (stream.recv_encoding != h2_encoding::zstd ||
+                                   stream.decoder_finished)) {
     result = LUPINE_RPC_HTTP2_STREAM_END;
   }
   pthread_mutex_unlock(&transport->session_mutex);
@@ -1514,19 +1718,37 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
 }
 
 int rpc_http2_write_stream(conn_t *conn, int32_t stream_id,
-                           std::vector<rpc_write_cursor> &cursors) {
+                           rpc_write_cursor *cursors, size_t count) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
-  if (std::all_of(
-          cursors.begin(), cursors.end(),
-          [](const rpc_write_cursor &cursor) { return !cursor.pending(); })) {
+  if (std::all_of(cursors, cursors + count, [](const rpc_write_cursor &cursor) {
+        return !cursor.pending();
+      })) {
     return 0;
   }
 
   pthread_mutex_lock(&transport->session_mutex);
-  int result = h2_write_stream_locked(transport, stream_id, cursors);
+  int result = h2_write_stream_locked(transport, stream_id, cursors, count);
+  // A message someone is waiting for is sent by its caller rather than by
+  // waking a sleeping writer, unless it filled a block: the writer is already
+  // sending that, and the caller can encode its next chunk meanwhile.
+  // Unawaited requests stay queued for the writer so a burst shares one block
+  // and one send.
+  if (result == 0 && (transport->server || conn->write_awaited) &&
+      transport->writer_sleeping && transport->outbound.empty() &&
+      !transport->write_busy && !transport->writer_paused &&
+      transport->pause_after_bytes == 0) {
+    result = h2_send_outbound_locked(transport);
+  }
+  bool pending = !transport->write_busy && (!transport->outbound.empty() ||
+                                            !transport->flush_pending.empty());
+  if (pending) {
+    h2_note_output_ready_locked(transport);
+  }
   pthread_mutex_unlock(&transport->session_mutex);
-  transport->output_generation.fetch_add(1, std::memory_order_release);
-  pthread_cond_broadcast(&transport->writer_ready);
+  if (pending) {
+    transport->output_generation.fetch_add(1, std::memory_order_release);
+    pthread_cond_broadcast(&transport->writer_ready);
+  }
   return result;
 }
 
@@ -1563,16 +1785,16 @@ int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id) {
     return -1;
   }
 
-  std::array<nghttp2_nv, 5> headers = {
+  std::array<nghttp2_nv, 6> headers = {
       h2_nv(":method", "POST"),
       h2_nv(":scheme", h2_request_scheme(conn)),
       h2_nv(":path", "/"),
       h2_nv(":authority", "lupine"),
-      h2_nv(kContentEncodingHeader, kZstdEncoding),
   };
+  size_t count = 4 + h2_encoding_headers(transport->send_encoding, &headers[4]);
   int32_t stream_id =
       nghttp2_submit_headers(transport->session, NGHTTP2_FLAG_NONE, -1, nullptr,
-                             headers.data(), headers.size(), nullptr);
+                             headers.data(), count, nullptr);
   if (stream_id >= 0) {
     h2_get_stream(transport, stream_id);
     transport->local_lanes.emplace(lane_id, stream_id);
@@ -1590,7 +1812,9 @@ namespace {
 int h2_end_stream_locked(h2_transport *transport, int32_t stream_id) {
   h2_stream &stream = h2_get_stream(transport, stream_id);
   if (stream.closed || stream.encoder_finished ||
-      (!stream.encoder_started && h2_start_encoder_locked(stream) < 0) ||
+      (!stream.encoder_started &&
+       h2_start_encoder_locked(transport, stream) < 0) ||
+      h2_encode_staged_locked(transport, stream) < 0 ||
       h2_encode_terminal_locked(stream, true) < 0) {
     return -1;
   }
@@ -1635,7 +1859,7 @@ int32_t rpc_http2_accept_stream(conn_t *conn) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&transport->session_mutex);
   while (transport->incoming_streams.empty() && !transport->transport_failed) {
-    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
+    pthread_cond_wait(&transport->control_progress, &transport->session_mutex);
   }
   int32_t stream_id = -1;
   if (!transport->incoming_streams.empty()) {
@@ -1646,13 +1870,13 @@ int32_t rpc_http2_accept_stream(conn_t *conn) {
   return stream_id;
 }
 
-const char *rpc_http2_session_id(conn_t *conn) {
+const char *rpc_http2_workload_id(conn_t *conn) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return nullptr;
   }
   auto *transport = static_cast<h2_transport *>(conn->http2);
-  return transport->session_id.empty() ? nullptr
-                                       : transport->session_id.c_str();
+  return transport->workload_id.empty() ? nullptr
+                                        : transport->workload_id.c_str();
 }
 
 void rpc_http2_response_wait_begin(conn_t *conn) {
@@ -1742,19 +1966,8 @@ int rpc_http2_client_await_ready(conn_t *conn) {
                        h2_parse_hex(transport->peer_va_base, &peer_base) &&
                        h2_parse_hex(transport->peer_va_size, &peer_size) &&
                        peer_base == conn->va_base && peer_size == conn->va_size;
-  std::string expected_client_etag = transport->peer_client_etag;
   pthread_mutex_unlock(&transport->session_mutex);
 
-  // The server can move to a new bundle between discovery and connect. Do not
-  // misreport that as an arena conflict; the launcher needs to refetch and
-  // restart the process before any CUDA state exists.
-  if (responded && status == 426) {
-    LUPINE_LOG_ERROR("LUPINE client bundle is no longer current"
-                     << (expected_client_etag.empty()
-                             ? ""
-                             : "; server expects " + expected_client_etag));
-    return LUPINE_RPC_HTTP2_CLIENT_MISMATCH;
-  }
   if (conn->va_size == 0) {
     return responded && status == 200 ? 0 : -1;
   }
@@ -1948,20 +2161,8 @@ int lupine_handoff_send_control(conn_t *conn, char command,
   if (result == 0 && !transport->transport_failed) {
     // Append after the normal session output. A control frame is outside the
     // stream/HPACK state, so it can also be sent by a restore supervisor.
-    h2_queue_process_control_locked(transport, command, checkpoint,
-                                    command == 'A');
-    if (command == 'A') {
-      // No more old-socket writes after acknowledging the barrier. Protocol
-      // output received meanwhile stays queued for the replacement socket.
-      while ((!transport->writer_paused || transport->write_busy ||
-              transport->pause_after_bytes != 0) &&
-             !transport->write_failed) {
-        pthread_cond_wait(&transport->outbound_progress,
-                          &transport->session_mutex);
-      }
-    } else {
-      h2_drain_output_locked(transport);
-    }
+    h2_queue_process_control_locked(transport, command, checkpoint, false);
+    h2_drain_output_locked(transport);
   } else {
     result = -1;
   }
@@ -1977,7 +2178,7 @@ int lupine_handoff_receive_control(conn_t *conn, char *command,
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&transport->session_mutex);
   while (transport->process_controls.empty() && !transport->transport_failed) {
-    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
+    pthread_cond_wait(&transport->control_progress, &transport->session_mutex);
   }
   int result = -1;
   if (!transport->process_controls.empty() && !transport->transport_failed) {
@@ -1991,41 +2192,7 @@ int lupine_handoff_receive_control(conn_t *conn, char *command,
   return result;
 }
 
-int lupine_handoff_park_socket(conn_t *conn) {
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
-  while ((!transport->socket_parked || transport->write_busy) &&
-         !transport->transport_failed) {
-    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
-  }
-  bool failed = transport->transport_failed;
-  h2_own_tls_socket(transport, false);
-  transport->netfd = LUPINE_INVALID_SOCKET;
-  transport->tls = nullptr;
-  pthread_mutex_unlock(&transport->session_mutex);
-  return failed ? -1 : 0;
-}
-
-int lupine_handoff_resume_socket(conn_t *conn) {
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
-  if (transport->transport_failed) {
-    pthread_mutex_unlock(&transport->session_mutex);
-    return -1;
-  }
-  transport->netfd = conn->connfd;
-  transport->tls = conn->tls_session;
-  h2_own_tls_socket(transport, true);
-  transport->socket_parked = false;
-  transport->checkpoint_pending = false;
-  transport->writer_paused = false;
-  pthread_cond_broadcast(&transport->session_progress);
-  pthread_cond_broadcast(&transport->writer_ready);
-  pthread_mutex_unlock(&transport->session_mutex);
-  return 0;
-}
-
-void rpc_http2_shutdown(conn_t *conn) {
+static void h2_shutdown(conn_t *conn, bool abandon) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return;
   }
@@ -2038,25 +2205,26 @@ void rpc_http2_shutdown(conn_t *conn) {
   transport->response_waiters = -1;
   h2_fail_transport_locked(transport);
   pthread_cond_broadcast(&transport->heartbeat_progress);
-  // While parked, connfd belongs to the pending resume handshake.
-  bool parked = transport->netfd == LUPINE_INVALID_SOCKET;
-  lupine_socket_t socket = parked ? conn->connfd : transport->netfd;
+  lupine_socket_t socket = transport->netfd;
+  // A server that gives up on a connection sends FIN at once: a lane still
+  // blocked in a handler keeps the socket open, and the client's waiters
+  // would otherwise wait for that lane. Teardown drains queued output first.
+  abandon = abandon && transport->server;
   pthread_mutex_unlock(&transport->session_mutex);
-#ifdef _WIN32
-  (void)shutdown(socket, SD_RECEIVE);
-  if (parked) {
-    (void)CancelIoEx(reinterpret_cast<HANDLE>(socket), nullptr);
+  if (abandon) {
+    lupine_socket_shutdown_both(socket);
+  } else {
+    lupine_socket_shutdown_read(socket);
   }
-#else
-  (void)shutdown(socket, SHUT_RD);
-#endif
 }
+
+void rpc_http2_shutdown(conn_t *conn) { h2_shutdown(conn, true); }
 
 void rpc_http2_destroy(conn_t *conn) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return;
   }
-  rpc_http2_shutdown(conn);
+  h2_shutdown(conn, false);
   auto *transport = static_cast<h2_transport *>(conn->http2);
   conn->http2 = nullptr;
   if (transport->heartbeat_thread != 0) {
@@ -2090,6 +2258,7 @@ void rpc_http2_destroy(conn_t *conn) {
   pthread_cond_destroy(&transport->writer_ready);
   pthread_cond_destroy(&transport->heartbeat_progress);
   pthread_cond_destroy(&transport->session_progress);
+  pthread_cond_destroy(&transport->control_progress);
   pthread_mutex_destroy(&transport->session_mutex);
   pthread_mutex_destroy(&transport->tls_mutex);
   delete transport;

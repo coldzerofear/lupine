@@ -4,11 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
-#include <new>
 #include <string.h>
 #include <thread>
 #include <utility>
@@ -147,8 +146,9 @@ int lupine_va_reserve_server(conn_t *conn, uintptr_t base, size_t size) {
 // lupine_tcp_connect only resolves and dials; the caller owns TLS setup and
 // the HTTP/2 session. Retried connections use bounded attempts and exponential
 // backoff; zero retries preserves the one-shot blocking policy.
-lupine_socket_t lupine_tcp_connect(const char *host, const char *port,
-                                   unsigned int max_retries) {
+lupine_socket_t
+lupine_tcp_connect(const char *host, const char *port, unsigned int max_retries,
+                   const std::function<bool(lupine_socket_t)> &dialing) {
   constexpr int kInitialBackoffMs = 1000;
   constexpr int kMaxBackoffMs = 30000;
   constexpr int kConnectTimeoutMs = 10000;
@@ -164,7 +164,7 @@ lupine_socket_t lupine_tcp_connect(const char *host, const char *port,
   for (int attempt = 0;; ++attempt) {
     addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo *res = nullptr;
     int gai_status = getaddrinfo(host, port, &hints, &res);
@@ -181,7 +181,12 @@ lupine_socket_t lupine_tcp_connect(const char *host, const char *port,
           continue;
         }
         lupine_socket_apply_transport_options(sockfd);
-        int result = max_retries == 0
+        bool handed = false;
+        int result = dialing ? lupine_socket_connect_with_timeout(
+                                   sockfd, ai->ai_addr,
+                                   static_cast<socklen_t>(ai->ai_addrlen), -1,
+                                   [&] { return handed = dialing(sockfd); })
+                     : max_retries == 0
                          ? connect(sockfd, ai->ai_addr,
                                    static_cast<socklen_t>(ai->ai_addrlen))
                          : lupine_socket_connect_with_timeout(
@@ -192,10 +197,10 @@ lupine_socket_t lupine_tcp_connect(const char *host, const char *port,
           freeaddrinfo(res);
           return sockfd;
         }
-        lupine_socket_close(sockfd);
-        if (max_retries == 0) {
-          break;
+        if (handed) {
+          dialing(LUPINE_INVALID_SOCKET);
         }
+        lupine_socket_close(sockfd);
       }
       freeaddrinfo(res);
     }
@@ -219,18 +224,6 @@ lupine_socket_t lupine_tcp_connect(const char *host, const char *port,
   }
 }
 
-namespace {
-
-void rpc_shutdown_socket(lupine_socket_t socket) {
-#ifdef _WIN32
-  (void)shutdown(socket, SD_RECEIVE);
-#else
-  (void)shutdown(socket, SHUT_RD);
-#endif
-}
-
-} // namespace
-
 void rpc_cancel_async_waits(conn_t *conn) {
   if (!conn->async_sync_initialized) {
     return;
@@ -245,20 +238,14 @@ void rpc_shutdown_transport_socket(conn_t *conn) {
   if (conn == nullptr) {
     return;
   }
-
-#ifdef _WIN32
-  conn->closed = 1;
-  const lupine_socket_t socket = conn->connfd;
-#else
   __atomic_store_n(&conn->closed, 1, __ATOMIC_RELEASE);
   const lupine_socket_t socket =
       __atomic_load_n(&conn->connfd, __ATOMIC_ACQUIRE);
-#endif
   rpc_cancel_async_waits(conn);
   if (conn->http2 != nullptr) {
     rpc_http2_shutdown(conn);
   } else if (socket != LUPINE_INVALID_SOCKET) {
-    rpc_shutdown_socket(socket);
+    lupine_socket_shutdown_read(socket);
   }
 }
 
@@ -266,113 +253,102 @@ void rpc_close_transport_socket(conn_t *conn) {
   if (conn == nullptr) {
     return;
   }
-
-#ifdef _WIN32
-  conn->closed = 1;
-  lupine_socket_t socket = conn->connfd;
-  conn->connfd = LUPINE_INVALID_SOCKET;
-#else
   __atomic_store_n(&conn->closed, 1, __ATOMIC_RELEASE);
   lupine_socket_t socket = __atomic_exchange_n(
       &conn->connfd, LUPINE_INVALID_SOCKET, __ATOMIC_ACQ_REL);
-#endif
   rpc_cancel_async_waits(conn);
   if (socket == LUPINE_INVALID_SOCKET) {
+    // A session parked for a checkpoint reconnect has no socket of its own.
+    rpc_http2_destroy(conn);
     return;
   }
   struct linger abortive = {};
   abortive.l_onoff = 1;
   abortive.l_linger = 0;
-#ifdef _WIN32
   (void)setsockopt(socket, SOL_SOCKET, SO_LINGER,
                    reinterpret_cast<const char *>(&abortive), sizeof(abortive));
-#else
-  (void)setsockopt(socket, SOL_SOCKET, SO_LINGER, &abortive, sizeof(abortive));
-#endif
   // Wake a reader blocked in recv without sending a FIN. SHUT_RDWR would
   // gracefully close the write side before SO_LINGER can reset the peer.
-  rpc_shutdown_socket(socket);
+  lupine_socket_shutdown_read(socket);
   rpc_http2_destroy(conn);
   (void)lupine_socket_close(socket);
 }
+
+static unsigned char *rpc_inline_write_buffer(conn_t *conn);
+static bool rpc_is_inline_write_buffer(const conn_t *conn,
+                                       const unsigned char *buffer);
 
 static void rpc_write_buffer_release(conn_t *conn) {
   if (conn == nullptr) {
     return;
   }
-  free(conn->write_copy_buffer);
+  if (!rpc_is_inline_write_buffer(conn, conn->write_copy_buffer)) {
+    free(conn->write_copy_buffer);
+  }
   conn->write_copy_buffer = nullptr;
   conn->write_copy_capacity = 0;
   conn->write_copy_offset = 0;
 }
 
-static int rpc_write_queue_reset(conn_t *conn, size_t count) {
+// Leaves room for the header cursors rpc_write_end fills in.
+static void rpc_write_queue_reset(conn_t *conn) {
   rpc_write_buffer_release(conn);
-  if (conn == nullptr) {
-    return -1;
-  }
-  conn->write_queue.clear();
-  try {
-    conn->write_queue.resize(count);
-  } catch (const std::bad_alloc &) {
-    return -1;
-  }
-  return 0;
+  conn->write_queue.assign(2, rpc_write_cursor());
 }
 
-static int rpc_write_queue_push(conn_t *conn, rpc_write_cursor cursor) {
-  if (conn == nullptr ||
-      conn->write_queue.size() >= static_cast<size_t>(INT_MAX) ||
-      conn->write_queue.size() == conn->write_queue.max_size()) {
-    return -1;
-  }
-  try {
-    conn->write_queue.push_back(cursor);
-  } catch (const std::bad_alloc &) {
-    return -1;
-  }
-  return 0;
-}
-
-int rpc_conn_init(conn_t *conn, lupine_socket_t connfd, int request_id) {
+void rpc_conn_init(conn_t *conn, lupine_socket_t connfd, int request_id) {
   *conn = {};
   conn->connfd = connfd;
   conn->request_id = request_id;
   conn->local_request_parity = request_id & 1;
-  if (pthread_mutex_init(&conn->write_mutex, nullptr) != 0) {
-    goto fail;
-  }
-  if (pthread_mutex_init(&conn->call_mutex, nullptr) != 0) {
-    pthread_mutex_destroy(&conn->write_mutex);
-    goto fail;
-  }
-  if (pthread_mutex_init(&conn->async_mutex, nullptr) != 0) {
-    pthread_mutex_destroy(&conn->call_mutex);
-    pthread_mutex_destroy(&conn->write_mutex);
-    goto fail;
-  }
-  if (pthread_cond_init(&conn->async_cond, nullptr) != 0) {
-    pthread_mutex_destroy(&conn->async_mutex);
-    pthread_mutex_destroy(&conn->call_mutex);
-    pthread_mutex_destroy(&conn->write_mutex);
-    goto fail;
-  }
+  // Default-attribute initialization cannot fail on any supported platform.
+  pthread_mutex_init(&conn->write_mutex, nullptr);
+  pthread_mutex_init(&conn->call_mutex, nullptr);
+  pthread_mutex_init(&conn->host_writes_mutex, nullptr);
+  pthread_mutex_init(&conn->async_mutex, nullptr);
+  pthread_cond_init(&conn->async_cond, nullptr);
   conn->async_sync_initialized = 1;
-  return 0;
-
-fail:
-  rpc_close_transport_socket(conn);
-  *conn = {};
-  conn->connfd = LUPINE_INVALID_SOCKET;
-  return -1;
 }
 
-static thread_local uint64_t executing_async_sequence = 0;
+// The ticket claimed by the handler running on this lane, if any.
+static constexpr uint64_t kNoAsyncSequence = ~uint64_t{0};
+static thread_local uint64_t executing_async_sequence = kNoAsyncSequence;
+// Whether the client waits for the answer to the request this lane handles,
+// and whether something it only checked was not submitted yet.
+static thread_local bool handling_awaited_request = false;
+static thread_local bool handling_unsettled_request = false;
 
-int rpc_async_sequence_wait(conn_t *conn, uint64_t published) {
+bool rpc_request_awaited(conn_t *) { return handling_awaited_request; }
+bool rpc_request_unsettled(conn_t *) { return handling_unsettled_request; }
+
+static bool rpc_async_ticket_released_locked(const conn_t *conn,
+                                             uint64_t ticket) {
+  return ticket < conn->serving_async_sequence ||
+         (ticket - conn->serving_async_sequence <
+              conn->completed_async_sequences.size() &&
+          conn->completed_async_sequences[ticket -
+                                          conn->serving_async_sequence]);
+}
+
+bool rpc_async_ticket_released(conn_t *conn, uint64_t ticket) {
+  if (ticket == kNoAsyncSequence) {
+    return true;
+  }
   pthread_mutex_lock(&conn->async_mutex);
-  while (!conn->async_cancelled && conn->serving_async_sequence < published) {
-    if (pthread_cond_wait(&conn->async_cond, &conn->async_mutex) != 0) {
+  bool released = rpc_async_ticket_released_locked(conn, ticket);
+  pthread_mutex_unlock(&conn->async_mutex);
+  return released;
+}
+
+int rpc_async_sequence_wait(conn_t *conn, uint64_t value, bool exact) {
+  pthread_mutex_lock(&conn->async_mutex);
+  while (!conn->async_cancelled &&
+         (exact ? !rpc_async_ticket_released_locked(conn, value)
+                : conn->serving_async_sequence < value)) {
+    ++conn->async_waiters;
+    int waited = pthread_cond_wait(&conn->async_cond, &conn->async_mutex);
+    --conn->async_waiters;
+    if (waited != 0) {
       pthread_mutex_unlock(&conn->async_mutex);
       return -1;
     }
@@ -386,25 +362,37 @@ int rpc_async_sequence_begin(conn_t *conn, uint64_t sequence) {
   if (conn->closed) {
     return -1;
   }
+  // A claim this lane never released must not hold back every later request.
+  rpc_async_sequence_end(conn);
   // The sequence labels completion; it no longer holds an execution turn.
   executing_async_sequence = sequence;
   return 0;
 }
 
 void rpc_async_sequence_end(conn_t *conn) {
-  pthread_mutex_lock(&conn->async_mutex);
   uint64_t sequence = executing_async_sequence;
-  if (sequence == conn->serving_async_sequence) {
-    ++conn->serving_async_sequence;
-    while (
-        !conn->completed_async_sequences.empty() &&
-        conn->completed_async_sequences.erase(conn->serving_async_sequence)) {
+  if (sequence == kNoAsyncSequence) {
+    return;
+  }
+  executing_async_sequence = kNoAsyncSequence;
+  pthread_mutex_lock(&conn->async_mutex);
+  auto &completed = conn->completed_async_sequences;
+  if (sequence >= conn->serving_async_sequence) {
+    uint64_t index = sequence - conn->serving_async_sequence;
+    if (index >= completed.size()) {
+      completed.resize(index + 1);
+    }
+    completed[index] = true;
+    while (!completed.empty() && completed.front()) {
+      completed.pop_front();
       ++conn->serving_async_sequence;
     }
-  } else if (sequence > conn->serving_async_sequence) {
-    conn->completed_async_sequences.insert(sequence);
   }
-  pthread_cond_broadcast(&conn->async_cond);
+  // A watermark waiter can only be released by the watermark moving, but a
+  // scoped request may be waiting for exactly this ticket.
+  if (conn->async_waiters != 0) {
+    pthread_cond_broadcast(&conn->async_cond);
+  }
   pthread_mutex_unlock(&conn->async_mutex);
 }
 
@@ -414,7 +402,9 @@ void rpc_conn_destroy(conn_t *conn) {
   }
   rpc_close_transport_socket(conn);
   lupine_va_release(conn);
-  conn->completed_async_sequences.clear();
+  std::deque<bool>().swap(conn->completed_async_sequences);
+  conn->scope_last.clear();
+  conn->retired_scopes.clear();
   rpc_write_buffer_release(conn);
   std::vector<rpc_write_cursor>().swap(conn->write_queue);
   std::vector<rpc_host_allocation_write>().swap(conn->host_allocation_writes);
@@ -423,6 +413,7 @@ void rpc_conn_destroy(conn_t *conn) {
   pthread_mutex_destroy(&conn->async_mutex);
   pthread_mutex_destroy(&conn->write_mutex);
   pthread_mutex_destroy(&conn->call_mutex);
+  pthread_mutex_destroy(&conn->host_writes_mutex);
 }
 
 namespace {
@@ -495,57 +486,46 @@ struct rpc_response_route {
 
 struct rpc_nested_write_frame {
   conn_t *conn = nullptr;
-  int write_id = 0;
-  int write_op = 0;
-  int32_t write_stream_id = -1;
-  uint64_t write_dependency = 0;
-  std::vector<rpc_write_cursor> write_queue;
-  unsigned char *write_copy_buffer = nullptr;
-  size_t write_copy_capacity = 0;
-  size_t write_copy_offset = 0;
+  rpc_write_builder builder;
+  alignas(std::max_align_t) unsigned char write_copy_inline[256] = {};
+};
+
+// Bytes of the bound lane already taken from the transport, read before the
+// lane's next transport bytes. Only this thread reads its bound lane.
+struct rpc_read_ahead {
+  size_t offset = 0;
+  size_t size = 0;
+  unsigned char data[4096];
 };
 
 struct rpc_thread_io {
   conn_t *bound_conn = nullptr;
   int32_t bound_stream = -1;
+  rpc_read_ahead ahead;
   conn_t *read_conn = nullptr;
   rpc_read_frame read;
   conn_t *write_conn = nullptr;
   rpc_nested_write_frame nested_write;
   conn_t *response_conn = nullptr;
   rpc_response_route response;
-  conn_t *held_call_lock = nullptr;
+  pthread_mutex_t *held_exchange_lock = nullptr;
 };
 
 static thread_local rpc_thread_io rpc_tls_io;
+// Set while a client answers a server callback: requests it sends then are
+// part of the callback, as ones nested in its response are.
+static thread_local conn_t *rpc_tls_callback_reply = nullptr;
 
 void rpc_save_outer_response(conn_t *conn) {
-  rpc_nested_write_frame &frame = rpc_tls_io.nested_write;
-  frame.conn = conn;
-  frame.write_id = conn->write_id;
-  frame.write_op = conn->write_op;
-  frame.write_stream_id = conn->write_stream_id;
-  frame.write_dependency = conn->write_dependency;
-  frame.write_queue = std::move(conn->write_queue);
-  frame.write_copy_buffer = conn->write_copy_buffer;
-  frame.write_copy_capacity = conn->write_copy_capacity;
-  frame.write_copy_offset = conn->write_copy_offset;
-  conn->write_copy_buffer = nullptr;
-  conn->write_copy_capacity = 0;
-  conn->write_copy_offset = 0;
+  rpc_tls_io.nested_write.conn = conn;
+  std::swap(rpc_tls_io.nested_write.builder,
+            static_cast<rpc_write_builder &>(*conn));
 }
 
 void rpc_restore_outer_response(conn_t *conn) {
-  rpc_nested_write_frame &frame = rpc_tls_io.nested_write;
-  conn->write_id = frame.write_id;
-  conn->write_op = frame.write_op;
-  conn->write_stream_id = frame.write_stream_id;
-  conn->write_dependency = frame.write_dependency;
-  conn->write_queue = std::move(frame.write_queue);
-  conn->write_copy_buffer = frame.write_copy_buffer;
-  conn->write_copy_capacity = frame.write_copy_capacity;
-  conn->write_copy_offset = frame.write_copy_offset;
-  frame = {};
+  std::swap(rpc_tls_io.nested_write.builder,
+            static_cast<rpc_write_builder &>(*conn));
+  rpc_tls_io.nested_write.conn = nullptr;
 }
 
 void rpc_release_write_builder(conn_t *conn, bool request_nested_in_response) {
@@ -559,13 +539,26 @@ void rpc_release_write_builder(conn_t *conn, bool request_nested_in_response) {
 }
 
 void rpc_release_held_call_lock(conn_t *conn) {
-  if (rpc_tls_io.held_call_lock == conn) {
-    rpc_tls_io.held_call_lock = nullptr;
-    pthread_mutex_unlock(&conn->call_mutex);
+  pthread_mutex_t *held = rpc_tls_io.held_exchange_lock;
+  if (held == &conn->call_mutex || held == &conn->host_writes_mutex) {
+    rpc_tls_io.held_exchange_lock = nullptr;
+    pthread_mutex_unlock(held);
   }
 }
 
 } // namespace
+
+static unsigned char *rpc_inline_write_buffer(conn_t *conn) {
+  return rpc_tls_io.nested_write.conn == conn
+             ? rpc_tls_io.nested_write.write_copy_inline
+             : conn->write_copy_inline;
+}
+
+static bool rpc_is_inline_write_buffer(const conn_t *conn,
+                                       const unsigned char *buffer) {
+  return buffer == conn->write_copy_inline ||
+         buffer == rpc_tls_io.nested_write.write_copy_inline;
+}
 
 int rpc_bind_http2_stream(conn_t *conn, int32_t stream_id) {
   if (conn == nullptr || stream_id < 0) {
@@ -573,6 +566,7 @@ int rpc_bind_http2_stream(conn_t *conn, int32_t stream_id) {
   }
   rpc_tls_io.bound_conn = conn;
   rpc_tls_io.bound_stream = stream_id;
+  rpc_tls_io.ahead.offset = rpc_tls_io.ahead.size = 0;
   return 0;
 }
 
@@ -580,7 +574,36 @@ void rpc_unbind_http2_stream(conn_t *conn) {
   if (rpc_tls_io.bound_conn == conn) {
     rpc_tls_io.bound_conn = nullptr;
     rpc_tls_io.bound_stream = -1;
+    rpc_tls_io.ahead.offset = rpc_tls_io.ahead.size = 0;
   }
+}
+
+static int rpc_read_stream(conn_t *conn, int32_t stream_id, void *data,
+                           size_t size) {
+  rpc_read_ahead &ahead = rpc_tls_io.ahead;
+  if (rpc_tls_io.bound_conn != conn || rpc_tls_io.bound_stream != stream_id) {
+    return rpc_http2_read_stream(conn, stream_id, data, size);
+  }
+  auto *out = static_cast<unsigned char *>(data);
+  size_t buffered = std::min(size, ahead.size - ahead.offset);
+  memcpy(out, ahead.data + ahead.offset, buffered);
+  ahead.offset += buffered;
+  if (buffered == size) {
+    return 0;
+  }
+  out += buffered;
+  size -= buffered;
+  if (size >= sizeof(ahead.data)) {
+    return rpc_http2_read_stream(conn, stream_id, out, size);
+  }
+  size_t extra = sizeof(ahead.data) - size;
+  int result = rpc_http2_read_stream(conn, stream_id, ahead.data, size, &extra);
+  if (result == 0) {
+    memcpy(out, ahead.data, size);
+    ahead.offset = size;
+    ahead.size = size + extra;
+  }
+  return result;
 }
 
 int32_t rpc_current_http2_stream(conn_t *conn) {
@@ -602,8 +625,9 @@ int rpc_dispatch(conn_t *conn, int parity) {
     return -1;
   }
   int header[2] = {};
+  bool unsettled = false;
   for (;;) {
-    int result = rpc_http2_read_stream(conn, stream_id, header, sizeof(header));
+    int result = rpc_read_stream(conn, stream_id, header, sizeof(header));
     if (result != 0) {
       if (result != LUPINE_RPC_HTTP2_STREAM_END) {
         rpc_mark_connection_closed(conn);
@@ -613,13 +637,21 @@ int rpc_dispatch(conn_t *conn, int parity) {
     if (parity != 0 || header[0] != 0) {
       break;
     }
-    // Optional wait marker: {0, 0, published async count}. HTTP/2 continues
+    // Optional wait markers: {0, 0, published async count} waits for every
+    // ticket below it, {0, 1, ticket} for that one. HTTP/2 continues
     // receiving the following payload while this lane waits for submission.
-    uint64_t published = 0;
-    if (header[1] != 0 ||
-        rpc_http2_read_stream(conn, stream_id, &published, sizeof(published)) !=
-            0 ||
-        rpc_async_sequence_wait(conn, published) < 0) {
+    // {0, 2, ticket} only checks.
+    uint64_t value = 0;
+    if (header[1] < 0 || header[1] > 2 ||
+        rpc_read_stream(conn, stream_id, &value, sizeof(value)) != 0) {
+      rpc_mark_connection_closed(conn);
+      return -1;
+    }
+    if (header[1] == 2) {
+      unsettled = unsettled || !rpc_async_ticket_released(conn, value);
+      continue;
+    }
+    if (rpc_async_sequence_wait(conn, value, header[1] == 1) < 0) {
       rpc_mark_connection_closed(conn);
       return -1;
     }
@@ -627,6 +659,23 @@ int rpc_dispatch(conn_t *conn, int parity) {
   if (header[0] < 2 || header[0] % 2 != parity) {
     rpc_mark_connection_closed(conn);
     return -1;
+  }
+  // A client request carries a ticket after {id, op}, or none when its client
+  // waits for the answer. The handler holds a ticket until it returns, so
+  // later requests from any lane wait for the call's submission.
+  if (parity == 0) {
+    uint64_t ticket = 0;
+    if (rpc_read_stream(conn, stream_id, &ticket, sizeof(ticket)) != 0) {
+      rpc_mark_connection_closed(conn);
+      return -1;
+    }
+    handling_awaited_request = ticket == kNoAsyncSequence;
+    handling_unsettled_request = unsettled;
+    if (!handling_awaited_request &&
+        rpc_async_sequence_begin(conn, ticket) < 0) {
+      rpc_mark_connection_closed(conn);
+      return -1;
+    }
   }
   rpc_tls_io.read_conn = conn;
   rpc_tls_io.read = {stream_id, header[0], header[1]};
@@ -647,8 +696,16 @@ int rpc_read_start(conn_t *conn, int write_id) {
   }
   int32_t stream_id = rpc_tls_io.response.stream_id;
   int header[2] = {};
-  if (rpc_http2_read_stream(conn, stream_id, header, sizeof(header)) != 0 ||
+  if (rpc_read_stream(conn, stream_id, header, sizeof(header)) != 0 ||
       header[0] != write_id || header[1] != -1) {
+    // An earlier request's answer means client and server disagree on whether
+    // that call is answered: a handwritten side out of step with codegen.
+    if (header[1] == -1 && header[0] < write_id) {
+      LUPINE_LOG_ERROR("answer to request "
+                       << header[0] << " arrived while waiting for " << write_id
+                       << "; the client did not wait "
+                          "for it");
+    }
     rpc_mark_connection_closed(conn);
     rpc_release_held_call_lock(conn);
     return -1;
@@ -681,18 +738,13 @@ int rpc_note_host_allocation_write(conn_t *conn, void *data, size_t written) {
     return -1;
   }
   uintptr_t start = reinterpret_cast<uintptr_t>(data);
-  try {
-    if (!conn->host_allocation_writes.empty() &&
-        conn->host_allocation_writes.back().start +
-                conn->host_allocation_writes.back().size ==
-            start) {
-      conn->host_allocation_writes.back().size += written;
-    } else {
-      conn->host_allocation_writes.push_back({start, written});
-    }
-  } catch (const std::bad_alloc &) {
-    pthread_mutex_unlock(&conn->write_mutex);
-    return -1;
+  if (!conn->host_allocation_writes.empty() &&
+      conn->host_allocation_writes.back().start +
+              conn->host_allocation_writes.back().size ==
+          start) {
+    conn->host_allocation_writes.back().size += written;
+  } else {
+    conn->host_allocation_writes.push_back({start, written});
   }
   if (written != 0) {
     __atomic_store_n(&conn->host_allocation_writes_pending, 1,
@@ -726,8 +778,7 @@ int rpc_note_host_allocation_write(conn_t *conn, void *data, size_t written) {
 
 static int rpc_read_http2(conn_t *conn, void *data, size_t size) {
   int32_t stream_id = rpc_current_http2_stream(conn);
-  return stream_id < 0 ? -1
-                       : rpc_http2_read_stream(conn, stream_id, data, size);
+  return stream_id < 0 ? -1 : rpc_read_stream(conn, stream_id, data, size);
 }
 
 int rpc_read(conn_t *conn, void *data, size_t size) {
@@ -788,9 +839,6 @@ int rpc_read_end(conn_t *conn) {
 // Per-op RPC statistics, enabled by setting LUPINE_RPC_STATS to an output
 // path. Records how many requests each op sends and how long callers spend
 // blocked waiting for the response; dumped as TSV at process exit.
-#include <chrono>
-#include <unordered_map>
-
 struct lupine_rpc_stat {
   uint64_t count = 0;
   uint64_t wait_ns = 0;
@@ -838,6 +886,8 @@ static uint64_t lupine_rpc_stats_now_ns() {
       .count();
 }
 
+void rpc_expect_answer(conn_t *conn) { conn->write_awaited = true; }
+
 // rpc_wait_for_response is a convenience function that sends the current
 // request and then waits for the corresponding response. this pattern is
 // so common that having this function keeps the codegen much cleaner.
@@ -845,6 +895,7 @@ int rpc_wait_for_response(conn_t *conn) {
   int op = conn->write_op;
   uint64_t start =
       lupine_rpc_stats_path() != nullptr ? lupine_rpc_stats_now_ns() : 0;
+  rpc_expect_answer(conn);
   int write_id = rpc_write_end(conn);
   if (write_id < 0) {
     return -1;
@@ -868,7 +919,104 @@ int rpc_wait_for_response(conn_t *conn) {
 //
 // only one request can be active at a time, so this function will take the
 // request lock from the connection.
-int rpc_write_start_request(conn_t *conn, const int op) {
+// The last unanswered request on `key`, or the last one on no object.
+static rpc_scope_ticket rpc_scope_snapshot(conn_t *conn, uintptr_t key) {
+  if (key == RPC_SCOPE_NONE) {
+    return conn->connection_last;
+  }
+  if (key == RPC_SCOPE_HOST_WRITES) {
+    return conn->host_writes_last;
+  }
+  auto it = conn->scope_last.find(key);
+  return it == conn->scope_last.end() ? rpc_scope_ticket{} : it->second;
+}
+
+// Waits for `last` unless this lane sent it: a lane's requests arrive in order.
+// A soft request only checks it: kind 2 instead of 1.
+static void rpc_scope_wait_for(conn_t *conn, const rpc_scope_ticket &last) {
+  rpc_request_scope &scope = conn->write_scope;
+  if (last.ticket == kNoAsyncSequence || last.lane == conn->write_stream_id) {
+    return;
+  }
+  for (const rpc_wait_marker &wait : scope.waits) {
+    if (wait.value == last.ticket) {
+      return;
+    }
+  }
+  scope.waits.push_back({0, scope.soft ? 2 : 1, last.ticket});
+}
+
+void rpc_begin_callback_reply(conn_t *conn) { rpc_tls_callback_reply = conn; }
+void rpc_end_callback_reply() { rpc_tls_callback_reply = nullptr; }
+
+static int rpc_request_key(conn_t *conn, uintptr_t key, bool publish) {
+  if (conn == nullptr || rpc_tls_io.write_conn != conn) {
+    return -1;
+  }
+  rpc_request_scope &scope = conn->write_scope;
+  if (key == RPC_SCOPE_NONE || key == RPC_SCOPE_LANE) {
+    return 0;
+  }
+  if (publish) {
+    scope.keys.push_back(key);
+  }
+  // A request on no scope waits for every earlier ticket already.
+  if (scope.scoped) {
+    rpc_scope_wait_for(conn, rpc_scope_snapshot(conn, key));
+  }
+  return 0;
+}
+
+int rpc_request_on(conn_t *conn, uintptr_t key) {
+  return rpc_request_key(conn, key, true);
+}
+
+int rpc_request_after(conn_t *conn, uintptr_t key) {
+  return rpc_request_key(conn, key, false);
+}
+
+void rpc_scope_forget(conn_t *conn, uintptr_t key) {
+  pthread_mutex_lock(&conn->write_mutex);
+  conn->scope_last.erase(key);
+  pthread_mutex_unlock(&conn->write_mutex);
+}
+
+void rpc_scope_retire(conn_t *conn, uintptr_t key) {
+  if (conn == nullptr) {
+    return;
+  }
+  pthread_mutex_lock(&conn->write_mutex);
+  auto it = conn->scope_last.find(key);
+  if (it != conn->scope_last.end()) {
+    if (it->second.ticket != kNoAsyncSequence) {
+      conn->retired_scopes.push_back(it->second);
+    }
+    conn->scope_last.erase(it);
+  }
+  pthread_mutex_unlock(&conn->write_mutex);
+}
+
+int rpc_request_after_retired(conn_t *conn) {
+  if (conn == nullptr || rpc_tls_io.write_conn != conn) {
+    return -1;
+  }
+  for (const rpc_scope_ticket &last : conn->retired_scopes) {
+    rpc_scope_wait_for(conn, last);
+  }
+  conn->write_scope.retired_count = conn->retired_scopes.size();
+  return 0;
+}
+
+uint64_t rpc_request_pending_ticket(conn_t *conn, uintptr_t key) {
+  if (conn == nullptr || rpc_tls_io.write_conn != conn) {
+    return kNoAsyncSequence;
+  }
+  rpc_scope_ticket last = rpc_scope_snapshot(conn, key);
+  return last.lane == conn->write_stream_id ? kNoAsyncSequence : last.ticket;
+}
+
+int rpc_write_start_request_on(conn_t *conn, const int op, uintptr_t key,
+                               unsigned flags) {
   if (conn == nullptr || conn->closed) {
     return -1;
   }
@@ -878,12 +1026,9 @@ int rpc_write_start_request(conn_t *conn, const int op) {
   if (rpc_tls_io.write_conn != nullptr && !request_nested_in_response) {
     return -1;
   }
-  // Capture entry BEFORE the builder lock. Calls already waiting for that
-  // lock overlap this request and must not inherit its later publication.
-  uint64_t dependency =
-      conn->local_request_parity == 0
-          ? __atomic_load_n(&conn->published_async_sequence, __ATOMIC_ACQUIRE)
-          : 0;
+  bool client = conn->local_request_parity == 0;
+  bool scoped = client && key != RPC_SCOPE_ALL;
+  bool host_writes = scoped && key == RPC_SCOPE_HOST_WRITES;
   int call_lock_result = 0;
   if (request_nested_in_response) {
     // Never wait for a call that may itself be waiting for this response's
@@ -896,7 +1041,8 @@ int rpc_write_start_request(conn_t *conn, const int op) {
     return -1;
   }
   bool callback = request_nested_in_response ||
-                  (rpc_tls_io.read_conn == conn && rpc_tls_io.read.op != -1);
+                  (rpc_tls_io.read_conn == conn && rpc_tls_io.read.op != -1) ||
+                  rpc_tls_callback_reply == conn;
   if (lupine_handoff_request_begin(conn, op, callback) < 0 || conn->closed) {
     pthread_mutex_unlock(&conn->call_mutex);
     return -1;
@@ -904,44 +1050,46 @@ int rpc_write_start_request(conn_t *conn, const int op) {
   if (request_nested_in_response) {
     rpc_save_outer_response(conn);
   } else if (pthread_mutex_lock(&conn->write_mutex) != 0) {
-#ifdef VERBOSE
-    std::cerr << "rpc_write_start failed due to rpc_open() < 0 || "
-                 "conns[index].write_mutex lock"
-              << std::endl;
-#endif
     pthread_mutex_unlock(&conn->call_mutex);
     return -1;
   } else {
     rpc_tls_io.write_conn = conn;
   }
 
-  if (rpc_write_queue_reset(conn, 2) < 0) {
-    rpc_release_write_builder(conn, request_nested_in_response);
-    pthread_mutex_unlock(&conn->call_mutex);
-    return -1;
-  }
+  rpc_write_queue_reset(conn);
   conn->request_id = conn->request_id + 2; // leave the last bit the same
   conn->write_id = conn->request_id;
   conn->write_op = op;
-  conn->write_dependency = dependency;
-  conn->write_stream_id = rpc_http2_lane_stream(conn, rpc_tls_lane.id);
+  // Dependencies are taken under the builder lock, in the order requests are
+  // written. Taken earlier, two overlapping requests could both wait on the
+  // same old ticket, and a later one waiting on the newest would not cover the
+  // other. Every request waits only on requests written before it.
+  conn->write_dependency = client && !scoped ? conn->issued_async_sequence : 0;
+  conn->write_awaited = false;
+  conn->write_stream_id =
+      rpc_http2_lane_stream(conn, host_writes ? ~uint64_t{0} : rpc_tls_lane.id);
   if (conn->write_stream_id < 0) {
     rpc_release_write_builder(conn, request_nested_in_response);
     pthread_mutex_unlock(&conn->call_mutex);
     return -1;
   }
+  rpc_request_scope &scope = conn->write_scope;
+  scope.scoped = scoped;
+  scope.publish_connection = !scoped || key == RPC_SCOPE_NONE ||
+                             (flags & RPC_REQUEST_PUBLISH_CONNECTION) != 0;
+  scope.publish_host_writes = host_writes;
+  scope.soft = (flags & RPC_REQUEST_SOFT) != 0;
+  scope.keys.clear();
+  scope.waits.clear();
+  scope.retired_count = 0;
+  if (scoped && !host_writes) {
+    rpc_scope_wait_for(conn, rpc_scope_snapshot(conn, RPC_SCOPE_NONE));
+    rpc_scope_wait_for(conn, rpc_scope_snapshot(conn, RPC_SCOPE_HOST_WRITES));
+    rpc_request_on(conn, key);
+  }
   if (lupine_rpc_stats_path() != nullptr) {
     lupine_rpc_stats_record(op, 1, 0);
   }
-  return 0;
-}
-
-int rpc_write_start_async_request(conn_t *conn, const int op,
-                                  uint64_t *sequence) {
-  if (sequence == nullptr || rpc_write_start_request(conn, op) < 0) {
-    return -1;
-  }
-  *sequence = conn->issued_async_sequence++;
   return 0;
 }
 
@@ -955,20 +1103,10 @@ int rpc_write_start_response(conn_t *conn, const int read_id) {
     return -1;
   }
   if (pthread_mutex_lock(&conn->write_mutex) != 0) {
-#ifdef VERBOSE
-    std::cerr << "rpc_write_start failed due to rpc_open() < 0 || "
-                 "conns[index].write_mutex lock"
-              << std::endl;
-#endif
     return -1;
   }
   rpc_tls_io.write_conn = conn;
-
-  if (rpc_write_queue_reset(conn, 2) < 0) {
-    rpc_tls_io.write_conn = nullptr;
-    pthread_mutex_unlock(&conn->write_mutex);
-    return -1;
-  }
+  rpc_write_queue_reset(conn);
   conn->write_id = read_id;
   conn->write_op = -1;
   conn->write_stream_id = rpc_current_http2_stream(conn);
@@ -981,10 +1119,10 @@ int rpc_write_start_response(conn_t *conn, const int read_id) {
 }
 
 int rpc_write(conn_t *conn, const void *data, const size_t size) {
-  if (size == 0) {
-    return 0;
+  if (size != 0) {
+    conn->write_queue.emplace_back(data, size);
   }
-  return rpc_write_queue_push(conn, rpc_write_cursor(data, size));
+  return 0;
 }
 
 // Rows are queued, not copied, so the caller's buffer must stay valid until
@@ -1010,11 +1148,16 @@ int rpc_copy_alloc(conn_t *conn, const size_t size) {
   if (size == 0) {
     return 0;
   }
-  conn->write_copy_buffer = static_cast<unsigned char *>(malloc(size));
-  if (conn->write_copy_buffer == nullptr) {
-    // Continuing after request serialization runs out of memory would leave
-    // client-visible backend state ambiguous, so fail the process immediately.
-    std::abort();
+  if (size <= sizeof(conn->write_copy_inline)) {
+    conn->write_copy_buffer = rpc_inline_write_buffer(conn);
+  } else {
+    conn->write_copy_buffer = static_cast<unsigned char *>(malloc(size));
+    if (conn->write_copy_buffer == nullptr) {
+      // Continuing after request serialization runs out of memory would leave
+      // client-visible backend state ambiguous, so fail the process
+      // immediately.
+      std::abort();
+    }
   }
   conn->write_copy_capacity = size;
   return 0;
@@ -1041,26 +1184,7 @@ void *rpc_write_buffer(conn_t *conn, size_t size, size_t alignment) {
 
 int rpc_write_cursors(conn_t *conn, const rpc_write_cursor *cursors,
                       size_t count) {
-  if (count == 0) {
-    return 0;
-  }
-  if (conn == nullptr || cursors == nullptr ||
-      count > static_cast<size_t>(INT_MAX) - conn->write_queue.size() ||
-      count > conn->write_queue.max_size() - conn->write_queue.size()) {
-    return -1;
-  }
-
-  try {
-    conn->write_queue.reserve(conn->write_queue.size() + count);
-  } catch (const std::bad_alloc &) {
-    return -1;
-  }
-  for (size_t i = 0; i < count; ++i) {
-    if (cursors[i].data == nullptr && cursors[i].size != 0) {
-      return -1;
-    }
-    conn->write_queue.push_back(cursors[i]);
-  }
+  conn->write_queue.insert(conn->write_queue.end(), cursors, cursors + count);
   return 0;
 }
 
@@ -1075,7 +1199,17 @@ int rpc_write_end(conn_t *conn) {
   }
   bool request = conn->write_op != -1;
   bool request_nested_in_response = rpc_tls_io.nested_write.conn == conn;
-  if (conn->closed) {
+  // Every thread's host-writes requests share one stream, and each caller
+  // reads its own answer off it, so the awaited ones run one exchange at a
+  // time, through rpc_read_end. Nested in a response it does not wait, as for
+  // call_mutex.
+  bool awaited_host_write =
+      request && conn->write_awaited && conn->write_scope.publish_host_writes;
+  if (conn->closed ||
+      (awaited_host_write &&
+       (request_nested_in_response
+            ? pthread_mutex_trylock(&conn->host_writes_mutex)
+            : pthread_mutex_lock(&conn->host_writes_mutex)) != 0)) {
     rpc_release_write_builder(conn, request_nested_in_response);
     if (request) {
       pthread_mutex_unlock(&conn->call_mutex);
@@ -1086,43 +1220,60 @@ int rpc_write_end(conn_t *conn) {
   int32_t write_stream_id = conn->write_stream_id;
   int result = -1;
   bool client_request = request && conn->local_request_parity == 0;
-  // Cache the last lane's FIFO coverage under the existing builder lock.
-  // Switching lanes can resend a fence, but needs no per-thread registry.
-  if (client_request && conn->async_prefix_stream != write_stream_id) {
-    conn->async_prefix_stream = write_stream_id;
-    conn->async_prefix = 0;
-  }
+  // A client request is its wait markers, then {id, op} and its ticket. A
+  // connection-wide one has a single marker, for every ticket published
+  // before it started.
+  rpc_wait_marker fence = {0, 0, conn->write_dependency};
   struct {
-    int marker_id;
-    int marker_op;
-    uint64_t published;
     int request_id;
     int op;
+    uint64_t ticket;
   } header;
   if (conn->write_queue.size() >= 2) {
-    conn->write_queue[0] =
-        rpc_write_cursor(&conn->write_id, sizeof(conn->write_id));
-    conn->write_queue[1] =
-        rpc_write_cursor(&conn->write_op, sizeof(conn->write_op));
-    if (client_request && conn->write_dependency > conn->async_prefix) {
-      header = {0, 0, conn->write_dependency, write_id, conn->write_op};
-      conn->write_queue[0] = rpc_write_cursor(&header, sizeof(header));
-      conn->write_queue[1] = {};
+    // Only a request nobody waits for takes a ticket. Tickets are dense: one is
+    // taken only by a request that is written, under the builder lock, and
+    // given back below if the write fails.
+    bool ticketed = client_request && !conn->write_awaited;
+    conn->write_ticket =
+        ticketed ? conn->issued_async_sequence++ : kNoAsyncSequence;
+    if (client_request) {
+      const std::vector<rpc_wait_marker> &waits = conn->write_scope.waits;
+      conn->write_queue[0] =
+          conn->write_dependency > 0
+              ? rpc_write_cursor(&fence, sizeof(fence))
+              : rpc_write_cursor(waits.data(), waits.size() * sizeof(waits[0]));
+      header = {write_id, conn->write_op, conn->write_ticket};
+      conn->write_queue[1] = rpc_write_cursor(&header, sizeof(header));
+    } else {
+      conn->write_queue[0] =
+          rpc_write_cursor(&conn->write_id, sizeof(conn->write_id));
+      conn->write_queue[1] =
+          rpc_write_cursor(&conn->write_op, sizeof(conn->write_op));
     }
-    result = rpc_http2_write_stream(conn, write_stream_id, conn->write_queue);
-    if (result == 0 && client_request) {
-      conn->async_prefix = std::max(conn->async_prefix, conn->write_dependency);
-      uint64_t published = conn->issued_async_sequence;
-      if (published !=
-          __atomic_load_n(&conn->published_async_sequence, __ATOMIC_RELAXED)) {
-        // Own-lane FIFO extends a contiguous prefix by one. A gap may belong
-        // to an overlapping producer and must still be fenced on the next call.
-        if (published == conn->async_prefix + 1) {
-          conn->async_prefix = published;
-        }
-        __atomic_store_n(&conn->published_async_sequence, published,
-                         __ATOMIC_RELEASE);
+    result =
+        rpc_http2_write_stream(conn, write_stream_id, conn->write_queue.data(),
+                               conn->write_queue.size());
+    if (result != 0 && ticketed) {
+      --conn->issued_async_sequence;
+    }
+    if (result == 0 && ticketed) {
+      // Later requests on the same objects, or connection-wide ones, order
+      // themselves behind this one.
+      const rpc_request_scope &scope = conn->write_scope;
+      rpc_scope_ticket last{conn->write_ticket, write_stream_id};
+      if (scope.publish_connection) {
+        conn->connection_last = last;
       }
+      if (scope.publish_host_writes) {
+        conn->host_writes_last = last;
+      }
+      for (uintptr_t key : scope.keys) {
+        conn->scope_last[key] = last;
+      }
+      // This ticket now stands for the retired scopes it waited for.
+      conn->retired_scopes.erase(conn->retired_scopes.begin(),
+                                 conn->retired_scopes.begin() +
+                                     scope.retired_count);
     }
   }
   rpc_release_write_builder(conn, request_nested_in_response);
@@ -1135,9 +1286,14 @@ int rpc_write_end(conn_t *conn) {
     // Keep that stream's request/response exchange serialized so a caller can
     // read its response directly without an application-level dispatcher.
     if (result == 0 && conn->local_request_parity == 1) {
-      rpc_tls_io.held_call_lock = conn;
+      rpc_tls_io.held_exchange_lock = &conn->call_mutex;
     } else {
       pthread_mutex_unlock(&conn->call_mutex);
+    }
+    if (awaited_host_write && result == 0) {
+      rpc_tls_io.held_exchange_lock = &conn->host_writes_mutex;
+    } else if (awaited_host_write) {
+      pthread_mutex_unlock(&conn->host_writes_mutex);
     }
   }
   return result == 0 ? write_id : -1;

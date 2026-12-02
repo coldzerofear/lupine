@@ -779,7 +779,7 @@ nvmlDeviceGetBridgeChipInfo(nvmlDevice_t device,
 /**
  * @param device SEND_ONLY
  * @param infoCount SEND_RECV
- * @param infos RECV_ONLY LENGTH:infoCount
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
  */
 nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t device,
                                                      unsigned int *infoCount,
@@ -787,7 +787,7 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t device,
 /**
  * @param device SEND_ONLY
  * @param infoCount SEND_RECV
- * @param infos RECV_ONLY LENGTH:infoCount
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
  */
 nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v3(nvmlDevice_t device,
                                                       unsigned int *infoCount,
@@ -795,7 +795,7 @@ nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v3(nvmlDevice_t device,
 /**
  * @param device SEND_ONLY
  * @param infoCount SEND_RECV
- * @param infos RECV_ONLY LENGTH:infoCount
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
  */
 nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses_v3(
     nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos);
@@ -1173,12 +1173,10 @@ nvmlReturn_t nvmlDeviceGetNvLinkRemoteDeviceType(
     nvmlDevice_t device, unsigned int link,
     nvmlIntNvLinkDeviceType_t *pNvLinkDeviceType);
 /**
- * @disabled client - manual client tracks the server owning the event set
  * @param set RECV_ONLY
  */
 nvmlReturn_t nvmlEventSetCreate(nvmlEventSet_t *set);
 /**
- * @disabled client - manual client routes through the device owning the registration
  * @param device SEND_ONLY
  * @param eventTypes SEND_ONLY
  * @param set SEND_ONLY
@@ -1193,7 +1191,6 @@ nvmlReturn_t nvmlDeviceRegisterEvents(nvmlDevice_t device,
 nvmlReturn_t nvmlDeviceGetSupportedEventTypes(nvmlDevice_t device,
                                               unsigned long long *eventTypes);
 /**
- * @disabled client - manual client tracks the server owning the event set
  * @param set SEND_ONLY
  * @param data RECV_ONLY
  * @param timeoutms SEND_ONLY
@@ -1201,7 +1198,6 @@ nvmlReturn_t nvmlDeviceGetSupportedEventTypes(nvmlDevice_t device,
 nvmlReturn_t nvmlEventSetWait_v2(nvmlEventSet_t set, nvmlEventData_t *data,
                                  unsigned int timeoutms);
 /**
- * @disabled client - manual client tracks the server owning the event set
  * @param set SEND_ONLY
  */
 nvmlReturn_t nvmlEventSetFree(nvmlEventSet_t set);
@@ -1272,7 +1268,7 @@ nvmlReturn_t nvmlDeviceGetGridLicensableFeatures_v4(
 /**
  * @param device SEND_ONLY
  * @param processSamplesCount SEND_RECV
- * @param utilization RECV_ONLY LENGTH:processSamplesCount
+ * @param utilization RECV_ONLY NULLABLE LENGTH:processSamplesCount ON_SUCCESS
  * @param lastSeenTimeStamp SEND_ONLY
  */
 nvmlReturn_t nvmlDeviceGetProcessUtilization(
@@ -1969,19 +1965,51 @@ nvmlReturn_t
 nvmlDeviceSetNvLinkDeviceLowPowerThreshold(nvmlDevice_t device,
                                            nvmlNvLinkPowerThres_t *info);
 
-// Registry-only operations without API declarations above. The code generator
-// reads these annotations directly; the C++ parser intentionally ignores them.
-#if 0
-/** @disabled */
-void nvmlDeviceGetComputeRunningProcesses();
-/** @disabled */
-void nvmlDeviceGetComputeRunningProcesses_v2();
-/** @disabled */
-void nvmlDeviceGetGraphicsRunningProcesses();
-/** @disabled */
-void nvmlDeviceGetGraphicsRunningProcesses_v2();
-/** @disabled */
-void nvmlDeviceGetMPSComputeRunningProcesses();
-/** @disabled */
-void nvmlDeviceGetMPSComputeRunningProcesses_v2();
-#endif
+
+#undef nvmlDeviceGetComputeRunningProcesses
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v1_t *infos);
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v2(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v2_t *infos);
+
+#undef nvmlDeviceGetGraphicsRunningProcesses
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v1_t *infos);
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v2(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v2_t *infos);
+
+#undef nvmlDeviceGetMPSComputeRunningProcesses
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v1_t *infos);
+/**
+ * @param device SEND_ONLY
+ * @param infoCount SEND_RECV
+ * @param infos RECV_ONLY NULLABLE LENGTH:infoCount ON_SUCCESS
+ */
+nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses_v2(nvmlDevice_t device,
+    unsigned int *infoCount, nvmlProcessInfo_v2_t *infos);

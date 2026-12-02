@@ -34,6 +34,12 @@ typedef struct {
 } lupine_nvmlTemperature_t;
 #endif
 
+static nvmlReturn_t lupine_rpc_nvmlDeviceGetCount_v2(conn_t *conn,
+                                                     unsigned int *deviceCount);
+static nvmlReturn_t
+lupine_rpc_nvmlDeviceGetHandleByIndex_v2(conn_t *conn, unsigned int index,
+                                         nvmlDevice_t *device);
+
 namespace {
 
 struct lupine_nvml_remote_device {
@@ -46,6 +52,7 @@ struct lupine_nvml_remote_device {
 std::vector<lupine_nvml_remote_device> devices;
 bool devices_ready = false;
 std::mutex devices_mutex;
+std::mutex lifecycle_mutex;
 
 // Real NVML reference counts init/shutdown; this shim connects lazily, so
 // without a counter it could never report UNINITIALIZED.
@@ -66,41 +73,23 @@ nvmlReturn_t rpc_error() {
   return nvml_initialized() ? NVML_ERROR_UNKNOWN : NVML_ERROR_UNINITIALIZED;
 }
 
-void *nvml_transport_dispatch(void *argument) {
-  auto *connection = static_cast<conn_t *>(argument);
-  while (!connection->closed) {
-    int op = rpc_dispatch(connection, 1);
-    if (op < 0 || connection->closed) {
-      break;
-    }
-    if (rpc_read_end(connection) < 0) {
-      break;
-    }
-  }
-  return nullptr;
-}
-
 const lupine_client_transport_config &nvml_transport_config() {
   static const auto config = [] {
     lupine_client_transport_config config;
     config.dial_policy = lupine_client_dial_policy::single_attempt;
     config.strict_endpoints = true;
     config.log_missing_server = true;
-    config.dispatch = nvml_transport_dispatch;
     config.connection_kind = "nvml";
     return config;
   }();
   return config;
 }
 
-void nvml_retire_thread_lane(uint64_t lane_id) {
-  lupine_client_transport_retire_lane(lane_id);
-}
-
 pthread_once_t nvml_rpc_lifecycle_once = PTHREAD_ONCE_INIT;
 
 void nvml_install_rpc_lifecycle_hooks() {
-  const rpc_lifecycle_hooks hooks = {nullptr, nvml_retire_thread_lane, nullptr};
+  const rpc_lifecycle_hooks hooks = {
+      nullptr, lupine_client_transport_retire_lane, nullptr};
   if (rpc_set_lifecycle_hooks(&hooks) < 0) {
     LUPINE_LOG_ERROR("Failed to install NVML RPC lifecycle hooks");
   }
@@ -123,6 +112,7 @@ conn_t *connection(unsigned int index = 0) {
 
 void close_connections() {
   lupine_client_transport_close();
+  std::lock_guard<std::mutex> lock(devices_mutex);
   devices_ready = false;
   devices.clear();
 }
@@ -141,46 +131,6 @@ lupine_nvml_remote_device *mapped_device(nvmlDevice_t device) {
   return &devices[(value - begin) / sizeof(lupine_nvml_remote_device)];
 }
 
-nvmlReturn_t call_no_args_on(conn_t *c, int op) {
-  nvmlReturn_t result = rpc_error();
-  if (c == nullptr || rpc_write_start_request(c, op) < 0 ||
-      rpc_wait_for_response(c) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  return result;
-}
-
-nvmlReturn_t call_uint_out_on(conn_t *c, int op, unsigned int *value) {
-  nvmlReturn_t result = rpc_error();
-  unsigned int temp = 0;
-  if (c == nullptr || rpc_write_start_request(c, op) < 0 ||
-      rpc_wait_for_response(c) < 0 || rpc_read(c, &temp, sizeof(temp)) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  if (value != nullptr) {
-    *value = temp;
-  }
-  return result;
-}
-
-nvmlReturn_t call_device_from_index_on(conn_t *c, int op, unsigned int index,
-                                       nvmlDevice_t *device) {
-  nvmlReturn_t result = rpc_error();
-  nvmlDevice_t temp = nullptr;
-  if (c == nullptr || rpc_write_start_request(c, op) < 0 ||
-      rpc_write(c, &index, sizeof(index)) < 0 || rpc_wait_for_response(c) < 0 ||
-      rpc_read(c, &temp, sizeof(temp)) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  if (device != nullptr) {
-    *device = temp;
-  }
-  return result;
-}
-
 nvmlReturn_t ensure_devices() {
   if (!nvml_initialized() || open_connection() < 0) {
     return rpc_error();
@@ -195,16 +145,14 @@ nvmlReturn_t ensure_devices() {
   for (unsigned int i = 0; i < connection_count; ++i) {
     conn_t *conn = lupine_client_transport_connection(i);
     unsigned int count = 0;
-    nvmlReturn_t result =
-        call_uint_out_on(conn, RPC_nvmlDeviceGetCount_v2, &count);
+    nvmlReturn_t result = lupine_rpc_nvmlDeviceGetCount_v2(conn, &count);
     if (result != NVML_SUCCESS) {
       devices.clear();
       return result;
     }
     for (unsigned int ordinal = 0; ordinal < count; ++ordinal) {
       nvmlDevice_t remote = nullptr;
-      result = call_device_from_index_on(
-          conn, RPC_nvmlDeviceGetHandleByIndex_v2, ordinal, &remote);
+      result = lupine_rpc_nvmlDeviceGetHandleByIndex_v2(conn, ordinal, &remote);
       if (result != NVML_SUCCESS) {
         devices.clear();
         return result;
@@ -279,136 +227,17 @@ conn_t *connection_for_device(nvmlDevice_t *device) {
   return connection(mapped->conn_index);
 }
 
-nvmlReturn_t call_device_string(int op, nvmlDevice_t device, char *value,
-                                unsigned int length) {
-  conn_t *c = connection_for_device(&device);
-  nvmlReturn_t result = rpc_error();
-  if (c == nullptr || rpc_write_start_request(c, op) < 0 ||
-      rpc_write(c, &device, sizeof(device)) < 0 ||
-      rpc_write(c, &length, sizeof(length)) < 0 ||
-      rpc_wait_for_response(c) < 0 ||
-      (length != 0 && rpc_read(c, value, length) < 0) ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  return result;
-}
-
-nvmlReturn_t call_processes(int op, nvmlDevice_t device,
-                            unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  conn_t *c = connection_for_device(&device);
-  nvmlReturn_t result = rpc_error();
-  unsigned int requested_count = infoCount == nullptr ? 0 : *infoCount;
-  int has_infos = infos == nullptr ? 0 : 1;
-  unsigned int returned_count = 0;
-  unsigned int copied_count = 0;
-  if (c == nullptr || rpc_write_start_request(c, op) < 0 ||
-      rpc_write(c, &device, sizeof(device)) < 0 ||
-      rpc_write(c, &requested_count, sizeof(requested_count)) < 0 ||
-      rpc_write(c, &has_infos, sizeof(has_infos)) < 0 ||
-      rpc_wait_for_response(c) < 0 ||
-      rpc_read(c, &returned_count, sizeof(returned_count)) < 0 ||
-      rpc_read(c, &copied_count, sizeof(copied_count)) < 0 ||
-      (copied_count != 0 &&
-       rpc_read(c, infos, copied_count * sizeof(*infos)) < 0) ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  if (infoCount != nullptr) {
-    *infoCount = returned_count;
-  }
-  return result;
-}
-
-nvmlReturn_t call_event_set_create(nvmlEventSet_t *set) {
-  conn_t *c = connection();
-  nvmlReturn_t result = rpc_error();
-  nvmlEventSet_t temp = nullptr;
-  if (c == nullptr || rpc_write_start_request(c, RPC_nvmlEventSetCreate) < 0 ||
-      rpc_wait_for_response(c) < 0 || rpc_read(c, &temp, sizeof(temp)) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  if (set != nullptr) {
-    *set = temp;
-  }
-  return result;
-}
-
-nvmlReturn_t call_event_set_free(nvmlEventSet_t set) {
-  conn_t *c = connection();
-  nvmlReturn_t result = rpc_error();
-  if (c == nullptr || rpc_write_start_request(c, RPC_nvmlEventSetFree) < 0 ||
-      rpc_write(c, &set, sizeof(set)) < 0 || rpc_wait_for_response(c) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  return result;
-}
-
-nvmlReturn_t call_event_set_wait(nvmlEventSet_t set, nvmlEventData_t *data,
-                                 unsigned int timeoutms) {
-  conn_t *c = connection();
-  nvmlReturn_t result = rpc_error();
-  nvmlEventData_t temp = {};
-  if (c == nullptr || rpc_write_start_request(c, RPC_nvmlEventSetWait_v2) < 0 ||
-      rpc_write(c, &set, sizeof(set)) < 0 ||
-      rpc_write(c, &timeoutms, sizeof(timeoutms)) < 0 ||
-      rpc_wait_for_response(c) < 0 || rpc_read(c, &temp, sizeof(temp)) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  if (data != nullptr) {
-    *data = temp;
-  }
-  return result;
-}
-
-nvmlReturn_t call_device_register_events(nvmlDevice_t device,
-                                         unsigned long long eventTypes,
-                                         nvmlEventSet_t set) {
-  conn_t *c = connection_for_device(&device);
-  nvmlReturn_t result = rpc_error();
-  if (c == nullptr ||
-      rpc_write_start_request(c, RPC_nvmlDeviceRegisterEvents) < 0 ||
-      rpc_write(c, &device, sizeof(device)) < 0 ||
-      rpc_write(c, &eventTypes, sizeof(eventTypes)) < 0 ||
-      rpc_write(c, &set, sizeof(set)) < 0 || rpc_wait_for_response(c) < 0 ||
-      rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-    return rpc_error();
-  }
-  return result;
-}
-
 } // namespace
 
-#ifdef nvmlInit
 #undef nvmlInit
-#endif
-#ifdef nvmlDeviceGetCount
 #undef nvmlDeviceGetCount
-#endif
-#ifdef nvmlDeviceGetHandleByIndex
 #undef nvmlDeviceGetHandleByIndex
-#endif
-#ifdef nvmlDeviceGetHandleByPciBusId
 #undef nvmlDeviceGetHandleByPciBusId
-#endif
-#ifdef nvmlDeviceGetPciInfo
 #undef nvmlDeviceGetPciInfo
-#endif
-#ifdef nvmlDeviceGetComputeRunningProcesses
 #undef nvmlDeviceGetComputeRunningProcesses
-#endif
-#ifdef nvmlDeviceGetGraphicsRunningProcesses
 #undef nvmlDeviceGetGraphicsRunningProcesses
-#endif
-#ifdef nvmlDeviceGetMPSComputeRunningProcesses
 #undef nvmlDeviceGetMPSComputeRunningProcesses
-#endif
-#ifdef nvmlEventSetWait
 #undef nvmlEventSetWait
-#endif
 
 // Real NVML answers this one without nvmlInit, so rename the generated entry
 // point and re-export it below with the gate lifted.
@@ -420,77 +249,64 @@ nvmlReturn_t call_device_register_events(nvmlDevice_t device,
 
 extern "C" nvmlReturn_t nvmlSystemGetNVMLVersion(char *version,
                                                  unsigned int length) {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex);
   uninitialized_entry_point guard;
   return lupine_nvmlSystemGetNVMLVersion_gated(version, length);
 }
 
-extern "C" nvmlReturn_t nvmlInit_v2(void) {
-  init_refcount.fetch_add(1, std::memory_order_acq_rel);
+template <typename Init>
+static nvmlReturn_t nvml_init_all_connections(Init &&init_conn) {
+  std::lock_guard<std::mutex> lock(lifecycle_mutex);
+  bool first = init_refcount.load(std::memory_order_relaxed) == 0;
+  uninitialized_entry_point guard;
   if (open_connection() < 0) {
-    init_refcount.fetch_sub(1, std::memory_order_acq_rel);
     return NVML_ERROR_UNKNOWN;
   }
-  nvmlReturn_t first_error = NVML_SUCCESS;
   unsigned int connection_count = lupine_client_transport_size();
   for (unsigned int i = 0; i < connection_count; ++i) {
-    nvmlReturn_t result =
-        call_no_args_on(lupine_client_transport_connection(i), RPC_nvmlInit_v2);
-    if (result != NVML_SUCCESS && first_error == NVML_SUCCESS) {
-      first_error = result;
+    nvmlReturn_t result = init_conn(lupine_client_transport_connection(i));
+    if (result != NVML_SUCCESS) {
+      for (unsigned int j = 0; j < i; ++j) {
+        lupine_rpc_nvmlShutdown(lupine_client_transport_connection(j));
+      }
+      if (first) {
+        close_connections();
+      }
+      return result;
     }
   }
-  return first_error;
+  init_refcount.fetch_add(1, std::memory_order_acq_rel);
+  return NVML_SUCCESS;
+}
+
+extern "C" nvmlReturn_t nvmlInit_v2(void) {
+  return nvml_init_all_connections(lupine_rpc_nvmlInit_v2);
 }
 
 extern "C" nvmlReturn_t nvmlInit(void) { return nvmlInit_v2(); }
 
 extern "C" nvmlReturn_t nvmlInitWithFlags(unsigned int flags) {
-  init_refcount.fetch_add(1, std::memory_order_acq_rel);
-  if (open_connection() < 0) {
-    init_refcount.fetch_sub(1, std::memory_order_acq_rel);
-    return NVML_ERROR_UNKNOWN;
-  }
-  nvmlReturn_t first_error = NVML_SUCCESS;
-  unsigned int connection_count = lupine_client_transport_size();
-  for (unsigned int i = 0; i < connection_count; ++i) {
-    conn_t *c = lupine_client_transport_connection(i);
-    nvmlReturn_t result = rpc_error();
-    if (rpc_write_start_request(c, RPC_nvmlInitWithFlags) < 0 ||
-        rpc_write(c, &flags, sizeof(flags)) < 0 ||
-        rpc_wait_for_response(c) < 0 ||
-        rpc_read(c, &result, sizeof(result)) < 0 || rpc_read_end(c) < 0) {
-      result = rpc_error();
-    }
-    if (result != NVML_SUCCESS && first_error == NVML_SUCCESS) {
-      first_error = result;
-    }
-  }
-  return first_error;
+  return nvml_init_all_connections([flags](conn_t *conn) {
+    return lupine_rpc_nvmlInitWithFlags(conn, flags);
+  });
 }
 
 extern "C" nvmlReturn_t nvmlShutdown(void) {
-  // Claim a reference up front so an unmatched shutdown fails and concurrent
-  // callers cannot tear the connections down twice.
-  int previous = init_refcount.load(std::memory_order_acquire);
-  do {
-    if (previous <= 0) {
-      return NVML_ERROR_UNINITIALIZED;
-    }
-  } while (!init_refcount.compare_exchange_weak(previous, previous - 1,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire));
-  bool last = previous == 1;
-
-  if (lupine_client_transport_size() == 0) {
-    return NVML_SUCCESS;
+  std::lock_guard<std::mutex> lock(lifecycle_mutex);
+  int previous = init_refcount.load(std::memory_order_relaxed);
+  if (previous <= 0) {
+    return NVML_ERROR_UNINITIALIZED;
   }
-  unsigned int count = lupine_client_transport_size();
+  bool last = previous == 1;
+  init_refcount.store(previous - 1, std::memory_order_release);
 
+  uninitialized_entry_point guard;
+  unsigned int count = lupine_client_transport_size();
   // The server refcounts too, so forward every shutdown, not just the last.
   nvmlReturn_t first_error = NVML_SUCCESS;
   for (unsigned int i = 0; i < count; ++i) {
-    nvmlReturn_t result = call_no_args_on(lupine_client_transport_connection(i),
-                                          RPC_nvmlShutdown);
+    nvmlReturn_t result =
+        lupine_rpc_nvmlShutdown(lupine_client_transport_connection(i));
     if (result != NVML_SUCCESS && first_error == NVML_SUCCESS) {
       first_error = result;
     }
@@ -576,30 +392,10 @@ extern "C" nvmlReturn_t nvmlInternalGetExportTable(const void **ppExportTable,
   return NVML_SUCCESS;
 }
 
-extern "C" nvmlReturn_t nvmlEventSetCreate(nvmlEventSet_t *set) {
-  return call_event_set_create(set);
-}
-
-extern "C" nvmlReturn_t nvmlEventSetFree(nvmlEventSet_t set) {
-  return call_event_set_free(set);
-}
-
-extern "C" nvmlReturn_t nvmlEventSetWait_v2(nvmlEventSet_t set,
-                                            nvmlEventData_t *data,
-                                            unsigned int timeoutms) {
-  return call_event_set_wait(set, data, timeoutms);
-}
-
 extern "C" nvmlReturn_t nvmlEventSetWait(nvmlEventSet_t set,
                                          nvmlEventData_t *data,
                                          unsigned int timeoutms) {
   return nvmlEventSetWait_v2(set, data, timeoutms);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceRegisterEvents(nvmlDevice_t device,
-                                                 unsigned long long eventTypes,
-                                                 nvmlEventSet_t set) {
-  return call_device_register_events(device, eventTypes, set);
 }
 
 extern "C" nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
@@ -646,8 +442,10 @@ extern "C" nvmlReturn_t nvmlDeviceGetHandleByPciBusId(const char *pciBusId,
 
 extern "C" nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t device, char *name,
                                           unsigned int length) {
+  nvmlDevice_t remote_device = device;
+  conn_t *conn = connection_for_device(&remote_device);
   nvmlReturn_t result =
-      call_device_string(RPC_nvmlDeviceGetName, device, name, length);
+      lupine_rpc_nvmlDeviceGetName(conn, remote_device, name, length);
   if (result != NVML_SUCCESS || name == nullptr || length == 0) {
     return result;
   }
@@ -696,40 +494,4 @@ extern "C" nvmlReturn_t nvmlDeviceGetPciInfo_v2(nvmlDevice_t device,
 extern "C" nvmlReturn_t nvmlDeviceGetPciInfo(nvmlDevice_t device,
                                              nvmlPciInfo_t *pci) {
   return nvmlDeviceGetPciInfo_v3(device, pci);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetComputeRunningProcesses(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetComputeRunningProcesses, device,
-                        infoCount, infos);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v2(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetComputeRunningProcesses_v2, device,
-                        infoCount, infos);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetGraphicsRunningProcesses, device,
-                        infoCount, infos);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v2(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetGraphicsRunningProcesses_v2, device,
-                        infoCount, infos);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetMPSComputeRunningProcesses, device,
-                        infoCount, infos);
-}
-
-extern "C" nvmlReturn_t nvmlDeviceGetMPSComputeRunningProcesses_v2(
-    nvmlDevice_t device, unsigned int *infoCount, nvmlProcessInfo_t *infos) {
-  return call_processes(RPC_nvmlDeviceGetMPSComputeRunningProcesses_v2, device,
-                        infoCount, infos);
 }

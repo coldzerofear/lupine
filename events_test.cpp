@@ -2,10 +2,6 @@
 
 #include <iostream>
 
-// events.cpp's conn-aware wrapper binds the routing resolver; the policy tests
-// below inject their own, so a stub satisfies the link without routing.
-extern "C" conn_t *lupine_rpc_conn_for_event(CUevent) { return nullptr; }
-
 namespace {
 
 conn_t *const kConnA = reinterpret_cast<conn_t *>(0x1000);
@@ -86,23 +82,14 @@ bool test_rerecord_forces_fresh_query() {
 
 bool test_eviction_is_oldest_recorded() {
   lupine_event_table table;
-  CUevent events[kLupineEventQueryBatch];
-  uint64_t recorded[kLupineEventQueryBatch];
-  for (uintptr_t i = 0; i < kLupineEventQueryBatch + 1; ++i) {
+  for (uintptr_t i = 0; i < kLupineEventSlots + 1; ++i) {
     lupine_event_invalidate_completion(&table, fake_event(i));
   }
   uint64_t newest_recorded = 0;
-  if (!lupine_event_query_needed(&table, fake_event(kLupineEventQueryBatch),
+  if (!lupine_event_query_needed(&table, fake_event(kLupineEventSlots),
                                  &newest_recorded) ||
-      newest_recorded != kLupineEventQueryBatch + 1) {
+      newest_recorded != kLupineEventSlots + 1) {
     std::cerr << "FAIL: newest event lost its slot\n";
-    return false;
-  }
-  uint32_t count = lupine_event_collect_query_batch(
-      &table, fake_event(kLupineEventQueryBatch), kConnA, resolve_all_to_a,
-      events, recorded);
-  if (batch_contains(events, count, fake_event(0))) {
-    std::cerr << "FAIL: oldest recorded event was not evicted\n";
     return false;
   }
   uint64_t untracked_recorded = 1;
@@ -188,54 +175,84 @@ bool test_destroyed_event_is_removed_from_prefetch() {
   return true;
 }
 
-bool test_pending_dtoh_suppresses_local_answer() {
+// A watched record whose completion is being pushed answers NOT_READY here,
+// asking the server every so often; a pushed completion answers SUCCESS.
+bool test_pushed_record_answers_not_ready_once() {
   lupine_event_table table;
   CUevent event = fake_event(0);
   uint64_t recorded = 0;
-  lupine_event_invalidate_completion(&table, event);
-  if (!lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: first record did not require a query\n";
+  bool not_ready = false;
+  if (lupine_event_invalidate_completion(&table, event, true) != 0) {
+    std::cerr << "FAIL: an unwatched record asked for a push\n";
     return false;
   }
-  CUresult result = CUDA_SUCCESS;
-  lupine_event_cache_completions(&table, &event, &recorded, &result, 1);
-  lupine_event_stale_semaphore_add(&table, 1);
-  if (!lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: pending async copy was answered locally\n";
+  lupine_event_watch(&table, event);
+  uint64_t pushed = lupine_event_invalidate_completion(&table, event, true);
+  if (pushed == 0 ||
+      lupine_event_query_needed(&table, event, &recorded, &not_ready) ||
+      !not_ready) {
+    std::cerr << "FAIL: a pushed record did not answer NOT_READY locally\n";
     return false;
   }
-  lupine_event_stale_semaphore_add(&table, -1);
-  if (lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: drained copy still forced a round trip\n";
+  for (uint32_t i = 1; i < kLupineEventLocalAnswers; ++i) {
+    not_ready = false;
+    if (lupine_event_query_needed(&table, event, &recorded, &not_ready) ||
+        !not_ready) {
+      std::cerr << "FAIL: a pushed record stopped answering locally early\n";
+      return false;
+    }
+  }
+  not_ready = false;
+  if (!lupine_event_query_needed(&table, event, &recorded, &not_ready) ||
+      not_ready) {
+    std::cerr << "FAIL: a pushed record never asked the server\n";
+    return false;
+  }
+  lupine_event_invalidate_completion(&table, event, true);
+  complete(&table, &event, &recorded, 1);
+  not_ready = false;
+  if (!lupine_event_query_needed(&table, event, &recorded, &not_ready) &&
+      !not_ready) {
+    std::cerr << "FAIL: a stale push answered the newer record\n";
+    return false;
+  }
+  pushed = lupine_event_invalidate_completion(&table, event, true);
+  complete(&table, &event, &pushed, 1);
+  not_ready = false;
+  if (lupine_event_query_needed(&table, event, &recorded, &not_ready) ||
+      not_ready) {
+    std::cerr << "FAIL: a pushed completion did not answer SUCCESS\n";
     return false;
   }
   return true;
 }
 
-// The reason the state is a total and not a flag: a response delivers only the
-// copies for the stream it synchronized, so clearing on any delivery would
-// hand back a stale local answer while another stream's copy is still owed.
-bool test_partially_drained_dtoh_stays_pending() {
+// Anything seen complete that may cover a record makes its query ask: a
+// synchronize covers every record before it, and a later record's completion
+// covers the earlier ones.
+bool test_observation_makes_pushed_record_ask() {
   lupine_event_table table;
-  CUevent event = fake_event(0);
+  CUevent first = fake_event(0);
+  CUevent second = fake_event(1);
   uint64_t recorded = 0;
-  CUresult result = CUDA_SUCCESS;
-  lupine_event_invalidate_completion(&table, event);
-  if (!lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: first record did not require a query\n";
+  bool not_ready = false;
+  lupine_event_invalidate_completion(&table, first);
+  lupine_event_invalidate_completion(&table, second);
+  lupine_event_watch(&table, first);
+  lupine_event_watch(&table, second);
+  lupine_event_invalidate_completion(&table, first, true);
+  lupine_event_observe_synchronize(&table);
+  if (!lupine_event_query_needed(&table, first, &recorded, &not_ready) ||
+      not_ready) {
+    std::cerr << "FAIL: a synchronize did not make the pushed record ask\n";
     return false;
   }
-  lupine_event_cache_completions(&table, &event, &recorded, &result, 1);
-  lupine_event_stale_semaphore_add(&table, 1);
-  lupine_event_stale_semaphore_add(&table, 1);
-  lupine_event_stale_semaphore_add(&table, -1);
-  if (!lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: partially drained copies were treated as complete\n";
-    return false;
-  }
-  lupine_event_stale_semaphore_add(&table, -1);
-  if (lupine_event_query_needed(&table, event, &recorded)) {
-    std::cerr << "FAIL: fully drained copies still forced a round trip\n";
+  lupine_event_invalidate_completion(&table, first, true);
+  uint64_t later = lupine_event_invalidate_completion(&table, second, true);
+  complete(&table, &second, &later, 1);
+  if (!lupine_event_query_needed(&table, first, &recorded, &not_ready) ||
+      not_ready) {
+    std::cerr << "FAIL: a later completion did not make the record ask\n";
     return false;
   }
   return true;
@@ -250,8 +267,8 @@ int main() {
       !test_prefetch_batch_excludes_and_filters() ||
       !test_query_results_cache_only_successes() ||
       !test_destroyed_event_is_removed_from_prefetch() ||
-      !test_pending_dtoh_suppresses_local_answer() ||
-      !test_partially_drained_dtoh_stays_pending()) {
+      !test_pushed_record_answers_not_ready_once() ||
+      !test_observation_makes_pushed_record_ask()) {
     return 1;
   }
   std::cout << "event completion tracking tests passed\n";

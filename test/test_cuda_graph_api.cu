@@ -64,10 +64,18 @@ int main() {
   CUgraphNode depA[] = {A};
   DRV(cuGraphAddEmptyNode(&B, graph, depA, 1));
 
+  CUgraphNode depB[] = {B};
+  CUDA_HOST_NODE_PARAMS null_hp = {};
+  CUgraphNode untouched_node = reinterpret_cast<CUgraphNode>(0x1234);
+  CHECK(cuGraphAddHostNode(&untouched_node, graph, depB, 1, &null_hp) ==
+            CUDA_ERROR_INVALID_VALUE,
+        "cuGraphAddHostNode rejects null fn");
+  CHECK(untouched_node == reinterpret_cast<CUgraphNode>(0x1234),
+        "cuGraphAddHostNode preserves output on null fn");
+
   CUDA_HOST_NODE_PARAMS hp = {};
   hp.fn = host_cb;
   hp.userData = (void *)0xCAFEF00D;
-  CUgraphNode depB[] = {B};
   DRV(cuGraphAddHostNode(&C, graph, depB, 1, &hp));
 
   CUgraphNode depBC[] = {B, C};
@@ -199,8 +207,7 @@ int main() {
     size_t pc = 2;
     CUgraphNode pbuf[4] = {sentinel, sentinel, sentinel, sentinel};
     CHECK(cuGraphGetNodes(graph, pbuf, &pc) == CUDA_SUCCESS && pc == 2 &&
-              pbuf[0] != sentinel && pbuf[1] != sentinel &&
-              pbuf[2] == sentinel,
+              pbuf[0] != sentinel && pbuf[1] != sentinel && pbuf[2] == sentinel,
           "cuGraphGetNodes partial capacity: 2 filled, rest untouched");
     pc = 2;
     CUgraphNode pf[4] = {sentinel, sentinel, sentinel, sentinel};
@@ -221,6 +228,8 @@ int main() {
   DRV(cuGraphHostNodeGetParams(C, &got));
   CHECK(got.fn == host_cb && got.userData == (void *)0xCAFEF00D,
         "cuGraphHostNodeGetParams returns original fn/userData");
+  CHECK(cuGraphHostNodeSetParams(C, &null_hp) == CUDA_ERROR_INVALID_VALUE,
+        "cuGraphHostNodeSetParams rejects null fn");
   CUDA_HOST_NODE_PARAMS np = {};
   np.fn = host_cb;
   np.userData = (void *)0xBEEF;
@@ -232,8 +241,16 @@ int main() {
 
   CUgraphExec exec;
   DRV(cuGraphInstantiateWithFlags(&exec, graph, 0));
+  CHECK(cuGraphExecHostNodeSetParams(exec, C, &null_hp) ==
+            CUDA_ERROR_INVALID_VALUE,
+        "cuGraphExecHostNodeSetParams rejects null fn");
   CUstream stream;
   DRV(cuStreamCreate(&stream, 0));
+  CHECK(cuLaunchHostFunc(stream, nullptr, nullptr) == CUDA_ERROR_INVALID_VALUE,
+        "cuLaunchHostFunc rejects null fn");
+  CHECK(cuStreamAddCallback(stream, nullptr, nullptr, 0) ==
+            CUDA_ERROR_INVALID_VALUE,
+        "cuStreamAddCallback rejects null callback");
   DRV(cuGraphLaunch(exec, stream));
   DRV(cuStreamSynchronize(stream));
   CHECK(g_host_calls >= 1 && g_host_user == (void *)0xBEEF,
@@ -326,6 +343,8 @@ int main() {
   CHECK(cuStreamIsCapturing(stream, &status) == CUDA_SUCCESS &&
             status == CU_STREAM_CAPTURE_STATUS_NONE,
         "cuStreamIsCapturing(idle stream) reports NONE");
+  CHECK(cuStreamEndCapture(stream, nullptr) == CUDA_ERROR_ILLEGAL_STATE,
+        "cuStreamEndCapture(idle stream, nullptr) returns ILLEGAL_STATE");
   DRV(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
   status = CU_STREAM_CAPTURE_STATUS_NONE;
   CHECK(cuStreamIsCapturing(stream, &status) == CUDA_SUCCESS &&
@@ -335,6 +354,30 @@ int main() {
   DRV(cuStreamEndCapture(stream, &captured));
   if (captured)
     DRV(cuGraphDestroy(captured));
+  DRV(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
+  CHECK(cuStreamEndCapture(stream, nullptr) == CUDA_SUCCESS,
+        "cuStreamEndCapture(capturing stream, nullptr) succeeds");
+  status = CU_STREAM_CAPTURE_STATUS_ACTIVE;
+  CHECK(cuStreamIsCapturing(stream, &status) == CUDA_SUCCESS &&
+            status == CU_STREAM_CAPTURE_STATUS_NONE,
+        "cuStreamIsCapturing after EndCapture(nullptr) reports NONE");
+
+  cuuint64_t mem_attr = 0;
+  CHECK(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
+                                     &mem_attr) == CUDA_SUCCESS,
+        "cuDeviceGetGraphMemAttribute(dev) succeeds");
+  CHECK(cuDeviceGetGraphMemAttribute(-1, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
+                                     &mem_attr) == CUDA_ERROR_INVALID_DEVICE,
+        "cuDeviceGetGraphMemAttribute(-1) returns INVALID_DEVICE");
+  CHECK(cuDeviceGetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
+                                     nullptr) == CUDA_ERROR_INVALID_VALUE,
+        "cuDeviceGetGraphMemAttribute(nullptr) returns INVALID_VALUE");
+  CHECK(cuDeviceSetGraphMemAttribute(-1, CU_GRAPH_MEM_ATTR_USED_MEM_HIGH,
+                                     &mem_attr) == CUDA_ERROR_INVALID_DEVICE,
+        "cuDeviceSetGraphMemAttribute(-1) returns INVALID_DEVICE");
+  CHECK(cuDeviceSetGraphMemAttribute(dev, CU_GRAPH_MEM_ATTR_USED_MEM_HIGH,
+                                     nullptr) == CUDA_ERROR_INVALID_VALUE,
+        "cuDeviceSetGraphMemAttribute(nullptr) returns INVALID_VALUE");
 
   DRV(cuStreamDestroy(stream));
   DRV(cuGraphExecDestroy(exec));

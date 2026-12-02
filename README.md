@@ -71,18 +71,14 @@ the server does no background NVML polling.
 
 ## Client compatibility
 
-Each production server executable embeds the matching Linux, macOS, and
-Windows client objects for amd64 and arm64; there is no client-bundle directory
-to deploy beside it. A bundle carries `libcuda.so.1`
-/ `libcuda.dylib` / `nvcuda.dll`, NVML, and on Linux the NCCL and nvSHMEM
-shims, which cannot work through the driver by itself. Programs run their own
-CUDA runtime and libraries against it, so only driver calls cross the wire.
-Python clients fetch the current object from
-`/.well-known/lupine/client/v1/<os>/<arch>`, verify its strong ETag, content
-digest, manifest, and file hashes, and cache it locally. The selected ETag is
-also asserted when the RPC connection opens, closing the race between
-discovery and a server upgrade. `LUPINE_LIBDIR` remains an explicit local
-override for development.
+The client is the CUDA driver API (`libcuda.so.1` / `libcuda.dylib` /
+`nvcuda.dll`) and NVML, and on Linux the NCCL and nvSHMEM shims, which cannot
+work through the driver by itself. Programs run their own CUDA runtime and
+libraries against it, so only driver calls cross the wire. The Python
+package's platform wheels carry the client, as does the `client` image;
+`LUPINE_LIBDIR` points at another client for development. The wire format
+changes only in backwards-compatible ways, so a client keeps working with newer
+servers.
 
 Linux client objects target the manylinux_2_28 ABI (glibc 2.28) and statically
 include their private C++, HTTP/2, and TLS dependencies. They therefore work on
@@ -104,11 +100,11 @@ provider is a no-op; the server still drains and exits normally. The provider
 is loaded before the child's first CUDA call so it can observe RM/UVM activity
 needed to discover allocations.
 
-Set `LUPINE_SESSION` in the client to attach a stable connection identifier.
-The optional provider receives that identifier to restore the connection
-before its first CUDA RPC and checkpoint it after shutdown has drained. For an
-unkeyed connection, restore is skipped and checkpoint receives a null
-identifier. Providers own storage configuration, file layout, and any fallback
+A connection's workload ID (see [Optional client id](#optional-client-id))
+identifies it. The
+optional provider receives it to restore the connection before its first CUDA
+RPC and checkpoint it after shutdown has drained. For a connection without
+one, restore is skipped and checkpoint receives a null identifier. Providers own storage configuration, file layout, and any fallback
 policy for unkeyed connections; Lupine does not select a checkpoint directory.
 
 `LUPINE_CHECKPOINT_LIBRARY` can override the provider library path for a
@@ -124,12 +120,16 @@ far sooner than the kernel's default 2-hour keepalive. The next RPC then fails
 fatally. Lupine keeps these connections alive and resilient without retrying
 RPCs (which would break CUDA semantics):
 
-RPC request and response bodies require `content-encoding: zstd`. Compression
-is applied transparently at level -1, using one streaming Zstd frame per HTTP/2
-body and a 512 KiB history window. RPC boundaries flush the stream without
-resetting its history. No compression setting is needed. Clients and servers
-must both support Zstd; older LZ4-only peers are rejected rather than falling
-back to another encoding. Upgrade the client and server together.
+RPC request and response bodies are compressed with `content-encoding: zstd`
+by default, at level -1, using one streaming Zstd frame per HTTP/2 body and a
+512 KiB history window. RPC boundaries flush the stream without resetting its
+history. Zstd -1 runs at roughly 1.5 GB/s per core, so on links faster than
+that it caps a connection's throughput; set `LUPINE_COMPRESSION=none` in the
+client to send identity bodies (no `content-encoding`) with
+`accept-encoding: identity`, which the server honors for its responses. Peers
+sending any other encoding, such as older LZ4-only builds, are rejected.
+Servers that predate identity support reject `LUPINE_COMPRESSION=none`
+clients; upgrade the server first.
 
 - **TCP keepalive** is enabled on every connection (client *and* server) with a
   60s idle interval, 15s between probes, and 3 unanswered probes before giving
@@ -233,6 +233,9 @@ TLS-terminating proxy. Both CUDA applications and NVML tools such as
 `nvidia-smi` use the scheme and verify the proxy certificate against the
 system trust store. HTTPS defaults to port 443; plain and `http://` endpoints
 default to port 14833.
+
+The server listens on IPv4 and IPv6. Write an IPv6 address in brackets when it
+carries a port, as in `LUPINE_SERVER=[fd00::1]:14833`.
 
 For a specific CUDA version:
 
@@ -367,14 +370,6 @@ processes, so settings such as `NCCL_SOCKET_IFNAME` belong in each server's
 environment. Drive such ranks from a thread each, as separate processes would;
 a group reaching two servers from one thread returns `ncclInvalidUsage`.
 
-Redistributable server builds pass `LUPINE_CLIENT_BUNDLE_INPUT` with staged
-native client directories, one `lupine-client-<tag>` per platform holding the
-driver and NVML shims and, on Linux, the NCCL and nvSHMEM shims. CMake
-deterministically assembles all six platform routes from those files alone and
-links them into `lupine_driver_server`. The Docker `server` target requires
-that generated registry, so a server image cannot be produced without the
-clients.
-
 The Lupine server must be running before initiating client commands.
 
 ```sh
@@ -405,6 +400,17 @@ LD_PRELOAD=./build/libcuda.so.1 python3 -c "import torch; print(torch.cuda.is_av
 LD_PRELOAD=./build/libcuda.so.1 nvidia-smi
 ```
 
+A service in front of its servers, such as one that authenticates or places
+clients, can take part in each connection through a library named by
+`LUPINE_CONNECTION_LIBRARY` ([`client_api.h`](client_api.h)). Its
+`lupine_client_connect_headers_v1` adds headers: the client still dials and
+secures each connection, then sends them in a `CONNECT` request, as a client
+does to a proxy, and speaks HTTP/2 once the service accepts, following a 307
+or 308 to its `Location`. The `CONNECT` request carries the connection's
+workload ID too (see [Optional client id](#optional-client-id)). The library
+can also name the servers, with `lupine_client_servers_v1`, so that
+`LUPINE_SERVER` isn't needed.
+
 You can also use the local shell script to run your commands.
 
 ```
@@ -431,3 +437,31 @@ This project is inspired by some existing proprietary solutions:
 - https://www.thundercompute.com/
 - https://www.juicelabs.co/
 - https://en.wikipedia.org/wiki/RCUDA
+
+### Optional client id
+
+`client_id` on the monitoring metrics is the client process id. Set
+`LUPINE_WORKLOAD_ID` to use that value instead, for example `job-123:worker-0`.
+Lupine does not interpret it. Processes that report the same value, from the
+same address and hostname and with the same process name, share one series for
+a device. `client_pid` on `lupine_server_connection_info` stays the process id
+either way. The value is attribution metadata, not an authentication credential.
+
+Each connection also carries a workload ID in its `x-lupine-workload-id`
+request header, so a checkpoint provider or a service in front of the servers
+can tell which workload it belongs to: `LUPINE_WORKLOAD_ID`, or by default the
+machine's boot session ID, which every process on the machine shares,
+including those in its containers. Metrics take only `LUPINE_WORKLOAD_ID`.
+
+The identifier must be valid UTF-8 and at most 256 bytes, without control
+characters or surrounding spaces. Empty means unset; invalid values are
+ignored without truncation or disrupting GPU calls. Clients read it when they
+open their connections.
+The existing metadata version is unchanged: the value is an optional trailing
+extension. Older servers ignore it; newer servers treat metadata from older
+clients as unset and keep the process id.
+
+`lupine_server_connection_info`, `lupine_client_device_memory_used_bytes` and
+`lupine_client_device_utilization_percent` carry this `client_id`. Connections
+from the same client process that report different values keep the process id.
+Disconnecting removes the value with its connection registry entry.

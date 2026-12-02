@@ -4,24 +4,17 @@ int handle_nvmlInit_v2(conn_t *conn) {
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)();
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if ((request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlInit_v2");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlInit_v2");
   return_value = fn == nullptr ? function_not_found() : fn();
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlInitWithFlags(conn_t *conn) {
@@ -29,1175 +22,1540 @@ int handle_nvmlInitWithFlags(conn_t *conn) {
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(unsigned int);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &flags, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &flags, sizeof(unsigned int)) < 0 ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlInitWithFlags");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlInitWithFlags");
   return_value = fn == nullptr ? function_not_found() : fn(flags);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlShutdown(conn_t *conn) {
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)();
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if ((request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlShutdown");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlShutdown");
   return_value = fn == nullptr ? function_not_found() : fn();
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlSystemGetDriverVersion(conn_t *conn) {
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_version_buf;
   char *version = nullptr;
+  uint8_t version_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(char *, unsigned int);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  version = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && version == nullptr) || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &version_null, sizeof(uint8_t)) < 0 ||
+      (!version_null &&
+       !lupine_version_buf.alloc_into(version, static_cast<size_t>(length),
+                                      sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlSystemGetDriverVersion");
-  return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn((length * sizeof(char) == 0 ? nullptr : version), length);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlSystemGetDriverVersion");
+  return_value = fn == nullptr ? function_not_found() : fn(version, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, version, length * sizeof(char)) < 0 ||
+      (!version_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, version, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)version);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)version);
-  return -1;
 }
 
 int handle_nvmlSystemGetNVMLVersion(conn_t *conn) {
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_version_buf;
   char *version = nullptr;
+  uint8_t version_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(char *, unsigned int);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  version = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && version == nullptr) || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &version_null, sizeof(uint8_t)) < 0 ||
+      (!version_null &&
+       !lupine_version_buf.alloc_into(version, static_cast<size_t>(length),
+                                      sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlSystemGetNVMLVersion");
-  return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn((length * sizeof(char) == 0 ? nullptr : version), length);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlSystemGetNVMLVersion");
+  return_value = fn == nullptr ? function_not_found() : fn(version, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, version, length * sizeof(char)) < 0 ||
+      (!version_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, version, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)version);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)version);
-  return -1;
 }
 
 int handle_nvmlSystemGetCudaDriverVersion(conn_t *conn) {
+  uint8_t cudaDriverVersion_present = 0;
   int cudaDriverVersion{};
-  cudaDriverVersion = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(int *);
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if (rpc_read(conn, &cudaDriverVersion_present, sizeof(uint8_t)) < 0 ||
+      (cudaDriverVersion_present &&
+       rpc_read(conn, &cudaDriverVersion, sizeof(int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlSystemGetCudaDriverVersion");
-  return_value = fn == nullptr ? function_not_found() : fn(&cudaDriverVersion);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlSystemGetCudaDriverVersion");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(cudaDriverVersion_present ? &cudaDriverVersion : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &cudaDriverVersion, sizeof(int)) < 0 ||
+      (cudaDriverVersion_present &&
+       rpc_write(conn, &cudaDriverVersion, sizeof(int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlSystemGetCudaDriverVersion_v2(conn_t *conn) {
+  uint8_t cudaDriverVersion_present = 0;
   int cudaDriverVersion{};
-  cudaDriverVersion = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(int *);
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if (rpc_read(conn, &cudaDriverVersion_present, sizeof(uint8_t)) < 0 ||
+      (cudaDriverVersion_present &&
+       rpc_read(conn, &cudaDriverVersion, sizeof(int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlSystemGetCudaDriverVersion_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(&cudaDriverVersion);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlSystemGetCudaDriverVersion_v2");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(cudaDriverVersion_present ? &cudaDriverVersion : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &cudaDriverVersion, sizeof(int)) < 0 ||
+      (cudaDriverVersion_present &&
+       rpc_write(conn, &cudaDriverVersion, sizeof(int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetCount_v2(conn_t *conn) {
+  uint8_t deviceCount_present = 0;
   unsigned int deviceCount{};
-  deviceCount = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(unsigned int *);
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if (rpc_read(conn, &deviceCount_present, sizeof(uint8_t)) < 0 ||
+      (deviceCount_present &&
+       rpc_read(conn, &deviceCount, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetCount_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(&deviceCount);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetCount_v2");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(deviceCount_present ? &deviceCount : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &deviceCount, sizeof(unsigned int)) < 0 ||
+      (deviceCount_present &&
+       rpc_write(conn, &deviceCount, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetHandleByIndex_v2(conn_t *conn) {
   unsigned int index;
+  uint8_t device_present = 0;
   nvmlDevice_t device{};
-  device = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(unsigned int, nvmlDevice_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &index, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &index, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByIndex_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(index, &device);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByIndex_v2");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(index, device_present ? &device : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      (device_present && rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetHandleByUUID(conn_t *conn) {
+  lupine_scratch_buffer<256> lupine_uuid_buf;
   const char *uuid = nullptr;
   unsigned int uuid_len;
+  uint8_t device_present = 0;
   nvmlDevice_t device{};
-  device = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(const char *, nvmlDevice_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &uuid_len, sizeof(unsigned int)) < 0)
-    goto ERROR_0;
-  uuid = (const char *)malloc(uuid_len);
-  if ((uuid_len != 0 && uuid == nullptr) ||
-      rpc_read(conn, (void *)uuid, uuid_len) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &uuid_len, sizeof(unsigned int)) < 0 ||
+      uuid_len > (1U << 20) ||
+      lupine_uuid_buf.read_into(conn, uuid, uuid_len, 1, true) < 0 ||
+      rpc_read(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByUUID");
-  return_value = fn == nullptr ? function_not_found() : fn(uuid, &device);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByUUID");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(uuid, device_present ? &device : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      (device_present && rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)uuid);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)uuid);
-  return -1;
 }
 
 int handle_nvmlDeviceGetHandleByPciBusId_v2(conn_t *conn) {
+  lupine_scratch_buffer<256> lupine_pciBusId_buf;
   const char *pciBusId = nullptr;
   unsigned int pciBusId_len;
+  uint8_t device_present = 0;
   nvmlDevice_t device{};
-  device = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(const char *, nvmlDevice_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &pciBusId_len, sizeof(unsigned int)) < 0)
-    goto ERROR_0;
-  pciBusId = (const char *)malloc(pciBusId_len);
-  if ((pciBusId_len != 0 && pciBusId == nullptr) ||
-      rpc_read(conn, (void *)pciBusId, pciBusId_len) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &pciBusId_len, sizeof(unsigned int)) < 0 ||
+      pciBusId_len > (1U << 20) ||
+      lupine_pciBusId_buf.read_into(conn, pciBusId, pciBusId_len, 1, true) <
+          0 ||
+      rpc_read(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByPciBusId_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(pciBusId, &device);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetHandleByPciBusId_v2");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(pciBusId, device_present ? &device : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      (device_present && rpc_write(conn, &device, sizeof(nvmlDevice_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)pciBusId);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)pciBusId);
-  return -1;
 }
 
 int handle_nvmlDeviceGetName(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_name_buf;
   char *name = nullptr;
+  uint8_t name_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, char *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  name = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && name == nullptr) || false)
-    goto ERROR_0;
+      rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &name_null, sizeof(uint8_t)) < 0 ||
+      (!name_null &&
+       !lupine_name_buf.alloc_into(name, static_cast<size_t>(length),
+                                   sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetName");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetName");
   return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn(device, (length * sizeof(char) == 0 ? nullptr : name), length);
+      fn == nullptr ? function_not_found() : fn(device, name, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, name, length * sizeof(char)) < 0 ||
+      (!name_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, name, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)name);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)name);
-  return -1;
 }
 
 int handle_nvmlDeviceGetUUID(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_uuid_buf;
   char *uuid = nullptr;
+  uint8_t uuid_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, char *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  uuid = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && uuid == nullptr) || false)
-    goto ERROR_0;
+      rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &uuid_null, sizeof(uint8_t)) < 0 ||
+      (!uuid_null &&
+       !lupine_uuid_buf.alloc_into(uuid, static_cast<size_t>(length),
+                                   sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetUUID");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetUUID");
   return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn(device, (length * sizeof(char) == 0 ? nullptr : uuid), length);
+      fn == nullptr ? function_not_found() : fn(device, uuid, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, uuid, length * sizeof(char)) < 0 ||
+      (!uuid_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, uuid, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)uuid);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)uuid);
-  return -1;
 }
 
 int handle_nvmlDeviceGetIndex(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t index_present = 0;
   unsigned int index{};
-  index = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &index_present, sizeof(uint8_t)) < 0 ||
+      (index_present && rpc_read(conn, &index, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetIndex");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &index);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetIndex");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, index_present ? &index : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &index, sizeof(unsigned int)) < 0 ||
+      (index_present && rpc_write(conn, &index, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMinorNumber(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t minorNumber_present = 0;
   unsigned int minorNumber{};
-  minorNumber = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &minorNumber_present, sizeof(uint8_t)) < 0 ||
+      (minorNumber_present &&
+       rpc_read(conn, &minorNumber, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMinorNumber");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &minorNumber);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMinorNumber");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, minorNumber_present ? &minorNumber : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &minorNumber, sizeof(unsigned int)) < 0 ||
+      (minorNumber_present &&
+       rpc_write(conn, &minorNumber, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPciInfo_v3(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t pci_present = 0;
   nvmlPciInfo_t pci{};
-  pci = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlPciInfo_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &pci_present, sizeof(uint8_t)) < 0 ||
+      (pci_present && rpc_read(conn, &pci, sizeof(nvmlPciInfo_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPciInfo_v3");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &pci);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPciInfo_v3");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, pci_present ? &pci : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &pci, sizeof(nvmlPciInfo_t)) < 0 ||
+      (pci_present && rpc_write(conn, &pci, sizeof(nvmlPciInfo_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMemoryInfo(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t memory_present = 0;
   nvmlMemory_t memory{};
-  memory = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &memory_present, sizeof(uint8_t)) < 0 ||
+      (memory_present && rpc_read(conn, &memory, sizeof(nvmlMemory_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryInfo");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &memory);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryInfo");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, memory_present ? &memory : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &memory, sizeof(nvmlMemory_t)) < 0 ||
+      (memory_present && rpc_write(conn, &memory, sizeof(nvmlMemory_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetUtilizationRates(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t utilization_present = 0;
   nvmlUtilization_t utilization{};
-  utilization = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlUtilization_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &utilization_present, sizeof(uint8_t)) < 0 ||
+      (utilization_present &&
+       rpc_read(conn, &utilization, sizeof(nvmlUtilization_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetUtilizationRates");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &utilization);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetUtilizationRates");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, utilization_present ? &utilization : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &utilization, sizeof(nvmlUtilization_t)) < 0 ||
+      (utilization_present &&
+       rpc_write(conn, &utilization, sizeof(nvmlUtilization_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetTemperature(conn_t *conn) {
   nvmlDevice_t device;
   nvmlTemperatureSensors_t sensorType;
+  uint8_t temp_present = 0;
   unsigned int temp{};
-  temp = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlDevice_t, nvmlTemperatureSensors_t, unsigned int *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
       rpc_read(conn, &sensorType, sizeof(nvmlTemperatureSensors_t)) < 0 ||
-      false)
-    goto ERROR_0;
+      rpc_read(conn, &temp_present, sizeof(uint8_t)) < 0 ||
+      (temp_present && rpc_read(conn, &temp, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetTemperature");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, sensorType, &temp);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetTemperature");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, sensorType, temp_present ? &temp : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &temp, sizeof(unsigned int)) < 0 ||
+      (temp_present && rpc_write(conn, &temp, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPowerUsage(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t power_present = 0;
   unsigned int power{};
-  power = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &power_present, sizeof(uint8_t)) < 0 ||
+      (power_present && rpc_read(conn, &power, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPowerUsage");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &power);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPowerUsage");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, power_present ? &power : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &power, sizeof(unsigned int)) < 0 ||
+      (power_present && rpc_write(conn, &power, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPowerManagementLimit(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t limit_present = 0;
   unsigned int limit{};
-  limit = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &limit_present, sizeof(uint8_t)) < 0 ||
+      (limit_present && rpc_read(conn, &limit, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPowerManagementLimit");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &limit);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPowerManagementLimit");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, limit_present ? &limit : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &limit, sizeof(unsigned int)) < 0 ||
+      (limit_present && rpc_write(conn, &limit, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetClockInfo(conn_t *conn) {
   nvmlDevice_t device;
   nvmlClockType_t type;
+  uint8_t clock_present = 0;
   unsigned int clock{};
-  clock = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlClockType_t, unsigned int *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &type, sizeof(nvmlClockType_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &type, sizeof(nvmlClockType_t)) < 0 ||
+      rpc_read(conn, &clock_present, sizeof(uint8_t)) < 0 ||
+      (clock_present && rpc_read(conn, &clock, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetClockInfo");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, type, &clock);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetClockInfo");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, type, clock_present ? &clock : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &clock, sizeof(unsigned int)) < 0 ||
+      (clock_present && rpc_write(conn, &clock, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMaxClockInfo(conn_t *conn) {
   nvmlDevice_t device;
   nvmlClockType_t type;
+  uint8_t clock_present = 0;
   unsigned int clock{};
-  clock = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlClockType_t, unsigned int *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &type, sizeof(nvmlClockType_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &type, sizeof(nvmlClockType_t)) < 0 ||
+      rpc_read(conn, &clock_present, sizeof(uint8_t)) < 0 ||
+      (clock_present && rpc_read(conn, &clock, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxClockInfo");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, type, &clock);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxClockInfo");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, type, clock_present ? &clock : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &clock, sizeof(unsigned int)) < 0 ||
+      (clock_present && rpc_write(conn, &clock, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPerformanceState(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t pState_present = 0;
   nvmlPstates_t pState{};
-  pState = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlPstates_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &pState_present, sizeof(uint8_t)) < 0 ||
+      (pState_present && rpc_read(conn, &pState, sizeof(nvmlPstates_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPerformanceState");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &pState);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPerformanceState");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, pState_present ? &pState : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &pState, sizeof(nvmlPstates_t)) < 0 ||
+      (pState_present && rpc_write(conn, &pState, sizeof(nvmlPstates_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetComputeMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t mode_present = 0;
   nvmlComputeMode_t mode{};
-  mode = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlComputeMode_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &mode_present, sizeof(uint8_t)) < 0 ||
+      (mode_present && rpc_read(conn, &mode, sizeof(nvmlComputeMode_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetComputeMode");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &mode);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetComputeMode");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, mode_present ? &mode : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &mode, sizeof(nvmlComputeMode_t)) < 0 ||
+      (mode_present && rpc_write(conn, &mode, sizeof(nvmlComputeMode_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPersistenceMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t mode_present = 0;
   nvmlEnableState_t mode{};
-  mode = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlEnableState_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &mode_present, sizeof(uint8_t)) < 0 ||
+      (mode_present && rpc_read(conn, &mode, sizeof(nvmlEnableState_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPersistenceMode");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &mode);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPersistenceMode");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, mode_present ? &mode : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &mode, sizeof(nvmlEnableState_t)) < 0 ||
+      (mode_present && rpc_write(conn, &mode, sizeof(nvmlEnableState_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetFanSpeed(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t speed_present = 0;
   unsigned int speed{};
-  speed = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &speed_present, sizeof(uint8_t)) < 0 ||
+      (speed_present && rpc_read(conn, &speed, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetFanSpeed");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &speed);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetFanSpeed");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, speed_present ? &speed : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &speed, sizeof(unsigned int)) < 0 ||
+      (speed_present && rpc_write(conn, &speed, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetBrand(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t type_present = 0;
   nvmlBrandType_t type{};
-  type = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlBrandType_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &type_present, sizeof(uint8_t)) < 0 ||
+      (type_present && rpc_read(conn, &type, sizeof(nvmlBrandType_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetBrand");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &type);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetBrand");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, type_present ? &type : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &type, sizeof(nvmlBrandType_t)) < 0 ||
+      (type_present && rpc_write(conn, &type, sizeof(nvmlBrandType_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetVbiosVersion(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_version_buf;
   char *version = nullptr;
+  uint8_t version_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, char *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  version = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && version == nullptr) || false)
-    goto ERROR_0;
+      rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &version_null, sizeof(uint8_t)) < 0 ||
+      (!version_null &&
+       !lupine_version_buf.alloc_into(version, static_cast<size_t>(length),
+                                      sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetVbiosVersion");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetVbiosVersion");
   return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn(device, (length * sizeof(char) == 0 ? nullptr : version),
-               length);
+      fn == nullptr ? function_not_found() : fn(device, version, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, version, length * sizeof(char)) < 0 ||
+      (!version_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, version, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)version);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)version);
-  return -1;
 }
 
 int handle_nvmlDeviceGetSerial(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_serial_buf;
   char *serial = nullptr;
+  uint8_t serial_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, char *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  serial = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && serial == nullptr) || false)
-    goto ERROR_0;
+      rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &serial_null, sizeof(uint8_t)) < 0 ||
+      (!serial_null &&
+       !lupine_serial_buf.alloc_into(serial, static_cast<size_t>(length),
+                                     sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetSerial");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetSerial");
   return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn(device, (length * sizeof(char) == 0 ? nullptr : serial), length);
+      fn == nullptr ? function_not_found() : fn(device, serial, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, serial, length * sizeof(char)) < 0 ||
+      (!serial_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, serial, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)serial);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)serial);
-  return -1;
 }
 
 int handle_nvmlDeviceGetBoardPartNumber(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int length;
+  lupine_scratch_buffer<256> lupine_partNumber_buf;
   char *partNumber = nullptr;
+  uint8_t partNumber_null = 0;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, char *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &length, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
-  partNumber = (char *)calloc(length * sizeof(char), 1);
-  if ((length * sizeof(char) != 0 && partNumber == nullptr) || false)
-    goto ERROR_0;
+      rpc_read(conn, &length, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &partNumber_null, sizeof(uint8_t)) < 0 ||
+      (!partNumber_null &&
+       !lupine_partNumber_buf.alloc_into(
+           partNumber, static_cast<size_t>(length), sizeof(char), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetBoardPartNumber");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetBoardPartNumber");
   return_value =
-      fn == nullptr
-          ? function_not_found()
-          : fn(device, (length * sizeof(char) == 0 ? nullptr : partNumber),
-               length);
+      fn == nullptr ? function_not_found() : fn(device, partNumber, length);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, partNumber, length * sizeof(char)) < 0 ||
+      (!partNumber_null && length * sizeof(char) != 0 &&
+       rpc_write(conn, partNumber, length * sizeof(char)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
-  free((void *)partNumber);
+    return -1;
   return 0;
-ERROR_0:
-  free((void *)partNumber);
-  return -1;
 }
 
 int handle_nvmlDeviceGetDisplayMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t display_present = 0;
   nvmlEnableState_t display{};
-  display = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlEnableState_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &display_present, sizeof(uint8_t)) < 0 ||
+      (display_present &&
+       rpc_read(conn, &display, sizeof(nvmlEnableState_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetDisplayMode");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &display);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetDisplayMode");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, display_present ? &display : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &display, sizeof(nvmlEnableState_t)) < 0 ||
+      (display_present &&
+       rpc_write(conn, &display, sizeof(nvmlEnableState_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetDisplayActive(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t isActive_present = 0;
   nvmlEnableState_t isActive{};
-  isActive = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlEnableState_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &isActive_present, sizeof(uint8_t)) < 0 ||
+      (isActive_present &&
+       rpc_read(conn, &isActive, sizeof(nvmlEnableState_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetDisplayActive");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &isActive);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetDisplayActive");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, isActive_present ? &isActive : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &isActive, sizeof(nvmlEnableState_t)) < 0 ||
+      (isActive_present &&
+       rpc_write(conn, &isActive, sizeof(nvmlEnableState_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetCurrPcieLinkGeneration(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t currLinkGen_present = 0;
   unsigned int currLinkGen{};
-  currLinkGen = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &currLinkGen_present, sizeof(uint8_t)) < 0 ||
+      (currLinkGen_present &&
+       rpc_read(conn, &currLinkGen, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetCurrPcieLinkGeneration");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &currLinkGen);
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetCurrPcieLinkGeneration");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, currLinkGen_present ? &currLinkGen : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &currLinkGen, sizeof(unsigned int)) < 0 ||
+      (currLinkGen_present &&
+       rpc_write(conn, &currLinkGen, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetCurrPcieLinkWidth(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t currLinkWidth_present = 0;
   unsigned int currLinkWidth{};
-  currLinkWidth = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &currLinkWidth_present, sizeof(uint8_t)) < 0 ||
+      (currLinkWidth_present &&
+       rpc_read(conn, &currLinkWidth, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetCurrPcieLinkWidth");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetCurrPcieLinkWidth");
   return_value =
-      fn == nullptr ? function_not_found() : fn(device, &currLinkWidth);
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, currLinkWidth_present ? &currLinkWidth : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &currLinkWidth, sizeof(unsigned int)) < 0 ||
+      (currLinkWidth_present &&
+       rpc_write(conn, &currLinkWidth, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMaxPcieLinkGeneration(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t maxLinkGen_present = 0;
   unsigned int maxLinkGen{};
-  maxLinkGen = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &maxLinkGen_present, sizeof(uint8_t)) < 0 ||
+      (maxLinkGen_present &&
+       rpc_read(conn, &maxLinkGen, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxPcieLinkGeneration");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &maxLinkGen);
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetMaxPcieLinkGeneration");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, maxLinkGen_present ? &maxLinkGen : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &maxLinkGen, sizeof(unsigned int)) < 0 ||
+      (maxLinkGen_present &&
+       rpc_write(conn, &maxLinkGen, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMaxPcieLinkWidth(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t maxLinkWidth_present = 0;
   unsigned int maxLinkWidth{};
-  maxLinkWidth = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &maxLinkWidth_present, sizeof(uint8_t)) < 0 ||
+      (maxLinkWidth_present &&
+       rpc_read(conn, &maxLinkWidth, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxPcieLinkWidth");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &maxLinkWidth);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxPcieLinkWidth");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, maxLinkWidth_present ? &maxLinkWidth
+                                                                 : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &maxLinkWidth, sizeof(unsigned int)) < 0 ||
+      (maxLinkWidth_present &&
+       rpc_write(conn, &maxLinkWidth, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPcieThroughput(conn_t *conn) {
   nvmlDevice_t device;
   nvmlPcieUtilCounter_t counter;
+  uint8_t value_present = 0;
   unsigned int value{};
-  value = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlDevice_t, nvmlPcieUtilCounter_t, unsigned int *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &counter, sizeof(nvmlPcieUtilCounter_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &counter, sizeof(nvmlPcieUtilCounter_t)) < 0 ||
+      rpc_read(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present && rpc_read(conn, &value, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPcieThroughput");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, counter, &value);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPcieThroughput");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, counter, value_present ? &value : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &value, sizeof(unsigned int)) < 0 ||
+      (value_present && rpc_write(conn, &value, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetPcieReplayCounter(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t value_present = 0;
   unsigned int value{};
-  value = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present && rpc_read(conn, &value, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetPcieReplayCounter");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &value);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetPcieReplayCounter");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, value_present ? &value : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &value, sizeof(unsigned int)) < 0 ||
+      (value_present && rpc_write(conn, &value, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
+}
+
+int handle_nvmlDeviceGetComputeRunningProcesses(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v1_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v1_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v1_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetComputeRunningProcesses");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v1_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetComputeRunningProcesses_v2(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v2_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v2_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v2_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetComputeRunningProcesses_v2");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v2_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetComputeRunningProcesses_v3(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetComputeRunningProcesses_v3");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetProcessUtilization(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t processSamplesCount_present = 0;
+  unsigned int processSamplesCount = 0;
+  unsigned int processSamplesCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_utilization_buf;
+  nvmlProcessUtilizationSample_t *utilization = nullptr;
+  uint8_t utilization_null = 0;
+  uint8_t utilization_has_data = 0;
+  unsigned long long lastSeenTimeStamp;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlProcessUtilizationSample_t *,
+                                unsigned int *, unsigned long long);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &processSamplesCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &processSamplesCount_requested, sizeof(unsigned int)) <
+          0 ||
+      ((processSamplesCount = processSamplesCount_requested), false) ||
+      rpc_read(conn, &utilization_null, sizeof(uint8_t)) < 0 ||
+      (!utilization_null &&
+       !lupine_utilization_buf.alloc_into(
+           utilization, static_cast<size_t>(processSamplesCount_requested),
+           sizeof(nvmlProcessUtilizationSample_t), true)) ||
+      rpc_read(conn, &lastSeenTimeStamp, sizeof(unsigned long long)) < 0 ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetProcessUtilization");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, utilization,
+               processSamplesCount_present ? &processSamplesCount : nullptr,
+               lastSeenTimeStamp);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!utilization_null &&
+        processSamplesCount > processSamplesCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (processSamplesCount_present &&
+       rpc_write(conn, &processSamplesCount, sizeof(unsigned int)) < 0) ||
+      ((utilization_has_data =
+            !utilization_null && return_value == NVML_SUCCESS),
+       false) ||
+      rpc_write(conn, &utilization_has_data, sizeof(uint8_t)) < 0 ||
+      (utilization_has_data && processSamplesCount != 0 &&
+       rpc_write(conn, utilization,
+                 processSamplesCount * sizeof(nvmlProcessUtilizationSample_t)) <
+           0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetGraphicsRunningProcesses(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v1_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v1_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v1_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetGraphicsRunningProcesses");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v1_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetGraphicsRunningProcesses_v2(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v2_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v2_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v2_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetGraphicsRunningProcesses_v2");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v2_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetGraphicsRunningProcesses_v3(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetGraphicsRunningProcesses_v3");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetMPSComputeRunningProcesses(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v1_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v1_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v1_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetMPSComputeRunningProcesses");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v1_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetMPSComputeRunningProcesses_v2(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_v2_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_v2_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_v2_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetMPSComputeRunningProcesses_v2");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_v2_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
+}
+
+int handle_nvmlDeviceGetMPSComputeRunningProcesses_v3(conn_t *conn) {
+  nvmlDevice_t device;
+  uint8_t infoCount_present = 0;
+  unsigned int infoCount = 0;
+  unsigned int infoCount_requested = 0;
+  lupine_scratch_buffer<256> lupine_infos_buf;
+  nvmlProcessInfo_t *infos = nullptr;
+  uint8_t infos_null = 0;
+  uint8_t infos_has_data = 0;
+  int request_id;
+  nvmlReturn_t return_value;
+  using fn_t =
+      nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, nvmlProcessInfo_t *);
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &infoCount_present, sizeof(uint8_t)) < 0 ||
+      rpc_read(conn, &infoCount_requested, sizeof(unsigned int)) < 0 ||
+      ((infoCount = infoCount_requested), false) ||
+      rpc_read(conn, &infos_null, sizeof(uint8_t)) < 0 ||
+      (!infos_null && !lupine_infos_buf.alloc_into(
+                          infos, static_cast<size_t>(infoCount_requested),
+                          sizeof(nvmlProcessInfo_t), true)) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
+
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetMPSComputeRunningProcesses_v3");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, infoCount_present ? &infoCount : nullptr, infos);
+
+  if (return_value == NVML_SUCCESS &&
+      ((!infos_null && infoCount > infoCount_requested))) {
+    return_value = NVML_ERROR_UNKNOWN;
+  }
+  if (rpc_write_start_response(conn, request_id) < 0 ||
+      (infoCount_present &&
+       rpc_write(conn, &infoCount, sizeof(unsigned int)) < 0) ||
+      ((infos_has_data = !infos_null && return_value == NVML_SUCCESS), false) ||
+      rpc_write(conn, &infos_has_data, sizeof(uint8_t)) < 0 ||
+      (infos_has_data && infoCount != 0 &&
+       rpc_write(conn, infos, infoCount * sizeof(nvmlProcessInfo_t)) < 0) ||
+      rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return -1;
+  return 0;
 }
 
 int handle_nvmlEventSetCreate(conn_t *conn) {
+  uint8_t set_present = 0;
   nvmlEventSet_t set{};
-  set = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlEventSet_t *);
-  fn_t fn = nullptr;
-  if (false)
-    goto ERROR_0;
+  if (rpc_read(conn, &set_present, sizeof(uint8_t)) < 0 ||
+      (set_present && rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlEventSetCreate");
-  return_value = fn == nullptr ? function_not_found() : fn(&set);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlEventSetCreate");
+  return_value =
+      fn == nullptr ? function_not_found() : fn(set_present ? &set : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &set, sizeof(nvmlEventSet_t)) < 0 ||
+      (set_present && rpc_write(conn, &set, sizeof(nvmlEventSet_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlEventSetFree(conn_t *conn) {
@@ -1205,56 +1563,47 @@ int handle_nvmlEventSetFree(conn_t *conn) {
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlEventSet_t);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0 ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlEventSetFree");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlEventSetFree");
   return_value = fn == nullptr ? function_not_found() : fn(set);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlEventSetWait_v2(conn_t *conn) {
   nvmlEventSet_t set;
+  uint8_t data_present = 0;
   nvmlEventData_t data{};
-  data = {};
   unsigned int timeoutms;
   int request_id;
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlEventSet_t, nvmlEventData_t *, unsigned int);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0 ||
-      rpc_read(conn, &timeoutms, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &data_present, sizeof(uint8_t)) < 0 ||
+      (data_present && rpc_read(conn, &data, sizeof(nvmlEventData_t)) < 0) ||
+      rpc_read(conn, &timeoutms, sizeof(unsigned int)) < 0 ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlEventSetWait_v2");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(set, &data, timeoutms);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlEventSetWait_v2");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(set, data_present ? &data : nullptr, timeoutms);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &data, sizeof(nvmlEventData_t)) < 0 ||
+      (data_present && rpc_write(conn, &data, sizeof(nvmlEventData_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceRegisterEvents(conn_t *conn) {
@@ -1265,123 +1614,112 @@ int handle_nvmlDeviceRegisterEvents(conn_t *conn) {
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlDevice_t, unsigned long long, nvmlEventSet_t);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
       rpc_read(conn, &eventTypes, sizeof(unsigned long long)) < 0 ||
-      rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &set, sizeof(nvmlEventSet_t)) < 0 ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceRegisterEvents");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceRegisterEvents");
   return_value =
       fn == nullptr ? function_not_found() : fn(device, eventTypes, set);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMaxMigDeviceCount(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t count_present = 0;
   unsigned int count{};
-  count = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &count_present, sizeof(uint8_t)) < 0 ||
+      (count_present && rpc_read(conn, &count, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxMigDeviceCount");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &count);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMaxMigDeviceCount");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, count_present ? &count : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
+      (count_present && rpc_write(conn, &count, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetTotalEccErrors(conn_t *conn) {
   nvmlDevice_t device;
   nvmlMemoryErrorType_t errorType;
   nvmlEccCounterType_t counterType;
+  uint8_t eccCounts_present = 0;
   unsigned long long eccCounts{};
-  eccCounts = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemoryErrorType_t,
                                 nvmlEccCounterType_t, unsigned long long *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
       rpc_read(conn, &errorType, sizeof(nvmlMemoryErrorType_t)) < 0 ||
-      rpc_read(conn, &counterType, sizeof(nvmlEccCounterType_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &counterType, sizeof(nvmlEccCounterType_t)) < 0 ||
+      rpc_read(conn, &eccCounts_present, sizeof(uint8_t)) < 0 ||
+      (eccCounts_present &&
+       rpc_read(conn, &eccCounts, sizeof(unsigned long long)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetTotalEccErrors");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetTotalEccErrors");
   return_value = fn == nullptr ? function_not_found()
-                               : fn(device, errorType, counterType, &eccCounts);
+                               : fn(device, errorType, counterType,
+                                    eccCounts_present ? &eccCounts : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &eccCounts, sizeof(unsigned long long)) < 0 ||
+      (eccCounts_present &&
+       rpc_write(conn, &eccCounts, sizeof(unsigned long long)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetDetailedEccErrors(conn_t *conn) {
   nvmlDevice_t device;
   nvmlMemoryErrorType_t errorType;
   nvmlEccCounterType_t counterType;
+  uint8_t eccCounts_present = 0;
   nvmlEccErrorCounts_t eccCounts{};
-  eccCounts = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemoryErrorType_t,
                                 nvmlEccCounterType_t, nvmlEccErrorCounts_t *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
       rpc_read(conn, &errorType, sizeof(nvmlMemoryErrorType_t)) < 0 ||
-      rpc_read(conn, &counterType, sizeof(nvmlEccCounterType_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &counterType, sizeof(nvmlEccCounterType_t)) < 0 ||
+      rpc_read(conn, &eccCounts_present, sizeof(uint8_t)) < 0 ||
+      (eccCounts_present &&
+       rpc_read(conn, &eccCounts, sizeof(nvmlEccErrorCounts_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetDetailedEccErrors");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetDetailedEccErrors");
   return_value = fn == nullptr ? function_not_found()
-                               : fn(device, errorType, counterType, &eccCounts);
+                               : fn(device, errorType, counterType,
+                                    eccCounts_present ? &eccCounts : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &eccCounts, sizeof(nvmlEccErrorCounts_t)) < 0 ||
+      (eccCounts_present &&
+       rpc_write(conn, &eccCounts, sizeof(nvmlEccErrorCounts_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMemoryErrorCounter(conn_t *conn) {
@@ -1389,339 +1727,341 @@ int handle_nvmlDeviceGetMemoryErrorCounter(conn_t *conn) {
   nvmlMemoryErrorType_t errorType;
   nvmlEccCounterType_t counterType;
   nvmlMemoryLocation_t locationType;
+  uint8_t count_present = 0;
   unsigned long long count{};
-  count = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemoryErrorType_t,
                                 nvmlEccCounterType_t, nvmlMemoryLocation_t,
                                 unsigned long long *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
       rpc_read(conn, &errorType, sizeof(nvmlMemoryErrorType_t)) < 0 ||
       rpc_read(conn, &counterType, sizeof(nvmlEccCounterType_t)) < 0 ||
-      rpc_read(conn, &locationType, sizeof(nvmlMemoryLocation_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &locationType, sizeof(nvmlMemoryLocation_t)) < 0 ||
+      rpc_read(conn, &count_present, sizeof(uint8_t)) < 0 ||
+      (count_present &&
+       rpc_read(conn, &count, sizeof(unsigned long long)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryErrorCounter");
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryErrorCounter");
   return_value = fn == nullptr
                      ? function_not_found()
-                     : fn(device, errorType, counterType, locationType, &count);
+                     : fn(device, errorType, counterType, locationType,
+                          count_present ? &count : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &count, sizeof(unsigned long long)) < 0 ||
+      (count_present &&
+       rpc_write(conn, &count, sizeof(unsigned long long)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetEccMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t current_present = 0;
   nvmlEnableState_t current{};
-  current = {};
+  uint8_t pending_present = 0;
   nvmlEnableState_t pending{};
-  pending = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlDevice_t, nvmlEnableState_t *, nvmlEnableState_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &current_present, sizeof(uint8_t)) < 0 ||
+      (current_present &&
+       rpc_read(conn, &current, sizeof(nvmlEnableState_t)) < 0) ||
+      rpc_read(conn, &pending_present, sizeof(uint8_t)) < 0 ||
+      (pending_present &&
+       rpc_read(conn, &pending, sizeof(nvmlEnableState_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetEccMode");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &current, &pending);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetEccMode");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, current_present ? &current : nullptr,
+                          pending_present ? &pending : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &current, sizeof(nvmlEnableState_t)) < 0 ||
-      rpc_write(conn, &pending, sizeof(nvmlEnableState_t)) < 0 ||
+      (current_present &&
+       rpc_write(conn, &current, sizeof(nvmlEnableState_t)) < 0) ||
+      (pending_present &&
+       rpc_write(conn, &pending, sizeof(nvmlEnableState_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetTemperatureV(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t temperature_present = 0;
   lupine_nvmlTemperature_t temperature{};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, lupine_nvmlTemperature_t *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &temperature, sizeof(lupine_nvmlTemperature_t)) < 0 ||
-      false)
-    goto ERROR_0;
+      rpc_read(conn, &temperature_present, sizeof(uint8_t)) < 0 ||
+      (temperature_present &&
+       rpc_read(conn, &temperature, sizeof(lupine_nvmlTemperature_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetTemperatureV");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &temperature);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetTemperatureV");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, temperature_present ? &temperature : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &temperature, sizeof(lupine_nvmlTemperature_t)) < 0 ||
+      (temperature_present &&
+       rpc_write(conn, &temperature, sizeof(lupine_nvmlTemperature_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetEnforcedPowerLimit(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t limit_present = 0;
   unsigned int limit{};
-  limit = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &limit_present, sizeof(uint8_t)) < 0 ||
+      (limit_present && rpc_read(conn, &limit, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetEnforcedPowerLimit");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &limit);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetEnforcedPowerLimit");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, limit_present ? &limit : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &limit, sizeof(unsigned int)) < 0 ||
+      (limit_present && rpc_write(conn, &limit, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMemoryInfo_v2(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t memory_present = 0;
   nvmlMemory_v2_t memory{};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlMemory_v2_t *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &memory, sizeof(nvmlMemory_v2_t)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &memory_present, sizeof(uint8_t)) < 0 ||
+      (memory_present &&
+       rpc_read(conn, &memory, sizeof(nvmlMemory_v2_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryInfo_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(device, &memory);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMemoryInfo_v2");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, memory_present ? &memory : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &memory, sizeof(nvmlMemory_v2_t)) < 0 ||
+      (memory_present &&
+       rpc_write(conn, &memory, sizeof(nvmlMemory_v2_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetMigMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t currentMode_present = 0;
   unsigned int currentMode{};
-  currentMode = {};
+  uint8_t pendingMode_present = 0;
   unsigned int pendingMode{};
-  pendingMode = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &currentMode_present, sizeof(uint8_t)) < 0 ||
+      (currentMode_present &&
+       rpc_read(conn, &currentMode, sizeof(unsigned int)) < 0) ||
+      rpc_read(conn, &pendingMode_present, sizeof(uint8_t)) < 0 ||
+      (pendingMode_present &&
+       rpc_read(conn, &pendingMode, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetMigMode");
-  return_value = fn == nullptr ? function_not_found()
-                               : fn(device, &currentMode, &pendingMode);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetMigMode");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, currentMode_present ? &currentMode : nullptr,
+                          pendingMode_present ? &pendingMode : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &currentMode, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, &pendingMode, sizeof(unsigned int)) < 0 ||
+      (currentMode_present &&
+       rpc_write(conn, &currentMode, sizeof(unsigned int)) < 0) ||
+      (pendingMode_present &&
+       rpc_write(conn, &pendingMode, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetVirtualizationMode(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t pVirtualMode_present = 0;
   nvmlGpuVirtualizationMode_t pVirtualMode{};
-  pVirtualMode = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, nvmlGpuVirtualizationMode_t *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &pVirtualMode_present, sizeof(uint8_t)) < 0 ||
+      (pVirtualMode_present &&
+       rpc_read(conn, &pVirtualMode, sizeof(nvmlGpuVirtualizationMode_t)) <
+           0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetVirtualizationMode");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &pVirtualMode);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceGetVirtualizationMode");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, pVirtualMode_present ? &pVirtualMode
+                                                                 : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &pVirtualMode, sizeof(nvmlGpuVirtualizationMode_t)) < 0 ||
+      (pVirtualMode_present &&
+       rpc_write(conn, &pVirtualMode, sizeof(nvmlGpuVirtualizationMode_t)) <
+           0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceIsMigDeviceHandle(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t isMigDevice_present = 0;
   unsigned int isMigDevice{};
-  isMigDevice = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &isMigDevice_present, sizeof(uint8_t)) < 0 ||
+      (isMigDevice_present &&
+       rpc_read(conn, &isMigDevice, sizeof(unsigned int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceIsMigDeviceHandle");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &isMigDevice);
+  static const fn_t fn = nvml_symbol<fn_t>("nvmlDeviceIsMigDeviceHandle");
+  return_value = fn == nullptr
+                     ? function_not_found()
+                     : fn(device, isMigDevice_present ? &isMigDevice : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &isMigDevice, sizeof(unsigned int)) < 0 ||
+      (isMigDevice_present &&
+       rpc_write(conn, &isMigDevice, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetNvLinkRemoteDeviceType(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int link;
+  uint8_t pNvLinkDeviceType_present = 0;
   nvmlIntNvLinkDeviceType_t pNvLinkDeviceType{};
-  pNvLinkDeviceType = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t =
       nvmlReturn_t (*)(nvmlDevice_t, unsigned int, nvmlIntNvLinkDeviceType_t *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &link, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &link, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &pNvLinkDeviceType_present, sizeof(uint8_t)) < 0 ||
+      (pNvLinkDeviceType_present &&
+       rpc_read(conn, &pNvLinkDeviceType, sizeof(nvmlIntNvLinkDeviceType_t)) <
+           0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetNvLinkRemoteDeviceType");
-  return_value = fn == nullptr ? function_not_found()
-                               : fn(device, link, &pNvLinkDeviceType);
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetNvLinkRemoteDeviceType");
+  return_value =
+      fn == nullptr
+          ? function_not_found()
+          : fn(device, link,
+               pNvLinkDeviceType_present ? &pNvLinkDeviceType : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &pNvLinkDeviceType, sizeof(nvmlIntNvLinkDeviceType_t)) <
-          0 ||
+      (pNvLinkDeviceType_present &&
+       rpc_write(conn, &pNvLinkDeviceType, sizeof(nvmlIntNvLinkDeviceType_t)) <
+           0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetNvLinkRemotePciInfo_v2(conn_t *conn) {
   nvmlDevice_t device;
   unsigned int link;
+  uint8_t pci_present = 0;
   nvmlPciInfo_t pci{};
-  pci = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, unsigned int, nvmlPciInfo_t *);
-  fn_t fn = nullptr;
   if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
-      rpc_read(conn, &link, sizeof(unsigned int)) < 0 || false)
-    goto ERROR_0;
+      rpc_read(conn, &link, sizeof(unsigned int)) < 0 ||
+      rpc_read(conn, &pci_present, sizeof(uint8_t)) < 0 ||
+      (pci_present && rpc_read(conn, &pci, sizeof(nvmlPciInfo_t)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetNvLinkRemotePciInfo_v2");
-  return_value = fn == nullptr ? function_not_found() : fn(device, link, &pci);
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetNvLinkRemotePciInfo_v2");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, link, pci_present ? &pci : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &pci, sizeof(nvmlPciInfo_t)) < 0 ||
+      (pci_present && rpc_write(conn, &pci, sizeof(nvmlPciInfo_t)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }
 
 int handle_nvmlDeviceGetCudaComputeCapability(conn_t *conn) {
   nvmlDevice_t device;
+  uint8_t major_present = 0;
   int major{};
-  major = {};
+  uint8_t minor_present = 0;
   int minor{};
-  minor = {};
   int request_id;
   nvmlReturn_t return_value;
   using fn_t = nvmlReturn_t (*)(nvmlDevice_t, int *, int *);
-  fn_t fn = nullptr;
-  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 || false)
-    goto ERROR_0;
+  if (rpc_read(conn, &device, sizeof(nvmlDevice_t)) < 0 ||
+      rpc_read(conn, &major_present, sizeof(uint8_t)) < 0 ||
+      (major_present && rpc_read(conn, &major, sizeof(int)) < 0) ||
+      rpc_read(conn, &minor_present, sizeof(uint8_t)) < 0 ||
+      (minor_present && rpc_read(conn, &minor, sizeof(int)) < 0) ||
+      (request_id = rpc_read_end(conn)) < 0)
+    return -1;
 
-  request_id = rpc_read_end(conn);
-  if (request_id < 0)
-    goto ERROR_0;
-
-  fn = nvml_symbol<fn_t>("nvmlDeviceGetCudaComputeCapability");
-  return_value =
-      fn == nullptr ? function_not_found() : fn(device, &major, &minor);
+  static const fn_t fn =
+      nvml_symbol<fn_t>("nvmlDeviceGetCudaComputeCapability");
+  return_value = fn == nullptr ? function_not_found()
+                               : fn(device, major_present ? &major : nullptr,
+                                    minor_present ? &minor : nullptr);
 
   if (rpc_write_start_response(conn, request_id) < 0 ||
-      rpc_write(conn, &major, sizeof(int)) < 0 ||
-      rpc_write(conn, &minor, sizeof(int)) < 0 ||
+      (major_present && rpc_write(conn, &major, sizeof(int)) < 0) ||
+      (minor_present && rpc_write(conn, &minor, sizeof(int)) < 0) ||
       rpc_write(conn, &return_value, sizeof(nvmlReturn_t)) < 0 ||
       rpc_write_end(conn) < 0)
-    goto ERROR_0;
+    return -1;
   return 0;
-ERROR_0:
-  return -1;
 }

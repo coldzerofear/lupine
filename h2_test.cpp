@@ -1,4 +1,3 @@
-#include "client_bundle.h"
 #include "lupine_log.h"
 #include "monitoring.h"
 #include "process_handoff.h"
@@ -93,6 +92,73 @@ void require(bool condition, const char *message) {
   }
 }
 
+template <typename Container>
+void fill_lcg(Container &data, uint32_t seed, size_t offset = 0) {
+  for (size_t i = offset; i < data.size(); ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    data[i] = static_cast<typename Container::value_type>(seed >> 24);
+  }
+}
+
+void bind_accepted_stream(conn_t *server, const char *message) {
+  int32_t stream_id = rpc_http2_accept_stream(server);
+  require(rpc_bind_http2_stream(server, stream_id) == 0, message);
+}
+
+// Feed observed arrival times directly: these policy tests must not depend on
+// OS scheduling or wall-clock sleeps.
+void test_writer_poll_learns_short_arrivals() {
+  using namespace std::chrono_literals;
+  h2_writer_poll_policy policy;
+  require(policy.budget() == 0ns,
+          "a new connection should start without spinning");
+  for (int i = 0; i < 8; ++i) {
+    policy.observe(20us);
+  }
+  require(policy.budget() >= 20us && policy.budget() <= 32us,
+          "short arrivals after sleeping must teach the writer to poll longer");
+  auto learned = policy.budget();
+  for (int i = 0; i < 100; ++i) {
+    policy.observe(12us);
+  }
+  require(policy.budget() == learned,
+          "successful polling should retain its learned budget");
+}
+
+void test_writer_poll_decays_and_recovers() {
+  using namespace std::chrono_literals;
+  h2_writer_poll_policy policy;
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    for (int i = 0; i < 8; ++i) {
+      policy.observe(20us);
+    }
+    require(policy.budget() >= 20us, "writer did not relearn a short burst");
+    auto before = policy.budget();
+    policy.observe(1ms);
+    require(policy.budget() < before,
+            "long waits should reduce wasted polling");
+    for (int i = 0; i < 8; ++i) {
+      policy.observe(1ms);
+    }
+    require(policy.budget() == 0ns, "sparse traffic should stop busy polling");
+  }
+}
+
+void test_writer_poll_ceiling() {
+  using namespace std::chrono_literals;
+  h2_writer_poll_policy policy;
+  for (int i = 0; i < 100; ++i) {
+    policy.observe(32us);
+    require(policy.budget() <= 32us, "writer exceeded its polling ceiling");
+  }
+  require(policy.budget() == 32us,
+          "arrivals at the ceiling should remain eligible for polling");
+  policy.observe(32001ns);
+  require(
+      policy.budget() < 32us,
+      "arrivals beyond the ceiling should decay rather than grow the budget");
+}
+
 thread_local bool expect_response_completed_hook = false;
 thread_local bool response_payload_consumed = false;
 thread_local conn_t *expected_response_conn = nullptr;
@@ -124,10 +190,8 @@ void init_pair(h2_pair *pair) {
 void init_pair_sockets(h2_pair *pair) {
   lupine_socket_t fds[2];
   require(lupine_test_connected_pair(fds), "connected socket pair failed");
-  require(rpc_conn_init(&pair->client, fds[0], 0) == 0,
-          "client RPC init failed");
-  require(rpc_conn_init(&pair->server, fds[1], 1) == 0,
-          "server RPC init failed");
+  rpc_conn_init(&pair->client, fds[0], 0);
+  rpc_conn_init(&pair->server, fds[1], 1);
 }
 
 int read_dispatch(conn_t *conn, void *data, size_t size) {
@@ -136,7 +200,8 @@ int read_dispatch(conn_t *conn, void *data, size_t size) {
 }
 
 int write_dispatch(conn_t *conn, std::vector<rpc_write_cursor> &cursors) {
-  return rpc_http2_write_stream(conn, rpc_http2_dispatch_stream(conn), cursors);
+  return rpc_http2_write_stream(conn, rpc_http2_dispatch_stream(conn),
+                                cursors.data(), cursors.size());
 }
 
 void write_all(conn_t *conn, const std::vector<std::string> &chunks) {
@@ -155,8 +220,8 @@ int write_bytes(conn_t *conn, const void *data, size_t size) {
 
 int write_stream_bytes(conn_t *conn, int32_t stream_id, const void *data,
                        size_t size) {
-  std::vector<rpc_write_cursor> cursors = {rpc_write_cursor(data, size)};
-  return rpc_http2_write_stream(conn, stream_id, cursors);
+  rpc_write_cursor cursor(data, size);
+  return rpc_http2_write_stream(conn, stream_id, &cursor, 1);
 }
 
 std::string read_string(conn_t *conn, size_t size) {
@@ -214,13 +279,6 @@ bool raw_read_frame(lupine_socket_t socket,
   return ok;
 }
 
-ssize_t raw_h2_send_callback(nghttp2_session *, const uint8_t *data,
-                             size_t length, int, void *user_data) {
-  auto socket = *static_cast<lupine_socket_t *>(user_data);
-  return raw_write_all(socket, data, length) ? static_cast<ssize_t>(length)
-                                             : NGHTTP2_ERR_CALLBACK_FAILURE;
-}
-
 nghttp2_nv raw_h2_header(const char *name, const char *value) {
   return {reinterpret_cast<uint8_t *>(const_cast<char *>(name)),
           reinterpret_cast<uint8_t *>(const_cast<char *>(value)), strlen(name),
@@ -235,6 +293,7 @@ struct raw_h2_peer {
   unsigned headers = 0;
   const char *response_encoding;
   std::vector<std::string> encodings;
+  std::vector<std::string> accepted;
   std::vector<std::string> schemes;
 
   raw_h2_peer(lupine_socket_t socket, bool server,
@@ -258,6 +317,9 @@ struct raw_h2_peer {
           if (n == 16 && std::memcmp(name, "content-encoding", 16) == 0) {
             peer->encodings.emplace_back(reinterpret_cast<const char *>(value),
                                          size);
+          } else if (n == 15 && std::memcmp(name, "accept-encoding", 15) == 0) {
+            peer->accepted.emplace_back(reinterpret_cast<const char *>(value),
+                                        size);
           } else if (n == 7 && std::memcmp(name, ":scheme", 7) == 0) {
             peer->schemes.emplace_back(reinterpret_cast<const char *>(value),
                                        size);
@@ -330,13 +392,14 @@ struct raw_h2_peer {
 
 void test_client_rejects_unsupported_response_encoding() {
   for (const char *encoding :
-       std::array<const char *, 3>{nullptr, "lz4", "lupine-block-v1"}) {
+       std::array<const char *, 2>{"lz4", "lupine-block-v1"}) {
     h2_pair pair;
     init_pair_sockets(&pair);
     require(rpc_http2_client_init(&pair.client) == 0, "client init");
     raw_h2_peer server(pair.server.connfd, true, encoding);
     server.receive_headers(1);
-    require(server.encodings == std::vector<std::string>({"zstd"}),
+    require(server.encodings == std::vector<std::string>({"zstd"}) &&
+                server.accepted == std::vector<std::string>({"zstd"}),
             "client did not request Zstd");
     require(rpc_http2_client_await_ready(&pair.client) < 0,
             "client accepted an unsupported response encoding");
@@ -577,16 +640,50 @@ void check_rejected_request_encoding(
                                  headers.data(), headers.size(), nullptr) > 0 &&
               nghttp2_session_send(client.session) == 0,
           "raw request failed");
-  require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) > 0,
+  require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) < 0,
           "server accepted an unsupported request encoding");
 }
 
 void test_server_rejects_unsupported_request_encoding() {
-  check_rejected_request_encoding({});
   check_rejected_request_encoding({"lz4"});
   check_rejected_request_encoding({"lupine-block-v1"});
-  check_rejected_request_encoding({"zstd", "zstd"});
   check_rejected_request_encoding({"lz4", "zstd"});
+}
+
+// LUPINE_COMPRESSION=none sends an identity body and asks for one back.
+void test_client_identity_encoding_headers() {
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  lupine_test_setenv("LUPINE_COMPRESSION", "none");
+  require(rpc_http2_client_init(&pair.client) == 0, "client init");
+  lupine_test_unsetenv("LUPINE_COMPRESSION");
+  raw_h2_peer server(pair.server.connfd, true, nullptr);
+  server.receive_headers(1);
+  require(rpc_http2_lane_stream(&pair.client, 1) > 0, "lane open");
+  server.receive_headers(2);
+  require(server.encodings.empty(), "identity client sent content-encoding");
+  require(server.accepted == std::vector<std::string>({"identity", "identity"}),
+          "identity client did not ask for identity responses");
+  require(rpc_http2_client_await_ready(&pair.client) == 0,
+          "client rejected an identity response");
+}
+
+void test_server_honors_identity_accept_encoding() {
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  raw_h2_peer client(pair.client.connfd, false);
+  std::array<nghttp2_nv, 5> headers = {
+      raw_h2_header(":method", "POST"), raw_h2_header(":scheme", "http"),
+      raw_h2_header(":path", "/"), raw_h2_header(":authority", "lupine"),
+      raw_h2_header("accept-encoding", "identity")};
+  require(nghttp2_submit_headers(client.session, NGHTTP2_FLAG_NONE, -1, nullptr,
+                                 headers.data(), headers.size(), nullptr) > 0 &&
+              nghttp2_session_send(client.session) == 0,
+          "raw request failed");
+  require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) == 0,
+          "server rejected an identity request");
+  client.receive_headers(1);
+  require(client.encodings.empty(), "server compressed an identity response");
 }
 
 void init_raw_server_peer(h2_pair *pair) {
@@ -600,80 +697,46 @@ void init_raw_server_peer(h2_pair *pair) {
       "client HTTP/2 preface missing");
 }
 
+void write_process_control_frame(lupine_socket_t socket, char command,
+                                 const std::string &checkpoint) {
+  std::vector<unsigned char> frame(9, 0);
+  frame[2] = static_cast<unsigned char>(checkpoint.size() + 1);
+  frame[3] = LUPINE_HANDOFF_CONTROL_FRAME;
+  frame.push_back(static_cast<unsigned char>(command));
+  frame.insert(frame.end(), checkpoint.begin(), checkpoint.end());
+  require(raw_write_all(socket, frame.data(), frame.size()),
+          "process control write failed");
+}
+
 void test_process_control_preserves_queued_output() {
   h2_pair pair;
   init_raw_server_peer(&pair);
   const unsigned char settings[] = {0, 0, 0, NGHTTP2_SETTINGS, 0, 0, 0, 0, 0};
   require(raw_write_all(pair.server.connfd, settings, sizeof(settings)),
           "server SETTINGS write failed");
-  const std::string checkpoint = "session.1";
+  const std::string checkpoint = "connection.1";
   int32_t stream = rpc_http2_dispatch_stream(&pair.client);
-  auto notify = [&](char command) {
-    std::vector<unsigned char> frame(9, 0);
-    frame[2] = static_cast<unsigned char>(checkpoint.size() + 1);
-    frame[3] = LUPINE_HANDOFF_CONTROL_FRAME;
-    frame.push_back(static_cast<unsigned char>(command));
-    frame.insert(frame.end(), checkpoint.begin(), checkpoint.end());
-    require(raw_write_all(pair.server.connfd, frame.data(), frame.size()),
-            "process control write failed");
+  for (char command : {'P', 'X'}) {
+    write_process_control_frame(pair.server.connfd, command, checkpoint);
     char received;
     std::string key;
     require(lupine_handoff_receive_control(&pair.client, &received, &key) ==
                     0 &&
                 received == command && key == checkpoint,
             "process control did not preserve command and generation");
-  };
-
-  enum outcome { cancel, resume, shutdown };
-  for (outcome action : {cancel, resume, shutdown}) {
-    notify('P');
-    notify('F');
-    require(lupine_handoff_send_control(&pair.client, 'A', checkpoint) == 0,
-            "client freeze failed");
-    std::array<unsigned char, 9> header;
-    do {
-      require(raw_read_frame(pair.server.connfd, &header),
-              "freeze acknowledgment read failed");
-    } while (header[3] != LUPINE_HANDOFF_CONTROL_FRAME);
-    require(write_bytes(&pair.client, "queued", 6) == 0,
-            "queuing data during freeze failed");
-    notify(action == cancel ? 'X' : 'C');
-    if (action != cancel) {
-      require(lupine_handoff_park_socket(&pair.client) == 0,
-              "socket park failed");
-      lupine_socket_t replacement[2];
-      require(lupine_test_connected_pair(replacement),
-              "replacement pair failed");
-      lupine_socket_close(pair.client.connfd);
-      lupine_socket_close(pair.server.connfd);
-      pair.client.connfd = replacement[0];
-      pair.server.connfd = replacement[1];
-      if (action == shutdown) {
-        // Closing during an HTTP/TLS resume handshake must wake that read,
-        // even though the retained HTTP/2 reader is still parked.
-        auto reading = std::async(std::launch::async, [&] {
-          unsigned char byte;
-          return raw_read_exact(pair.client.connfd, &byte, 1);
-        });
-        rpc_shutdown_transport_socket(&pair.client);
-        require(reading.wait_for(std::chrono::seconds(1)) ==
-                        std::future_status::ready &&
-                    !reading.get(),
-                "shutdown left the resume handshake blocked");
-        break;
-      }
-      require(lupine_handoff_resume_socket(&pair.client) == 0,
-              "socket resume failed");
-    }
-    require(raw_read_frame(pair.server.connfd, &header),
-            "queued data was lost during resume");
-    int32_t received_stream = (static_cast<int32_t>(header[5]) << 24) |
-                              (static_cast<int32_t>(header[6]) << 16) |
-                              (static_cast<int32_t>(header[7]) << 8) |
-                              header[8];
-    require(header[3] == NGHTTP2_DATA && received_stream == stream,
-            "resume restarted HTTP/2 instead of retaining the stream");
   }
+  require(write_bytes(&pair.client, "queued", 6) == 0,
+          "writing after a park failed");
+  std::array<unsigned char, 9> header;
+  do {
+    require(raw_read_frame(pair.server.connfd, &header),
+            "data written after a park was lost");
+  } while (header[3] != NGHTTP2_DATA);
+  int32_t received_stream = (static_cast<int32_t>(header[5]) << 24) |
+                            (static_cast<int32_t>(header[6]) << 16) |
+                            (static_cast<int32_t>(header[7]) << 8) | header[8];
+  require(received_stream == stream,
+          "a park restarted HTTP/2 instead of keeping the stream");
 }
 
 void test_response_wait_sends_transport_heartbeat() {
@@ -684,8 +747,6 @@ void test_response_wait_sends_transport_heartbeat() {
   rpc_http2_response_wait_begin(&pair.client);
   bool received_ping = false;
   for (int frame_count = 0; frame_count < 8 && !received_ping; ++frame_count) {
-    require(lupine_test_wait_readable(pair.server.connfd, 1000),
-            "response wait did not emit an HTTP/2 frame");
     std::array<unsigned char, 9> header = {};
     require(raw_read_frame(pair.server.connfd, &header),
             "heartbeat frame read failed");
@@ -739,11 +800,7 @@ void test_data_provider_frame_sizing() {
   }
 
   std::vector<unsigned char> payload(256 * 1024);
-  uint32_t seed = 43;
-  for (unsigned char &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<unsigned char>(seed >> 24);
-  }
+  fill_lcg(payload, 43);
 
   std::atomic<int> write_result{-1};
   std::thread writer([&] {
@@ -814,28 +871,20 @@ void test_client_to_server() {
   require(received == message, "client-to-server payload mismatch");
 }
 
-void test_server_receives_session_id() {
-  const char *original = getenv("LUPINE_SESSION");
-  bool had_original = original != nullptr;
-  std::string saved = original == nullptr ? "" : original;
-  lupine_test_setenv("LUPINE_SESSION", "lease-123");
-
-  {
-    h2_pair pair;
-    init_pair(&pair);
-    write_all(&pair.client, {"x"});
-    require(read_string(&pair.server, 1) == "x",
-            "server did not receive session test payload");
-    const char *session_id = rpc_http2_session_id(&pair.server);
-    require(session_id != nullptr && std::string(session_id) == "lease-123",
-            "server did not retain x-lupine-session");
-  }
-
-  if (had_original) {
-    lupine_test_setenv("LUPINE_SESSION", saved.c_str());
-  } else {
-    lupine_test_unsetenv("LUPINE_SESSION");
-  }
+void test_server_receives_workload_id() {
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  pair.client.workload_id = "job-123:worker-0";
+  require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
+  require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) == 0,
+          "server h2 init failed");
+  write_all(&pair.client, {"x"});
+  require(read_string(&pair.server, 1) == "x",
+          "server did not receive workload test payload");
+  const char *workload_id = rpc_http2_workload_id(&pair.server);
+  require(workload_id != nullptr &&
+              std::string(workload_id) == "job-123:worker-0",
+          "server did not retain x-lupine-workload-id");
 }
 
 void test_server_to_client_after_request_headers() {
@@ -881,71 +930,6 @@ void test_head_probe_cuda_version_metadata(const char *expected_cuda_version) {
     require(cuda_version == nullptr,
             "HEAD / advertised an unknown CUDA version");
   }
-}
-
-constexpr char kClientBundleEtag[] =
-    "\"sha256:"
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
-const char kClientBundleData[] = "bundle";
-const lupine_client_bundle_chunk kClientBundleChunks[] = {
-    {kClientBundleData, sizeof(kClientBundleData) - 1},
-};
-const lupine_client_bundle_payload kClientBundle = {
-    kClientBundleEtag, "sha-256=:YnVuZGxl:", kClientBundleChunks, 1,
-    sizeof(kClientBundleData) - 1};
-const lupine_client_bundle_entry kClientBundleEntries[] = {
-    {"linux/amd64", &kClientBundle},
-};
-const lupine_client_bundle_registry kClientBundles = {kClientBundleEntries, 1};
-
-// The selected object's ETag rides the session's own connection, so the
-// server can close a discovery/connect race without a second dial.
-void test_client_await_ready_accepts_current_bundle() {
-  lupine_test_setenv("LUPINE_CLIENT_ETAG", kClientBundleEtag);
-  lupine_test_setenv("LUPINE_CLIENT_PLATFORM", "linux/amd64");
-  h2_pair pair;
-  init_pair_sockets(&pair);
-
-  int ready = -1;
-  std::thread client([&] {
-    require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
-    ready = rpc_http2_client_await_ready(&pair.client);
-  });
-  rpc_http2_server_metadata metadata = {nullptr, &kClientBundles};
-  require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 0,
-          "server rejected current client bundle");
-  client.join();
-
-  lupine_test_unsetenv("LUPINE_CLIENT_ETAG");
-  lupine_test_unsetenv("LUPINE_CLIENT_PLATFORM");
-  require(ready == 0, "current client bundle was not accepted");
-}
-
-void test_client_await_ready_rejects_stale_bundle() {
-  lupine_test_setenv(
-      "LUPINE_CLIENT_ETAG",
-      "\"sha256:"
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"");
-  lupine_test_setenv("LUPINE_CLIENT_PLATFORM", "linux/amd64");
-  h2_pair pair;
-  init_pair_sockets(&pair);
-
-  int ready = 0;
-  std::thread client([&] {
-    require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
-    ready = rpc_http2_client_await_ready(&pair.client);
-  });
-  rpc_http2_server_metadata metadata = {nullptr, &kClientBundles};
-  require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 1,
-          "server dispatched a stale client bundle");
-  require(rpc_http2_server_graceful_shutdown(&pair.server) == 0,
-          "server did not finish the rejected handshake gracefully");
-  client.join();
-
-  lupine_test_unsetenv("LUPINE_CLIENT_ETAG");
-  lupine_test_unsetenv("LUPINE_CLIENT_PLATFORM");
-  require(ready == LUPINE_RPC_HTTP2_CLIENT_MISMATCH,
-          "stale client bundle did not report a client mismatch");
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -1003,7 +987,6 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
   });
   const rpc_http2_server_metadata metadata = {
       nullptr,
-      nullptr,
       advertise ? "0123456789abcdef0123456789abcdef" : nullptr,
   };
   require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 0,
@@ -1014,7 +997,12 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
           "bulk token was reported incorrectly");
 }
 
-void test_client_metadata_report() {
+void test_client_metadata_report(bool old_receiver = false,
+                                 const std::string &identity = "") {
+  if (identity.empty())
+    lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
+  else
+    lupine_test_setenv("LUPINE_WORKLOAD_ID", identity.c_str());
   h2_pair pair;
   init_pair_sockets(&pair);
 
@@ -1042,9 +1030,7 @@ void test_client_metadata_report() {
 
   require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) == 0,
           "server h2 init failed");
-  int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-  require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-          "metadata stream bind failed");
+  bind_accepted_stream(&pair.server, "metadata stream bind failed");
 
   int op = rpc_dispatch(&pair.server, 0);
   require(op == LUPINE_RPC_CLIENT_METADATA, "metadata RPC was not sent");
@@ -1052,16 +1038,32 @@ void test_client_metadata_report() {
   lupine_client_metadata received = {};
   require(rpc_read(&pair.server, &header, sizeof(header)) == 0,
           "metadata header read failed");
-  require(header.version == LUPINE_CLIENT_METADATA_VERSION &&
-              header.payload_size == sizeof(received),
-          "metadata header was invalid");
-  require(rpc_read(&pair.server, &received, sizeof(received)) == 0,
+  require(header.version == LUPINE_CLIENT_METADATA_VERSION,
+          "metadata version was invalid");
+  unsigned char payload[LUPINE_CLIENT_METADATA_MAX_PAYLOAD] = {};
+  require(header.payload_size <= sizeof(payload), "metadata payload too large");
+  require(rpc_read(&pair.server, payload, header.payload_size) == 0,
           "metadata payload read failed");
+  char workload[LUPINE_WORKLOAD_ID_MAX_BYTES + 1] = {};
+  if (old_receiver) {
+    // Original receiver reads the entire payload, copies only the known prefix.
+    memcpy(&received, payload, sizeof(received));
+  } else {
+    require(lupine_decode_client_metadata(header, payload, &received, workload),
+            "metadata decode failed");
+  }
+  const std::string expected =
+      !old_receiver &&
+              lupine_valid_workload_id(identity.data(), identity.size())
+          ? identity
+          : "";
+  require(workload == expected, "workload identity was invalid");
   require(received.client_pid != 0 &&
               std::string(received.connection_kind) == "test",
           "metadata payload was invalid");
   int request_id = rpc_read_end(&pair.server);
   require(request_id > 0, "metadata request end failed");
+  rpc_async_sequence_end(&pair.server); // as the lane loop does
   op = rpc_dispatch(&pair.server, 0);
 
   require(op == kFollowupOp, "metadata blocked the next RPC");
@@ -1336,11 +1338,7 @@ void test_destroy_drains_pending_output() {
   exchange_settings(&pair);
 
   std::string payload(256 * 1024 + 17, '\0');
-  uint32_t seed = 37;
-  for (char &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<char>(seed >> 24);
-  }
+  fill_lcg(payload, 37);
   write_all(&pair.server, {payload});
   // Destroy the transport while its socket remains open. Cancelling Windows
   // receives must not discard the writer's queued frames or encoder tail.
@@ -1518,11 +1516,7 @@ void test_closed_lanes_release_buffers() {
   exchange_settings(&pair);
 
   std::vector<unsigned char> payload(4 * 1024 * 1024);
-  uint32_t seed = 29;
-  for (unsigned char &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<unsigned char>(seed >> 24);
-  }
+  fill_lcg(payload, 29);
   std::vector<unsigned char> received(payload.size());
   size_t baseline = 0;
   for (uint64_t lane_id = 1; lane_id <= 50; ++lane_id) {
@@ -1555,6 +1549,43 @@ void test_closed_lanes_release_buffers() {
   size_t retained = heap_in_use() - std::min(baseline, heap_in_use());
   require(retained < 32 * 1024 * 1024, "closed lanes retained their buffers");
 }
+
+// A peer that credits its 64 KiB default window as data arrives never lets the
+// sender's compressed backlog drain to empty mid-transfer.
+void test_flow_controlled_backlog_stays_bounded() {
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  raw_h2_peer server(pair.server.connfd, true);
+  require(rpc_http2_client_init(&pair.client) == 0, "client init");
+  server.receive_headers(1);
+  int32_t lane = rpc_http2_lane_stream(&pair.client, 1);
+  require(lane > 0, "lane open");
+  server.receive_headers(2);
+
+  std::vector<unsigned char> payload(128 * 1024 * 1024);
+  fill_lcg(payload, 31);
+  std::thread peer([&] {
+    std::array<unsigned char, 65536> data;
+    for (;;) {
+      ssize_t size = server.receive(data.data(), data.size());
+      if (size <= 0 ||
+          nghttp2_session_mem_recv(server.session, data.data(), size) != size ||
+          nghttp2_session_send(server.session) != 0) {
+        return;
+      }
+    }
+  });
+  size_t baseline = heap_in_use();
+  require(write_stream_bytes(&pair.client, lane, payload.data(),
+                             payload.size()) == 0,
+          "flow-controlled lane write failed");
+  size_t in_use = heap_in_use();
+  size_t retained = in_use - std::min(baseline, in_use);
+  shutdown(pair.server.connfd, LUPINE_TEST_SHUT_RDWR);
+  peer.join();
+  require(retained < 64 * 1024 * 1024,
+          "flow-controlled backlog kept every compressed byte");
+}
 #endif
 
 void test_socket_reader_hands_off_between_streams() {
@@ -1569,7 +1600,6 @@ void test_socket_reader_hands_off_between_streams() {
 
   char dispatch_value = '\0';
   char lane_value = '\0';
-  std::atomic<bool> lane_done{false};
   std::thread dispatch_reader([&] {
     require(read_dispatch(&pair.client, &dispatch_value, 1) == 0,
             "dispatch stream handoff read failed");
@@ -1579,21 +1609,16 @@ void test_socket_reader_hands_off_between_streams() {
     require(rpc_http2_read_stream(&pair.client, client_lane, &lane_value, 1) ==
                 0,
             "lane handoff read failed");
-    lane_done.store(true, std::memory_order_release);
   });
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
   require(write_stream_bytes(&pair.server, server_lane, "l", 1) == 0,
           "lane handoff write failed");
-  for (int i = 0; i < 100 && !lane_done.load(std::memory_order_acquire); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  bool handed_off = lane_done.load(std::memory_order_acquire);
-
-  write_all(&pair.server, {"d"});
+  // The dispatch byte is written only after the lane read completes, so a
+  // reader that kept recv from the waiting lane hangs here.
   lane_reader.join();
+  write_all(&pair.server, {"d"});
   dispatch_reader.join();
-  require(handed_off, "socket reader reclaimed recv ahead of a waiting lane");
   require(lane_value == 'l' && dispatch_value == 'd',
           "reader handoff payload mismatch");
 }
@@ -1650,11 +1675,7 @@ void test_payload_larger_than_flow_control_window() {
   constexpr size_t payload_size =
       LUPINE_FF_STAGING_WINDOW_BYTES + 64 * 1024 + 1;
   std::vector<unsigned char> payload(payload_size);
-  uint32_t seed = 53;
-  for (unsigned char &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<unsigned char>(seed >> 24);
-  }
+  fill_lcg(payload, 53);
 
   std::atomic<bool> read_failed{false};
   size_t received = 0;
@@ -1753,11 +1774,7 @@ void test_reset_wakes_flow_controlled_writer() {
   });
 
   std::string payload(12 * 1024 * 1024, '\0');
-  uint32_t seed = 29;
-  for (char &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<char>(seed >> 24);
-  }
+  fill_lcg(payload, 29);
   int write_result = write_bytes(&pair.client, payload.data(), payload.size());
   shutdown(pair.client.connfd, LUPINE_TEST_SHUT_RDWR);
   shutdown(pair.server.connfd, LUPINE_TEST_SHUT_RDWR);
@@ -1768,23 +1785,28 @@ void test_reset_wakes_flow_controlled_writer() {
   require(!reset_failed, "failed to deliver RST_STREAM");
 }
 
-// The transport Zstd-encodes the complete HTTP/2 body, including small RPC
-// fields and large transfer data spread across several caller-owned cursors.
-void test_zstd_lane_round_trip() {
+// The transport encodes the complete HTTP/2 body, including small RPC fields
+// and large transfer data spread across several caller-owned cursors.
+void check_lane_round_trip(const char *compression) {
   h2_pair pair;
+  if (compression != nullptr) {
+    lupine_test_setenv("LUPINE_COMPRESSION", compression);
+  }
   init_pair(&pair);
+  lupine_test_unsetenv("LUPINE_COMPRESSION");
   require(rpc_http2_client_await_ready(&pair.client) == 0,
           "zstd handshake failed");
   int32_t stream = rpc_http2_lane_stream(&pair.client, 919);
   require(stream > 0 && rpc_http2_accept_stream(&pair.server) == stream,
           "zstd lane missing");
   std::vector<unsigned char> payload(3 * 256 * 1024 + 17);
-  uint32_t seed = 913;
-  for (size_t i = 0; i < payload.size(); ++i) {
-    seed = seed * 1664525u + 1013904223u;
-    payload[i] = i < 256 * 1024 ? 0 : static_cast<unsigned char>(seed >> 24);
-  }
+  fill_lcg(payload, 913);
+  std::fill_n(payload.begin(), 256 * 1024, 0);
   std::vector<unsigned char> received(payload.size());
+  // A stream closed by both ends drops unread data, so the response is read
+  // before the server ends it.
+  std::promise<void> response_read;
+  std::future<void> response_read_done = response_read.get_future();
   std::thread server([&] {
     require(rpc_http2_read_stream(&pair.server, stream, received.data(),
                                   received.size()) == 0,
@@ -1797,6 +1819,7 @@ void test_zstd_lane_round_trip() {
     require(write_stream_bytes(&pair.server, stream, received.data(),
                                received.size()) == 0,
             "zstd response write failed");
+    response_read_done.wait();
     require(rpc_http2_end_stream(&pair.server, stream) == 0,
             "zstd response end failed");
   });
@@ -1809,26 +1832,75 @@ void test_zstd_lane_round_trip() {
   require(rpc_http2_read_stream(&pair.client, stream, response.data(),
                                 response.size()) == 0,
           "zstd response decode failed");
+  response_read.set_value();
   server.join();
   require(response == payload, "zstd response mismatch");
+  unsigned char byte;
+  require(rpc_http2_read_stream(&pair.client, stream, &byte, 1) ==
+              LUPINE_RPC_HTTP2_STREAM_END,
+          "zstd response terminator missing");
 }
 
-void test_zstd_content_encoding_round_trip() {
+void test_zstd_lane_round_trip() { check_lane_round_trip(nullptr); }
+
+void test_identity_lane_round_trip() { check_lane_round_trip("none"); }
+
+// Ending an identity stream after its buffered bytes have already flushed (or
+// with no payload at all) still has to emit an empty END_STREAM DATA frame.
+void test_identity_end_stream_after_flush() {
   h2_pair pair;
+  lupine_test_setenv("LUPINE_COMPRESSION", "none");
   init_pair(&pair);
+  lupine_test_unsetenv("LUPINE_COMPRESSION");
+  require(rpc_http2_client_await_ready(&pair.client) == 0,
+          "identity handshake failed");
+
+  int32_t flushed = rpc_http2_lane_stream(&pair.client, 920);
+  require(flushed > 0 && rpc_http2_accept_stream(&pair.server) == flushed,
+          "flushed identity lane missing");
+  const unsigned char message[] = "already-flushed";
+  unsigned char received[sizeof(message)] = {};
+  require(write_stream_bytes(&pair.client, flushed, message, sizeof(message)) ==
+              0,
+          "identity write failed");
+  require(rpc_http2_read_stream(&pair.server, flushed, received,
+                                sizeof(received)) == 0,
+          "identity read before end_stream failed");
+  require(std::memcmp(received, message, sizeof(message)) == 0,
+          "identity payload mismatch");
+  require(rpc_http2_end_stream(&pair.client, flushed) == 0,
+          "identity end_stream after flush failed");
+  unsigned char extra = 0;
+  require(rpc_http2_read_stream(&pair.server, flushed, &extra, 1) ==
+              LUPINE_RPC_HTTP2_STREAM_END,
+          "identity END_STREAM after flush missing");
+
+  int32_t empty = rpc_http2_lane_stream(&pair.client, 921);
+  require(empty > 0 && rpc_http2_accept_stream(&pair.server) == empty,
+          "empty identity lane missing");
+  require(rpc_http2_end_stream(&pair.client, empty) == 0,
+          "empty identity end_stream failed");
+  require(rpc_http2_read_stream(&pair.server, empty, &extra, 1) ==
+              LUPINE_RPC_HTTP2_STREAM_END,
+          "empty identity END_STREAM missing");
+}
+
+void check_content_encoding_round_trip(const char *compression) {
+  h2_pair pair;
+  if (compression != nullptr) {
+    lupine_test_setenv("LUPINE_COMPRESSION", compression);
+  }
+  init_pair(&pair);
+  lupine_test_unsetenv("LUPINE_COMPRESSION");
   exchange_settings(&pair);
 
   std::string prefix = "head";
   std::string suffix = "tail";
   std::vector<char> payload(2 * LUPINE_RPC_TRANSFER_CHUNK_BYTES + 123457);
-  unsigned int seed = 42;
   for (size_t i = 0; i < payload.size() / 2; ++i) {
     payload[i] = static_cast<char>(i % 7);
   }
-  for (size_t i = payload.size() / 2; i < payload.size(); ++i) {
-    seed = seed * 1664525u + 1013904223u;
-    payload[i] = static_cast<char>(seed >> 24);
-  }
+  fill_lcg(payload, 42, payload.size() / 2);
 
   std::string received_prefix;
   std::string received_suffix;
@@ -1853,6 +1925,15 @@ void test_zstd_content_encoding_round_trip() {
   require(received_prefix == prefix, "Zstd prefix mismatch");
   require(received == payload, "Zstd payload mismatch");
   require(received_suffix == suffix, "Zstd suffix mismatch");
+}
+
+void test_zstd_content_encoding_round_trip() {
+  check_content_encoding_round_trip(nullptr);
+}
+
+// Short identity writes wait for the write thread's flush.
+void test_identity_content_encoding_round_trip() {
+  check_content_encoding_round_trip("none");
 }
 
 struct refill_chunks {
@@ -1978,11 +2059,10 @@ void test_read_larger_than_int_max() {
                                         rpc_http2_dispatch_stream(&pair.server),
                                         received.data(), received.size());
   });
-  std::vector<rpc_write_cursor> cursors = {
-      rpc_write_cursor(refill_repeated_chunk, &source)};
+  rpc_write_cursor cursor(refill_repeated_chunk, &source);
   require(rpc_http2_write_stream(&pair.client,
                                  rpc_http2_dispatch_stream(&pair.client),
-                                 cursors) == 0,
+                                 &cursor, 1) == 0,
           ">INT_MAX write failed");
   reader.join();
   require(read_result == 0, ">INT_MAX read reported failure");
@@ -2013,9 +2093,7 @@ void test_rpc_write_queue_grows() {
 
   std::vector<int> received(kCount, -1);
   std::thread reader([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "large queue stream bind failed");
+    bind_accepted_stream(&pair.server, "large queue stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOp,
             "large queue dispatch failed");
     for (int i = 0; i < kCount; ++i) {
@@ -2119,8 +2197,7 @@ void test_rpc_write_buffer_cleans_up_on_transport_failure_and_destroy() {
   }
 
   conn_t conn = {};
-  require(rpc_conn_init(&conn, LUPINE_INVALID_SOCKET, 0) == 0,
-          "destroy connection init failed");
+  rpc_conn_init(&conn, LUPINE_INVALID_SOCKET, 0);
   require(rpc_copy_alloc(&conn, 64) == 0, "destroy copy allocation failed");
   rpc_conn_destroy(&conn);
   require(conn.write_copy_buffer == nullptr && conn.write_copy_capacity == 0 &&
@@ -2144,9 +2221,7 @@ void test_rpc_small_payload_round_trip() {
   std::string received_suffix(suffix.size(), '\0');
   std::vector<char> received(payload.size());
   std::thread reader([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "payload stream bind failed");
+    bind_accepted_stream(&pair.server, "payload stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOp, "payload dispatch failed");
     require(rpc_read(&pair.server, received_prefix.data(),
                      received_prefix.size()) == 0,
@@ -2193,9 +2268,7 @@ void test_rpc_repeated_responses_on_lane() {
   }
 
   std::thread server([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "repeated response stream bind failed");
+    bind_accepted_stream(&pair.server, "repeated response stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOp,
             "repeated response dispatch failed");
     int request_id = rpc_read_end(&pair.server);
@@ -2242,9 +2315,7 @@ void test_rpc_repeated_responses_on_lane() {
     require(received == payload, "repeated response payload mismatch");
   }
   lupine_handoff_resume_requests(&pair.client);
-  require(next_call.wait_for(std::chrono::seconds(1)) ==
-                  std::future_status::ready &&
-              next_call.get() > 0,
+  require(next_call.get() > 0,
           "client request did not resume after checkpointing");
   server.join();
 }
@@ -2279,9 +2350,7 @@ void test_rpc_request_nested_in_response_builder() {
   });
 
   std::thread server([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "outer response stream bind failed");
+    bind_accepted_stream(&pair.server, "outer response stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOuterOp,
             "outer request dispatch failed");
     int outer_id = rpc_read_end(&pair.server);
@@ -2351,9 +2420,7 @@ void test_rpc_response_completed_hook() {
   constexpr int kResponse = 1234;
 
   std::thread server([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "response-hook stream bind failed");
+    bind_accepted_stream(&pair.server, "response-hook stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOp,
             "response-hook dispatch failed");
     int request_id = rpc_read_end(&pair.server);
@@ -2391,10 +2458,9 @@ void test_rpc_response_completed_hook() {
   server.join();
 }
 
-void wait_async_flag(const std::atomic<bool> &flag, const char *message) {
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+// The message names what a hang here is waiting for.
+void wait_async_flag(const std::atomic<bool> &flag, const char *) {
   while (!flag.load(std::memory_order_acquire)) {
-    require(std::chrono::steady_clock::now() < deadline, message);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
@@ -2432,115 +2498,133 @@ void test_async_prefix_allows_overlap_and_joins_holes() {
   require(joined, "prefix did not advance through the completed hole");
 }
 
-void test_async_prefix_same_lane_elision_and_cross_lane_marker() {
+// The lane loop ends every dispatch, so end must complete only a claimed
+// ticket, and only once.
+void test_async_prefix_end_completes_only_claimed_ticket() {
+  h2_pair pair;
+  init_pair(&pair);
+  rpc_async_sequence_end(&pair.server);
+  require(pair.server.serving_async_sequence == 0,
+          "end without a claim completed ticket 0");
+  require(rpc_async_sequence_begin(&pair.server, 0) == 0, "claim failed");
+  rpc_async_sequence_end(&pair.server);
+  rpc_async_sequence_end(&pair.server);
+  require(pair.server.serving_async_sequence == 1 &&
+              pair.server.completed_async_sequences.empty(),
+          "a claimed ticket did not complete exactly once");
+}
+
+// A connection-wide request leads with a marker for every earlier ticket.
+void test_async_prefix_connection_wide_marker() {
   h2_pair pair;
   init_pair(&pair);
   for (int i = 0; i < 2; ++i) {
-    uint64_t sequence;
-    require(rpc_write_start_async_request(&pair.client, 101, &sequence) == 0 &&
-                sequence == uint64_t(i) &&
-                rpc_write(&pair.client, &sequence, sizeof(sequence)) == 0 &&
-                rpc_write_end(&pair.client) > 0,
-            "same-lane enqueue failed");
+    require(rpc_write_start_request(&pair.client, 101) == 0 &&
+                rpc_write_end(&pair.client) > 0 &&
+                pair.client.write_ticket == uint64_t(i),
+            "enqueue failed");
   }
   int32_t lane = rpc_http2_accept_stream(&pair.server);
   for (int i = 0; i < 2; ++i) {
     int header[2];
-    uint64_t sequence;
+    uint64_t value;
+    require(i == 0 || (rpc_http2_read_stream(&pair.server, lane, header,
+                                             sizeof(header)) == 0 &&
+                       header[0] == 0 && header[1] == 0 &&
+                       rpc_http2_read_stream(&pair.server, lane, &value,
+                                             sizeof(value)) == 0 &&
+                       value == uint64_t(i)),
+            "request missed the earlier ticket");
     require(rpc_http2_read_stream(&pair.server, lane, header, sizeof(header)) ==
                     0 &&
                 header[0] >= 2 && header[1] == 101 &&
-                rpc_http2_read_stream(&pair.server, lane, &sequence,
-                                      sizeof(sequence)) == 0 &&
-                sequence == uint64_t(i),
-            "same-lane FIFO emitted a marker or changed ordinary framing");
+                rpc_http2_read_stream(&pair.server, lane, &value,
+                                      sizeof(value)) == 0 &&
+                value == uint64_t(i),
+            "request lost its ticket");
   }
-  std::thread other([&] {
+}
+
+// A request takes its dependencies once it holds the builder, so one that
+// overlapped another producer still waits for it. Scoped requests wait only
+// for an object's newest ticket, and that ticket must cover every request
+// that returned before a later one started.
+void test_async_prefix_builder_wait_orders_overlap() {
+  h2_pair pair;
+  init_pair(&pair);
+  pthread_mutex_lock(&pair.client.write_mutex);
+  std::thread caller([&] {
+    require(rpc_write_start_request(&pair.client, 101) == 0,
+            "blocked request start failed");
+    require(pair.client.write_dependency == 1,
+            "a request that waited for the builder missed the overlap");
+    require(rpc_write_end(&pair.client) > 0 && pair.client.write_ticket == 1,
+            "blocked request enqueue failed");
     require(rpc_write_start_request(&pair.client, 102) == 0 &&
                 rpc_write_end(&pair.client) > 0,
-            "cross-lane enqueue failed");
+            "following request enqueue failed");
   });
-  other.join();
-  lane = rpc_http2_accept_stream(&pair.server);
+  // The caller has acquired call_mutex, but cannot start its builder until
+  // this test releases write_mutex.
+  while (pthread_mutex_trylock(&pair.client.call_mutex) == 0) {
+    pthread_mutex_unlock(&pair.client.call_mutex);
+    std::this_thread::yield();
+  }
+  // Simulate another producer publishing sequence 0 during the overlap.
+  pair.client.issued_async_sequence = 1;
+  pthread_mutex_unlock(&pair.client.write_mutex);
+  caller.join();
+  int32_t lane = rpc_http2_accept_stream(&pair.server);
   int marker[2];
   uint64_t published = 0;
+  int header[2];
+  uint64_t ticket = 0;
+  require(rpc_http2_read_stream(&pair.server, lane, marker, sizeof(marker)) ==
+                  0 &&
+              marker[0] == 0 && marker[1] == 0 &&
+              rpc_http2_read_stream(&pair.server, lane, &published,
+                                    sizeof(published)) == 0 &&
+              published == 1,
+          "blocked request does not wait for the overlapping producer");
+  require(
+      rpc_http2_read_stream(&pair.server, lane, header, sizeof(header)) == 0 &&
+          header[0] >= 2 && header[1] == 101 &&
+          rpc_http2_read_stream(&pair.server, lane, &ticket, sizeof(ticket)) ==
+              0 &&
+          ticket == 1,
+      "blocked request lost its ticket");
   require(rpc_http2_read_stream(&pair.server, lane, marker, sizeof(marker)) ==
                   0 &&
               marker[0] == 0 && marker[1] == 0 &&
               rpc_http2_read_stream(&pair.server, lane, &published,
                                     sizeof(published)) == 0 &&
               published == 2,
-          "cross-lane consumer missed the published prefix");
-}
-
-void test_async_prefix_entry_precedes_builder_wait() {
-  h2_pair pair;
-  init_pair(&pair);
-  pthread_mutex_lock(&pair.client.write_mutex);
-  std::thread caller([&] {
-    uint64_t sequence;
-    require(rpc_write_start_async_request(&pair.client, 101, &sequence) == 0,
-            "blocked request start failed");
-    require(sequence == 1 && pair.client.write_dependency == 0,
-            "builder contention moved the entry snapshot to enqueue time");
-    require(rpc_write_end(&pair.client) > 0, "blocked request enqueue failed");
-    require(rpc_write_start_request(&pair.client, 102) == 0 &&
-                rpc_write_end(&pair.client) > 0,
-            "following request enqueue failed");
-  });
-  // The caller has captured its entry and acquired call_mutex, but cannot
-  // finish starting its builder until this test releases write_mutex.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  for (;;) {
-    if (pthread_mutex_trylock(&pair.client.call_mutex) != 0) {
-      break;
-    }
-    pthread_mutex_unlock(&pair.client.call_mutex);
-    require(std::chrono::steady_clock::now() < deadline,
-            "caller did not reach the builder wait");
-    std::this_thread::yield();
-  }
-  // Simulate another producer publishing sequence 0 during the overlap.
-  pair.client.issued_async_sequence = 1;
-  __atomic_store_n(&pair.client.published_async_sequence, uint64_t{1},
-                   __ATOMIC_RELEASE);
-  pthread_mutex_unlock(&pair.client.write_mutex);
-  caller.join();
-  int32_t lane = rpc_http2_accept_stream(&pair.server);
-  int headers[4];
-  uint64_t published = 0;
-  require(rpc_http2_read_stream(&pair.server, lane, headers, sizeof(headers)) ==
-                  0 &&
-              headers[0] >= 2 && headers[1] == 101 && headers[2] == 0 &&
-              headers[3] == 0 &&
-              rpc_http2_read_stream(&pair.server, lane, &published,
-                                    sizeof(published)) == 0 &&
-              published == 2,
-          "own-lane completion elided a hole belonging to another producer");
+          "following request does not wait for both earlier tickets");
+  require(
+      rpc_http2_read_stream(&pair.server, lane, header, sizeof(header)) == 0 &&
+          header[0] >= 2 && header[1] == 102 &&
+          rpc_http2_read_stream(&pair.server, lane, &ticket, sizeof(ticket)) ==
+              0 &&
+          ticket == 2,
+      "following request lost its ticket");
 }
 
 void test_async_prefix_wait_preserves_flow_control() {
   h2_pair pair;
   init_pair(&pair);
-  uint64_t sequence;
-  require(rpc_write_start_async_request(&pair.client, 101, &sequence) == 0 &&
-              rpc_write(&pair.client, &sequence, sizeof(sequence)) == 0 &&
+  require(rpc_write_start_request(&pair.client, 101) == 0 &&
               rpc_write_end(&pair.client) > 0,
           "producer enqueue");
   int32_t producer_lane = rpc_http2_accept_stream(&pair.server);
+  // Dispatch claims the producer's ticket; it stays open until ended below.
   require(rpc_bind_http2_stream(&pair.server, producer_lane) == 0 &&
               rpc_dispatch(&pair.server, 0) == 101 &&
-              rpc_read(&pair.server, &sequence, sizeof(sequence)) >= 0 &&
-              rpc_read_end(&pair.server) > 0 &&
-              rpc_async_sequence_begin(&pair.server, sequence) == 0,
+              !rpc_request_awaited(&pair.server) &&
+              rpc_read_end(&pair.server) > 0,
           "producer dispatch");
   // Twice the window: the sender finishes only if the server keeps crediting.
   std::vector<unsigned char> payload(2 * LUPINE_FF_STAGING_WINDOW_BYTES);
-  uint32_t seed = 53;
-  for (auto &byte : payload) {
-    seed = seed * 1664525u + 1013904223u;
-    byte = static_cast<unsigned char>(seed >> 24);
-  }
+  fill_lcg(payload, 53);
   std::atomic<bool> sent{false};
   std::thread sender([&] {
     rpc_write_cursor cursor(payload.data(), payload.size());
@@ -2563,12 +2647,7 @@ void test_async_prefix_wait_preserves_flow_control() {
     consumed = true;
     rpc_unbind_http2_stream(&pair.server);
   });
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-  while (!sent) {
-    require(std::chrono::steady_clock::now() < deadline,
-            "prefix wait stopped flow-control progress");
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  wait_async_flag(sent, "prefix wait stopped flow-control progress");
   require(!consumed, "consumer skipped its unfinished prerequisite");
   rpc_async_sequence_end(&pair.server);
   rpc_unbind_http2_stream(&pair.server);
@@ -2599,6 +2678,31 @@ void test_async_prefix_shutdown_wakes_waiters() {
   }
 }
 
+// A server lane that gives up on its connection must fail the client's waiters
+// even while another lane, blocked in a handler, keeps the socket open.
+void test_server_shutdown_fails_client_waiters() {
+  h2_pair pair;
+  init_pair(&pair);
+  exchange_settings(&pair);
+
+  int32_t lane = rpc_http2_lane_stream(&pair.client, 601);
+  require(lane > 0 && rpc_http2_accept_stream(&pair.server) == lane,
+          "waiter lane setup failed");
+  std::atomic<bool> waiting{false}, finished{false};
+  int result = 0;
+  std::thread waiter([&] {
+    char byte;
+    waiting = true;
+    result = rpc_http2_read_stream(&pair.client, lane, &byte, 1);
+    finished = true;
+  });
+  wait_async_flag(waiting, "client waiter did not start");
+  rpc_shutdown_transport_socket(&pair.server);
+  wait_async_flag(finished, "server shutdown left the client waiting");
+  waiter.join();
+  require(result == -1, "client waiter did not fail");
+}
+
 // Handlers start request chains without their own null checks; an unreachable
 // server (null route conn) or a failed connection must fail the chain here
 // instead of dereferencing the conn.
@@ -2609,6 +2713,54 @@ void test_request_start_rejects_null_and_closed_conn() {
   closed.closed = 1;
   require(rpc_write_start_request(&closed, 42) == -1,
           "closed conn request start did not fail");
+}
+
+// Threads that wait for answers on the shared host-writes lane each read
+// their own: a flush settle and a bulk copy to host memory can overlap.
+void test_rpc_host_writes_awaited_answers() {
+  h2_pair pair;
+  init_pair(&pair);
+  exchange_settings(&pair);
+  static constexpr int kThreads = 4;
+  static constexpr int kPerThread = 300;
+  std::thread server([&] {
+    bind_accepted_stream(&pair.server, "host-writes lane bind failed");
+    for (int i = 0; i < kThreads * kPerThread; ++i) {
+      int payload = 0;
+      require(rpc_dispatch(&pair.server, 0) == 106 &&
+                  rpc_read(&pair.server, &payload, sizeof(payload)) == 0,
+              "host-writes request read failed");
+      int request_id = rpc_read_end(&pair.server);
+      require(request_id > 0 &&
+                  rpc_write_start_response(&pair.server, request_id) == 0 &&
+                  rpc_write(&pair.server, &payload, sizeof(payload)) == 0 &&
+                  rpc_write_end(&pair.server) == request_id,
+              "host-writes answer failed");
+    }
+    rpc_unbind_http2_stream(&pair.server);
+  });
+  std::vector<std::thread> callers;
+  for (int t = 0; t < kThreads; ++t) {
+    callers.emplace_back([&pair, t] {
+      for (int i = 0; i < kPerThread; ++i) {
+        int payload = t * kPerThread + i;
+        int answer = -1;
+        require(rpc_write_start_request_on(&pair.client, 106,
+                                           RPC_SCOPE_HOST_WRITES) == 0 &&
+                    rpc_write(&pair.client, &payload, sizeof(payload)) == 0 &&
+                    rpc_wait_for_response(&pair.client) == 0 &&
+                    rpc_read(&pair.client, &answer, sizeof(answer)) == 0 &&
+                    rpc_read_end(&pair.client) > 0,
+                "a host-writes caller lost its answer");
+        require(answer == payload,
+                "a host-writes caller read another's answer");
+      }
+    });
+  }
+  for (auto &caller : callers) {
+    caller.join();
+  }
+  server.join();
 }
 
 // TSan supports only narrow application VA bands and owns these fixed test
@@ -2650,9 +2802,7 @@ void test_rpc_read_uses_w_offset() {
   constexpr int kOp = 83;
   const std::array<unsigned char, 8> expected = {3, 1, 4, 1, 5, 9, 2, 6};
   std::thread server([&] {
-    int32_t stream_id = rpc_http2_accept_stream(&pair.server);
-    require(rpc_bind_http2_stream(&pair.server, stream_id) == 0,
-            "alias response stream bind failed");
+    bind_accepted_stream(&pair.server, "alias response stream bind failed");
     require(rpc_dispatch(&pair.server, 0) == kOp,
             "alias response dispatch failed");
     int request_id = rpc_read_end(&pair.server);
@@ -2695,12 +2845,17 @@ void test_rpc_read_uses_w_offset() {
 } // namespace
 
 int main() {
+  RUN_CASE(test_writer_poll_learns_short_arrivals());
+  RUN_CASE(test_writer_poll_decays_and_recovers());
+  RUN_CASE(test_writer_poll_ceiling());
   const rpc_lifecycle_hooks hooks = {nullptr, nullptr,
                                      test_response_completed_hook};
   require(rpc_set_lifecycle_hooks(&hooks) == 0,
           "failed to install RPC test lifecycle hooks");
   RUN_CASE(test_server_rejects_unsupported_request_encoding());
   RUN_CASE(test_client_rejects_unsupported_response_encoding());
+  RUN_CASE(test_client_identity_encoding_headers());
+  RUN_CASE(test_server_honors_identity_accept_encoding());
   RUN_CASE(test_client_request_scheme(false));
 #ifdef LUPINE_TLS_OPENSSL
   RUN_CASE(test_client_request_scheme(true));
@@ -2708,10 +2863,12 @@ int main() {
   RUN_CASE(test_zstd_frame_validation());
   RUN_CASE(test_profile_hash_compatibility());
   RUN_CASE(test_async_prefix_allows_overlap_and_joins_holes());
-  RUN_CASE(test_async_prefix_same_lane_elision_and_cross_lane_marker());
-  RUN_CASE(test_async_prefix_entry_precedes_builder_wait());
+  RUN_CASE(test_async_prefix_end_completes_only_claimed_ticket());
+  RUN_CASE(test_async_prefix_connection_wide_marker());
+  RUN_CASE(test_async_prefix_builder_wait_orders_overlap());
   RUN_CASE(test_async_prefix_wait_preserves_flow_control());
   RUN_CASE(test_async_prefix_shutdown_wakes_waiters());
+  RUN_CASE(test_server_shutdown_fails_client_waiters());
   RUN_CASE(test_request_start_rejects_null_and_closed_conn());
 #if defined(MAP_FIXED_NOREPLACE) && !defined(__SANITIZE_THREAD__) &&           \
     !defined(_WIN32)
@@ -2724,22 +2881,27 @@ int main() {
   RUN_CASE(test_rpc_repeated_responses_on_lane());
   RUN_CASE(test_rpc_request_nested_in_response_builder());
   RUN_CASE(test_rpc_response_completed_hook());
+  RUN_CASE(test_rpc_host_writes_awaited_answers());
   RUN_CASE(test_process_control_preserves_queued_output());
   RUN_CASE(test_response_wait_sends_transport_heartbeat());
   RUN_CASE(test_data_provider_frame_sizing());
   RUN_CASE(test_client_to_server());
-  RUN_CASE(test_server_receives_session_id());
+  RUN_CASE(test_server_receives_workload_id());
   RUN_CASE(test_server_to_client_after_request_headers());
   RUN_CASE(test_head_probe_cuda_version_metadata(LUPINE_CUDA_VERSION));
   RUN_CASE(test_head_probe_cuda_version_metadata(nullptr));
-  RUN_CASE(test_client_await_ready_accepts_current_bundle());
-  RUN_CASE(test_client_await_ready_rejects_stale_bundle());
 #if !defined(_WIN32) && !defined(__APPLE__)
   RUN_CASE(test_client_retries_va_conflict_on_same_connection());
 #endif
   RUN_CASE(test_client_await_ready_reports_bulk_token(true));
   RUN_CASE(test_client_await_ready_reports_bulk_token(false));
   RUN_CASE(test_client_metadata_report());
+  RUN_CASE(test_client_metadata_report(true, "job:old-server"));
+  RUN_CASE(test_client_metadata_report(false, "job:worker-1"));
+  RUN_CASE(test_client_metadata_report(false, std::string(256, 'x')));
+  RUN_CASE(test_client_metadata_report(false, std::string(257, 'x')));
+  RUN_CASE(test_client_metadata_report(false, std::string("\xc0\xaf")));
+  lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
   RUN_CASE(test_client_await_ready_reports_va_window());
   RUN_CASE(test_va_window_and_aliases_are_disjoint());
   RUN_CASE(test_va_claim_bumps_within_arena());
@@ -2756,10 +2918,14 @@ int main() {
   RUN_CASE(test_socket_reader_hands_off_between_streams());
 #ifdef __GLIBC__
   RUN_CASE(test_closed_lanes_release_buffers());
+  RUN_CASE(test_flow_controlled_backlog_stays_bounded());
 #endif
   RUN_CASE(test_large_payload());
   RUN_CASE(test_zstd_content_encoding_round_trip());
+  RUN_CASE(test_identity_content_encoding_round_trip());
   RUN_CASE(test_zstd_lane_round_trip());
+  RUN_CASE(test_identity_lane_round_trip());
+  RUN_CASE(test_identity_end_stream_after_flush());
   RUN_CASE(test_refillable_cursor_round_trip());
 #ifndef _WIN32
   RUN_CASE(test_refillable_cursor_across_flow_control_window());

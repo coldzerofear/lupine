@@ -22,6 +22,7 @@ class NullableOperation:
     recv: bool
     parameter: Parameter
     ptr: Pointer
+    nullable: bool = True
 
     @property
     def base_type(self) -> str:
@@ -34,10 +35,18 @@ class NullableOperation:
 
     def client_declaration(self) -> str:
         name = self.parameter.name
+        if not self.nullable:
+            return f"    if ({name} == nullptr) return CUDA_ERROR_INVALID_VALUE;\n"
         return f"    uint8_t {name}_present = {name} != nullptr;\n"
 
     def client_rpc_write(self, f):
         name = self.parameter.name
+        if not self.nullable:
+            if self.send:
+                f.write(
+                    f"        rpc_write(conn, {name}, sizeof({self.ptr.ptr_to.format()})) < 0 ||\n"
+                )
+            return
         f.write(
             f"        rpc_write(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
             f"        ({name}_present && rpc_write(conn, {name}, sizeof({self.base_type})) < 0) ||\n"
@@ -48,15 +57,29 @@ class NullableOperation:
         c = self.ptr.ptr_to.const
         self.ptr.ptr_to.const = False
         # void is treated differently from non void pointer types
-        s = (
-            f"    uint8_t {self.parameter.name}_present = 0;\n"
-            + f"""    {self.ptr.format() if self.ptr.ptr_to.format() == "void" else self.ptr.ptr_to.format()} {self.parameter.name};\n"""
+        decl_type = (
+            self.ptr.format()
+            if self.ptr.ptr_to.format() == "void"
+            else self.ptr.ptr_to.format()
         )
+        if not self.nullable:
+            s = f"    {decl_type} {self.parameter.name}{{}};\n"
+        else:
+            s = (
+                f"    uint8_t {self.parameter.name}_present = 0;\n"
+                f"    {decl_type} {self.parameter.name}{{}};\n"
+            )
         self.ptr.ptr_to.const = c
         return s
 
     def server_rpc_read(self, f):
         name = self.parameter.name
+        if not self.nullable:
+            if self.send:
+                f.write(
+                    f"        rpc_read(conn, &{name}, sizeof({self.ptr.ptr_to.format()})) < 0 ||\n"
+                )
+            return
         f.write(
             f"        rpc_read(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
             f"        ({name}_present && rpc_read(conn, &{name}, sizeof({self.base_type})) < 0) ||\n"
@@ -64,10 +87,17 @@ class NullableOperation:
 
     @property
     def server_reference(self) -> str:
+        if not self.nullable:
+            return f"&{self.parameter.name}"
         return f"{self.parameter.name}_present ? &{self.parameter.name} : nullptr"
 
     def server_rpc_write(self, f):
         if not self.recv:
+            return
+        if not self.nullable:
+            f.write(
+                f"        rpc_write(conn, &{self.parameter.name}, sizeof({self.ptr.ptr_to.format()})) < 0 ||\n"
+            )
             return
         f.write(
             f"        ({self.parameter.name}_present && rpc_write(conn, &{self.parameter.name}, sizeof({self.ptr.ptr_to.format()})) < 0) ||\n"
@@ -75,6 +105,11 @@ class NullableOperation:
 
     def client_rpc_read(self, f):
         if not self.recv:
+            return
+        if not self.nullable:
+            f.write(
+                f"        rpc_read(conn, {self.parameter.name}, sizeof({self.ptr.ptr_to.format()})) < 0 ||\n"
+            )
             return
         f.write(
             f"        ({self.parameter.name}_present && rpc_read(conn, {self.parameter.name}, sizeof({self.ptr.ptr_to.format()})) < 0) ||\n"
@@ -84,7 +119,8 @@ class NullableOperation:
 @dataclass
 class ArrayOperation:
     """
-    Array operations are operations that are passed as a pointer to an array.
+    Array operations are operations that are passed as a pointer to an array;
+    a null-flag byte leads the array on the wire.
     """
 
     send: bool
@@ -93,40 +129,75 @@ class ArrayOperation:
     ptr: Pointer
     # if int, it's a constant length, if Parameter, it's a variable length
     length: Union[int, Parameter]
-    # A SEND_ONLY NULLABLE LENGTH array the caller may leave null; a presence
-    # byte leads it on the wire.
-    nullable: bool = False
+    nullable: bool = True
+    length_offset: int = 0
 
     @property
     def is_void_bytes(self) -> bool:
         return self.ptr.ptr_to.format() in ("void", "const void")
 
-    def count_expr(self) -> str:
+    @property
+    def has_signed_length(self) -> bool:
+        if isinstance(self.length, int):
+            return False
+        t = (
+            self.length.type.ptr_to
+            if isinstance(self.length.type, Pointer)
+            else self.length.type
+        )
+        fmt = t.format()
+        return (
+            "unsigned" not in fmt
+            and fmt != "size_t"
+            and not fmt.startswith(("uint", "cuuint"))
+        )
+
+    def _base_count_expr(self) -> str:
         if isinstance(self.length, int):
             return str(self.length)
         if isinstance(self.length.type, Pointer):
-            return f"*{self.length.name}"
+            return f"({self.length.name} != nullptr ? *{self.length.name} : 0)"
         return self.length.name
+
+    def count_expr(self) -> str:
+        base = self._base_count_expr()
+        if self.length_offset < 0:
+            return f"({base} - {-self.length_offset})"
+        return base
 
     def transfer_size_expr(self) -> str:
         # SIZE:<bytes> is a byte count whatever the pointee type.
         if self.is_void_bytes or isinstance(self.length, int):
-            return self.count_expr()
-        return f"{self.count_expr()} * sizeof({self.ptr.ptr_to.format()})"
+            raw = self.count_expr()
+        else:
+            raw = f"{self.count_expr()} * sizeof({self.ptr.ptr_to.format()})"
+        if self.length_offset < 0:
+            return f"({self._base_count_expr()} <= {-self.length_offset} ? 0 : {raw})"
+        if self.has_signed_length:
+            return f"({self.count_expr()} <= 0 ? 0 : {raw})"
+        return raw
 
     def server_element_count_expr(self) -> str:
         if isinstance(self.length, int):
             return str(self.length)
         # Pointer length parameters are unmarshalled into scalar server locals.
+        if self.length_offset < 0:
+            return f"({self.length.name} - {-self.length_offset})"
         return self.length.name
 
     def server_transfer_size_expr(self) -> str:
         if self.is_void_bytes or isinstance(self.length, int):
-            return self.server_element_count_expr()
-        return (
-            f"{self.server_element_count_expr()} * "
-            f"sizeof({self.ptr.ptr_to.format()})"
-        )
+            raw = self.server_element_count_expr()
+        else:
+            raw = (
+                f"{self.server_element_count_expr()} * "
+                f"sizeof({self.ptr.ptr_to.format()})"
+            )
+        if self.length_offset < 0:
+            return f"({self.length.name} <= {-self.length_offset} ? 0 : {raw})"
+        if self.has_signed_length:
+            return f"({self.server_element_count_expr()} <= 0 ? 0 : {raw})"
+        return raw
 
     def mutable_ptr_format(self) -> str:
         c = self.ptr.ptr_to.const
@@ -135,148 +206,110 @@ class ArrayOperation:
         self.ptr.ptr_to.const = c
         return result
 
-    def client_preflight(self, f, error_return: str):
-        """Emit argument rejection before the request builder takes its locks.
+    def client_declaration(self) -> str:
+        name = self.parameter.name
+        if not self.nullable:
+            size = self.transfer_size_expr()
+            return f"    if ({size} != 0 && {name} == nullptr) return CUDA_ERROR_INVALID_VALUE;\n"
+        return f"    uint8_t {name}_null = {name} == nullptr ? 1 : 0;\n"
 
-        Predicates inside client_rpc_write may decide whether an optional or
-        zero-length field is queued, but they must not reject the call after
-        rpc_write_start_request().
-        """
-        if not self.send or self.nullable or isinstance(self.length, int):
+    def client_rpc_write(self, f):
+        name = self.parameter.name
+        size = self.transfer_size_expr()
+        if not self.nullable:
+            if self.send:
+                f.write(
+                    f"        ({size} != 0 && rpc_write(conn, {name}, {size}) < 0) ||\n"
+                )
             return
         f.write(
-            f"    if ({self.transfer_size_expr()} != 0 && {self.parameter.name} == nullptr)\n"
-                f"        return {error_return};\n"
+            f"        rpc_write(conn, &{name}_null, sizeof(uint8_t)) < 0 ||\n"
         )
-    def client_rpc_write(self, f):
         if not self.send:
             return
-        if self.nullable:
-            name = self.parameter.name
-            f.write(
-                f"        rpc_write(conn, &{name}_null, sizeof(uint8_t)) < 0 ||\n"
-                f"        (!{name}_null && {self.transfer_size_expr()} != 0 && "
-                f"rpc_write(conn, {name}, {self.transfer_size_expr()}) < 0) ||\n"
-            )
-        elif isinstance(self.length, int):
-            f.write(
-                f"        rpc_write(conn, {self.parameter.name}, {self.length}) < 0 ||\n"
-            )
-        else:
-            f.write(
-                f"        rpc_write(conn, {self.parameter.name}, {self.transfer_size_expr()}) < 0 ||\n"
-            )
+        f.write(
+            f"        (!{name}_null && {size} != 0 && "
+            f"rpc_write(conn, {name}, {size}) < 0) ||\n"
+        )
+
+    @property
+    def server_inline_bytes(self) -> int:
+        if isinstance(self.length, int) and 0 < self.length <= 512:
+            return max(256, self.length)
+        return 256
+
+    def _server_safe_count_expr(self) -> str:
+        lname = self.length.name
+        if self.length_offset < 0:
+            off = -self.length_offset
+            return f"({lname} <= {off} ? size_t{{0}} : static_cast<size_t>({lname}) - {off})"
+        if self.has_signed_length:
+            return f"({lname} <= 0 ? size_t{{0}} : static_cast<size_t>({lname}))"
+        return f"static_cast<size_t>({lname})"
 
     @property
     def server_declaration(self) -> str:
-        c = self.ptr.ptr_to.const
-        self.ptr.ptr_to.const = False
-        s = f"    {self.ptr.format()} {self.parameter.name} = nullptr;\n"
-        if self.send:
-            s += f"    size_t {self.parameter.name}_size;\n"
+        name = self.parameter.name
+        s = (
+            f"    lupine_scratch_buffer<{self.server_inline_bytes}> lupine_{name}_buf;\n"
+            f"    {self.mutable_ptr_format()} {name} = nullptr;\n"
+        )
         if self.nullable:
-            s += f"    uint8_t {self.parameter.name}_null = 0;\n"
-        self.ptr.ptr_to.const = c
+            s += f"    uint8_t {name}_null = 0;\n"
         return s
 
-    def client_declaration(self) -> str:
+    def server_rpc_read(self, f):
         name = self.parameter.name
-        return f"    uint8_t {name}_null = {name} == nullptr ? 1 : 0;\n"
-
-    def server_rpc_read(self, f) -> Optional[str]:
         if self.nullable:
-            name = self.parameter.name
-            f.write(
-                f"        rpc_read(conn, &{name}_null, sizeof(uint8_t)) < 0 ||\n"
-            )
-            f.write("        false)\n")
-            f.write("        goto ERROR_0;\n")
-            f.write(f"    {name}_size = {self.server_transfer_size_expr()};\n")
-            f.write(f"    if (!{name}_null) {{\n")
-            f.write(
-                f"        {name} = ({self.mutable_ptr_format()})malloc({name}_size);\n"
-            )
-            f.write(f"        if ({name}_size != 0 && {name} == nullptr)\n")
-            f.write("            goto ERROR_0;\n")
-            f.write("    }\n")
-            f.write("    if(\n")
-            f.write(
-                f"        (!{name}_null && {name}_size != 0 && "
-                f"rpc_read(conn, {name}, {name}_size) < 0) ||\n"
-            )
-            return name
-        if not self.send:
-            # The whole buffer goes back on the wire, but the library writes
-            # only as much of it as it has to, so the allocation has to supply
-            # the rest: uninitialized bytes here would be server heap.
-            f.write("        false)\n")
-            f.write("        goto ERROR_0;\n")
-            f.write(
-                f"    {self.parameter.name} = ({self.ptr.format()})calloc({self.server_transfer_size_expr()}, 1);\n"
-            )
-            f.write(
-                f"    if (({self.server_transfer_size_expr()} != 0 && {self.parameter.name} == nullptr) ||\n"
-            )
-            return self.parameter.name
-        f.write("        false)\n")
-        f.write("        goto ERROR_0;\n")
-        f.write(
-            f"    {self.parameter.name}_size = {self.server_transfer_size_expr()};\n"
-        )
-        f.write(
-            "    {param_name} = ({server_type})malloc({size});\n".format(
-                param_name=self.parameter.name,
-                server_type=self.mutable_ptr_format(),
-                size=f"{self.parameter.name}_size",
-            )
-        )
-        f.write(
-            f"    if ({self.parameter.name}_size != 0 && {self.parameter.name} == nullptr)\n"
-        )
-        f.write("        goto ERROR_0;\n")
-        f.write("    if(\n")
-        f.write(
-            "        ({size} != 0 && rpc_read(conn, {param_name}, {size}) < 0) ||\n".format(
-                param_name=self.parameter.name,
-                size=f"{self.parameter.name}_size",
-            )
-        )
-        return self.parameter.name
+            f.write(f"        rpc_read(conn, &{name}_null, sizeof(uint8_t)) < 0 ||\n")
+        zeroed = "false" if (self.send and not self.recv) else "true"
+        if isinstance(self.length, int):
+            count_expr, elem_size = str(self.length), "1"
+        else:
+            count_expr = self._server_safe_count_expr()
+            elem_size = "1" if self.is_void_bytes else f"sizeof({self.ptr.ptr_to.format()})"
+        if self.send:
+            step = f"lupine_{name}_buf.read_array(conn, {name}, {count_expr}, {elem_size}, {zeroed}) < 0"
+        else:
+            step = f"!lupine_{name}_buf.alloc_into({name}, {count_expr}, {elem_size}, {zeroed})"
+        if self.nullable:
+            step = f"(!{name}_null && {step})"
+        f.write(f"        {step} ||\n")
 
     @property
     def server_reference(self) -> str:
-        if isinstance(self.length, int):
-            return f"{self.parameter.name}"
-        if self.nullable:
-            return f"({self.parameter.name}_null ? nullptr : {self.parameter.name})"
-        return (
-            f"({self.server_transfer_size_expr()} == 0 ? "
-            f"nullptr : {self.parameter.name})"
-        )
+        if (
+            not self.nullable
+            and not isinstance(self.length, int)
+            and not (not self.send and self.ptr.ptr_to.format() == "char")
+        ):
+            return (
+                f"({self.server_transfer_size_expr()} == 0 ? "
+                f"nullptr : {self.parameter.name})"
+            )
+        return self.parameter.name
 
     def server_rpc_write(self, f):
         if not self.recv:
             return
-        if isinstance(self.length, int):
-            f.write(
-                f"        rpc_write(conn, {self.parameter.name}, {self.length}) < 0 ||\n"
-            )
-        else:
-            f.write(
-                f"        rpc_write(conn, {self.parameter.name}, {self.server_transfer_size_expr()}) < 0 ||\n"
-            )
+        name = self.parameter.name
+        size = self.server_transfer_size_expr()
+        guard = f"!{name}_null && " if self.nullable else ""
+        f.write(
+            f"        ({guard}{size} != 0 && "
+            f"rpc_write(conn, {name}, {size}) < 0) ||\n"
+        )
 
     def client_rpc_read(self, f):
         if not self.recv:
             return
-        if isinstance(self.length, int):
-            f.write(
-                f"        ({self.length} != 0 && rpc_read(conn, {self.parameter.name}, {self.length}) < 0) ||\n"
-            )
-        else:
-            f.write(
-                f"        ({self.transfer_size_expr()} != 0 && rpc_read(conn, {self.parameter.name}, {self.transfer_size_expr()}) < 0) ||\n"
-            )
+        name = self.parameter.name
+        size = self.transfer_size_expr()
+        guard = f"!{name}_null && " if self.nullable else ""
+        f.write(
+            f"        ({guard}{size} != 0 && "
+            f"rpc_read(conn, {name}, {size}) < 0) ||\n"
+        )
 
 
 @dataclass
@@ -301,48 +334,59 @@ class InOutCountOperation:
 
     @property
     def server_declaration(self) -> str:
+        name = self.parameter.name
         return (
-            f"    {self.count_type()} {self.parameter.name} = 0;\n"
-            f"    {self.count_type()} {self.parameter.name}_requested = 0;\n"
+            f"    uint8_t {name}_present = 0;\n"
+            f"    {self.count_type()} {name} = 0;\n"
+            f"    {self.count_type()} {name}_requested = 0;\n"
         )
 
     def client_declaration(self) -> str:
+        name = self.parameter.name
         return (
-            f"    {self.count_type()} {self.parameter.name}_requested =\n"
-            f"        ({self.anchor} != nullptr) ? *{self.parameter.name} : 0;\n"
+            f"    uint8_t {name}_present = {name} != nullptr;\n"
+            f"    {self.count_type()} {name}_requested =\n"
+            f"        ({name}_present && {self.anchor} != nullptr) ? *{name} : 0;\n"
         )
 
     def client_rpc_write(self, f):
+        name = self.parameter.name
         f.write(
-            f"        rpc_write(conn, &{self.parameter.name}_requested, "
+            f"        rpc_write(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
+            f"        rpc_write(conn, &{name}_requested, "
             f"sizeof({self.count_type()})) < 0 ||\n"
         )
 
     def client_rpc_read(self, f):
+        name = self.parameter.name
         f.write(
-            f"        rpc_read(conn, {self.parameter.name}, "
-            f"sizeof({self.count_type()})) < 0 ||\n"
+            f"        ({name}_present && rpc_read(conn, {name}, "
+            f"sizeof({self.count_type()})) < 0) ||\n"
         )
 
     def server_rpc_read(self, f):
+        name = self.parameter.name
         f.write(
-            f"        rpc_read(conn, &{self.parameter.name}_requested, "
+            f"        rpc_read(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
+            f"        rpc_read(conn, &{name}_requested, "
             f"sizeof({self.count_type()})) < 0 ||\n"
         )
         # Seed the count with the requested capacity so a non-null buffer is
         # filled (a null buffer makes the API ignore it and report the total).
         f.write(
-            f"        (({self.parameter.name} = {self.parameter.name}_requested), false) ||\n"
+            f"        (({name} = {name}_requested), false) ||\n"
         )
 
     @property
     def server_reference(self) -> str:
-        return f"&{self.parameter.name}"
+        name = self.parameter.name
+        return f"{name}_present ? &{name} : nullptr"
 
     def server_rpc_write(self, f):
+        name = self.parameter.name
         f.write(
-            f"        rpc_write(conn, &{self.parameter.name}, "
-            f"sizeof({self.count_type()})) < 0 ||\n"
+            f"        ({name}_present && rpc_write(conn, &{name}, "
+            f"sizeof({self.count_type()})) < 0) ||\n"
         )
 
 
@@ -359,7 +403,7 @@ class NullableArrayOperation:
     parameter: Parameter
     ptr: Pointer
     count: Parameter
-    recv_on_error: bool = False
+    recv_on: Optional[str] = None
 
     def element_type(self) -> str:
         c = self.ptr.ptr_to.const
@@ -375,10 +419,15 @@ class NullableArrayOperation:
 
     @property
     def server_declaration(self) -> str:
-        return (
-            f"    {self.element_type()} *{self.parameter.name} = nullptr;\n"
-            f"    uint8_t {self.parameter.name}_null = 0;\n"
+        name = self.parameter.name
+        declaration = (
+            f"    lupine_scratch_buffer<256> lupine_{name}_buf;\n"
+            f"    {self.element_type()} *{name} = nullptr;\n"
+            f"    uint8_t {name}_null = 0;\n"
         )
+        if self.recv_on:
+            declaration += f"    uint8_t {name}_has_data = 0;\n"
+        return declaration
 
     def client_declaration(self) -> str:
         return (
@@ -391,91 +440,84 @@ class NullableArrayOperation:
             f"        rpc_write(conn, &{self.parameter.name}_null, sizeof(uint8_t)) < 0 ||\n"
         )
 
-    def server_rpc_read(self, f) -> Optional[str]:
+    def server_rpc_read(self, f):
         elem = self.element_type()
         name = self.parameter.name
         requested = self.requested_count_expr()
+        # A present pointer reaches the backend non-null even at zero capacity,
+        # and zero-initialization supplies any untouched remainder on the wire.
         f.write(
             f"        rpc_read(conn, &{name}_null, sizeof(uint8_t)) < 0 ||\n"
+            f"        (!{name}_null && !lupine_{name}_buf.alloc_into({name}, static_cast<size_t>({requested}), sizeof({elem}), true)) ||\n"
         )
-        f.write("        false)\n")
-        f.write("        goto ERROR_0;\n")
-        # A present pointer must reach CUDA non-null even at zero capacity:
-        # null selects count-query semantics, which can report a count larger
-        # than the zero-length storage the response would then be read from.
-        f.write(f"    if (!{name}_null) {{\n")
-        # The whole capacity goes back on the wire whether or not the library
-        # filled it, so the allocation supplies the untouched remainder.
-        allocation = (
-            f"calloc(({requested} != 0 ? {requested} : 1), sizeof({elem}))"
-        )
-        f.write(
-            f"        {name} = ({elem} *){allocation};\n"
-        )
-        f.write(f"        if ({name} == nullptr)\n")
-        f.write("            goto ERROR_0;\n")
-        f.write("    }\n")
-        f.write("    if (\n")
-        return name
 
     @property
     def server_reference(self) -> str:
         return self.parameter.name
 
-    def server_rpc_write(self, f):
-        # Both sides clamp the element count to the requested capacity: only
-        # that many elements were allocated, and the clamp keeps the write and
-        # the client read sized identically even if the API reports a larger
-        # count.
-        elem = self.element_type()
-        name = self.parameter.name
+    def transfer_count_expr(self, *, client=False):
         requested = self.requested_count_expr()
-        returned = self.count.name
         if not isinstance(self.count.type, Pointer):
+            return requested
+        returned = (
+            f"({self.count.name}_present ? *{self.count.name} : 0)"
+            if client
+            else self.count.name
+        )
+        if self.recv_on == "ON_SUCCESS":
+            return returned
+        return f"({returned} < {requested} ? {returned} : {requested})"
+
+    def server_rpc_write(self, f, *, success: str = ""):
+        name = self.parameter.name
+        count = self.transfer_count_expr()
+        present = f"!{name}_null"
+        if self.recv_on:
+            if not success:
+                raise RuntimeError("Conditional output requires a backend success code")
+            comparison = "==" if self.recv_on == "ON_SUCCESS" else "!="
             f.write(
-                f"        (!{name}_null && "
-                f"rpc_write(conn, {name}, {requested} * sizeof({elem})) < 0) ||\n"
+                f"        (({name}_has_data = !{name}_null && "
+                f"return_value {comparison} {success}), false) ||\n"
+                f"        rpc_write(conn, &{name}_has_data, sizeof(uint8_t)) < 0 ||\n"
             )
-            return
+            present = f"{name}_has_data && {count} != 0"
         f.write(
-            f"        (!{name}_null && "
-            f"rpc_write(conn, {name}, "
-            f"({returned} < {requested} ? {returned} : {requested})"
-            f" * sizeof({elem})) < 0) ||\n"
+            f"        ({present} && rpc_write(conn, {name}, "
+            f"{count} * sizeof({self.element_type()})) < 0) ||\n"
         )
 
     def client_rpc_read(self, f):
         elem = self.element_type()
         name = self.parameter.name
+        count = self.transfer_count_expr(client=True)
         requested = self.requested_count_expr()
-        returned = (
-            f"*{self.count.name}"
-            if isinstance(self.count.type, Pointer)
-            else self.count.name
-        )
-        if self.recv_on_error:
-            f.write(
-                f"        ([&]() {{\n"
-                f"          uint8_t {name}_has_data = 0;\n"
-                f"          if (rpc_read(conn, &{name}_has_data, sizeof(uint8_t)) < 0)\n"
-                f"            return true;\n"
-                f"          return {name}_has_data != 0 && {requested} != 0 &&\n"
-                f"                 rpc_read(conn, {name},\n"
-                f"                          {requested} * sizeof({elem})) < 0;\n"
-                f"        }}()) ||\n"
-            )
+        if self.recv_on:
+            invalid = [f"{name}_has_data != 1", f"{name} == nullptr"]
+            if self.recv_on == "ON_SUCCESS":
+                invalid.append(f"{count} > {requested}")
+            invalid.append(f"{count} > size_t(-1) / sizeof({elem})")
+            f.write(f"""        ([&]() {{
+          uint8_t {name}_has_data = 0;
+          if (rpc_read(conn, &{name}_has_data, sizeof(uint8_t)) < 0)
+            return true;
+          if ({name}_has_data == 0)
+            return false;
+          if ({' || '.join(invalid)}) {{
+            rpc_close_transport_socket(conn);
+            return true;
+          }}
+          return {count} != 0 &&
+                 rpc_read(conn, {name}, {count} * sizeof({elem})) < 0;
+        }}()) ||
+""")
             return
-        if not isinstance(self.count.type, Pointer):
-            f.write(
-                f"        ({name} != nullptr && {requested} != 0 && "
-                f"rpc_read(conn, {name}, {requested} * sizeof({elem})) < 0) ||\n"
-            )
-            return
+        present = f"{name} != nullptr && {requested} != 0"
+        if isinstance(self.count.type, Pointer):
+            present += f" && {self.count.name}_present && *{self.count.name} != 0"
         f.write(
-            f"        ({name} != nullptr && {requested} != 0 && {returned} != 0 && "
-            f"rpc_read(conn, {name}, "
-            f"({returned} < {requested} ? {returned} : {requested})"
-            f" * sizeof({elem})) < 0) ||\n"
+            f"        ({present} && rpc_read(conn, {name}, "
+            f"{count} * sizeof({elem})) < 0) ||\n"
         )
 
 
@@ -516,13 +558,18 @@ class DeepStructOperation:
 
     def client_declaration(self) -> str:
         name = self.parameter.name
-        code = f"    if ({name} == nullptr) return CUDA_ERROR_INVALID_VALUE;\n"
+        err = (
+            "hipErrorInvalidValue"
+            if self.struct_type().startswith("hip")
+            else "CUDA_ERROR_INVALID_VALUE"
+        )
+        code = f"    if ({name} == nullptr) return {err};\n"
         if self.send:
             for member, count in self.members:
                 code += (
                     f"    if ({name}->{count} > SIZE_MAX / sizeof(*{name}->{member}) ||\n"
                     f"        ({name}->{count} != 0 && {name}->{member} == nullptr))\n"
-                    "        return CUDA_ERROR_INVALID_VALUE;\n"
+                    f"        return {err};\n"
                 )
                 if self.recv:
                     code += (
@@ -536,8 +583,8 @@ class DeepStructOperation:
         if self.send:
             for member, _count in self.members:
                 s += (
-                    "    std::vector<unsigned char> "
-                    f"{self.parameter.name}_{member}_buf;\n"
+                    "    lupine_scratch_buffer<256> "
+                    f"lupine_{self.parameter.name}_{member}_buf;\n"
                 )
         return s
 
@@ -547,18 +594,8 @@ class DeepStructOperation:
         name = self.parameter.name
         f.write(f"        rpc_read(conn, &{name}, sizeof({name})) < 0 ||\n")
         for member, count in self.members:
-            buf = f"{name}_{member}_buf"
             f.write(
-                f"        (({buf}.resize({name}.{count} * sizeof(*{name}.{member})),"
-                " false)) ||\n"
-            )
-            f.write(
-                f"        ({name}.{count} != 0 && "
-                f"rpc_read(conn, {buf}.data(), {buf}.size()) < 0) ||\n"
-            )
-            f.write(
-                f"        (({name}.{member} = (decltype({name}.{member})){buf}.data()),"
-                " false) ||\n"
+                f"        lupine_{name}_{member}_buf.read_into(conn, {name}.{member}, static_cast<size_t>({name}.{count}), sizeof(*{name}.{member})) < 0 ||\n"
             )
 
     @property
@@ -632,86 +669,113 @@ class NullTerminatedOperation:
     parameter: Parameter
     ptr: Pointer
     length_type: str = "std::size_t"
+    nullable: bool = True
 
     def client_declaration(self) -> str:
         name = self.parameter.name
+        if self.send:
+            return (
+                f"    {self.length_type} {name}_len = {name} == nullptr ? 0 : "
+                f"static_cast<{self.length_type}>(std::strlen({name}) + 1);\n"
+            )
+        present = (
+            f"    uint8_t {name}_present = {name} != nullptr;\n"
+            if self.nullable
+            else f"    if ({name} == nullptr) return CUDA_ERROR_INVALID_VALUE;\n"
+        )
         return (
-            f"    {self.length_type} {name}_len = 0;\n"
-            f"    std::string {name}_result;\n"
+            present
+            + f"    {self.length_type} {name}_len = 0;\n"
+            + f"    lupine_scratch_buffer<256> lupine_{name}_buf;\n"
+            + f"    char *{name}_data = nullptr;\n"
         )
 
     def client_rpc_write(self, f):
+        name = self.parameter.name
+        if self.recv:
+            if self.nullable:
+                f.write(
+                    f"        rpc_write(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
+                )
+            return
         if not self.send:
             return
         f.write(
-            f"        rpc_write(conn, &{self.parameter.name}_len, sizeof({self.length_type})) < 0 ||\n"
-        )
-        f.write(
-            f"        rpc_write(conn, {self.parameter.name}, {self.parameter.name}_len) < 0 ||\n"
+            f"        rpc_write(conn, &{name}_len, sizeof({self.length_type})) < 0 ||\n"
+            f"        ({name}_len != 0 && rpc_write(conn, {name}, {name}_len) < 0) ||\n"
         )
 
     @property
     def server_declaration(self) -> str:
         type_ = self.ptr.ptr_to.format() if self.recv else self.ptr.format()
+        present = (
+            f"    uint8_t {self.parameter.name}_present = 0;\n"
+            if self.recv and self.nullable
+            else ""
+        )
+        scratch = (
+            f"    lupine_scratch_buffer<256> lupine_{self.parameter.name}_buf;\n"
+            if self.send and not self.recv
+            else ""
+        )
         initializer = " = 0" if self.recv else ""
         return (
-            f"    {type_} {self.parameter.name} = nullptr;\n"
+            present
+            + scratch
+            + f"    {type_} {self.parameter.name} = nullptr;\n"
             + f"    {self.length_type} {self.parameter.name}_len{initializer};\n"
         )
 
-    def client_preflight(self, f, error_return: str):
-        if not self.recv:
+    def server_rpc_read(self, f):
+        name = self.parameter.name
+        if self.recv:
+            if self.nullable:
+                f.write(
+                    f"        rpc_read(conn, &{name}_present, sizeof(uint8_t)) < 0 ||\n"
+                )
+            return
+        if not self.send:
             return
         f.write(
-            f"    if ({self.parameter.name} == nullptr)\n"
-            f"        return {error_return};\n"
+            f"        rpc_read(conn, &{name}_len, sizeof({self.length_type})) < 0 ||\n"
+            f"        {name}_len > (1U << 20) ||\n"
+            f"        lupine_{name}_buf.read_into(conn, {name}, {name}_len, 1, true) < 0 ||\n"
         )
-
-    def server_rpc_read(self, f) -> Optional[str]:
-        if not self.send:
-            return None
-        f.write(
-            f"        rpc_read(conn, &{self.parameter.name}_len, sizeof({self.length_type})) < 0)\n"
-        )
-        f.write("        goto ERROR_0;\n")
-        f.write(
-            f"    {self.parameter.name} = ({self.ptr.format()})malloc({self.parameter.name}_len);\n"
-        )
-        f.write(
-            f"    if (({self.parameter.name}_len != 0 && {self.parameter.name} == nullptr) ||\n"
-                f"        rpc_read(conn, (void *){self.parameter.name}, {self.parameter.name}_len) < 0 ||\n"
-        )
-        return self.parameter.name
 
     @property
     def server_reference(self) -> str:
         if self.recv:
-            return f"&{self.parameter.name}"
+            if not self.nullable:
+                return f"&{self.parameter.name}"
+            return f"{self.parameter.name}_present ? &{self.parameter.name} : nullptr"
         return self.parameter.name
 
     def server_rpc_write(self, f):
         if not self.recv:
             return
         name = self.parameter.name
+        guard = f"{name}_present && " if self.nullable else ""
         f.write(
             f"        (({name}_len = {name} != nullptr\n"
             f"              ? static_cast<{self.length_type}>(std::strlen({name}))\n"
             f"              : 0), false) ||\n"
-            f"        rpc_write(conn, &{name}_len, sizeof({self.length_type})) < 0 ||\n"
-            f"        ({name}_len != 0 && rpc_write(conn, {name}, {name}_len) < 0) ||\n"
+            f"        ({guard}rpc_write(conn, &{name}_len, sizeof({self.length_type})) < 0) ||\n"
+            f"        ({guard}{name}_len != 0 && rpc_write(conn, {name}, {name}_len) < 0) ||\n"
         )
 
     def client_rpc_read(self, f):
         if not self.recv:
             return
         name = self.parameter.name
-        f.write(
-            f"        rpc_read(conn, &{name}_len, sizeof({self.length_type})) < 0 ||\n"
-            f"        {name}_len > (1U << 20) ||\n"
-            f"        ({name}_result.resize({name}_len), false) ||\n"
-            f"        ({name}_len != 0 &&\n"
-            f"         rpc_read(conn, {name}_result.data(), {name}_len) < 0) ||\n"
+        read = (
+            f"rpc_read(conn, &{name}_len, sizeof({self.length_type})) < 0 || "
+            f"{name}_len > (1U << 20) || "
+            f"lupine_{name}_buf.read_into(conn, {name}_data, {name}_len) < 0"
         )
+        if not self.nullable:
+            f.write(f"        {read} ||\n")
+        else:
+            f.write(f"        ({name}_present && ({read})) ||\n")
 
     def client_post_rpc(
         self,
@@ -723,11 +787,12 @@ class NullTerminatedOperation:
         if not self.recv:
             return
         name = self.parameter.name
+        guard = f" && {name}_present" if self.nullable else ""
         f.write(
-            f"    if (return_value == {success_value}) {{\n"
+            f"    if (return_value == {success_value}{guard}) {{\n"
             f"        const char *{name}_stored = lupine_retain_returned_string(\n"
             f"            reinterpret_cast<const void *>({owner_name}), "
-            f"{name}_result.data(), {name}_result.size());\n"
+            f'{name}_data != nullptr ? {name}_data : "", {name}_len);\n'
             f"        if ({name}_stored == nullptr)\n"
             f"            return {allocation_error};\n"
             f"        *{name} = {name}_stored;\n"
@@ -761,7 +826,7 @@ class OpaqueTypeOperation:
         if self.is_sent_cufunction():
             return (
                 f"    CUfunction {self.parameter.name}_rpc = "
-                f"lupine_translate_private_function_for_rpc({self.parameter.name});\n"
+                f"lupine_translate_private_function({self.parameter.name});\n"
             )
         return ""
 
@@ -780,6 +845,7 @@ class OpaqueTypeOperation:
 
     @property
     def server_declaration(self) -> str:
+        init = "{}" if not self.send else ""
         # ensure we don't have a const struct, otherwise we can't initialise it properly; ex: "const cudnnTensorDescriptor_t xDesc;" is invalid...
         # but "const cudnnTensorDescriptor_t *xDesc" IS valid. This subtle change carries reprecussions.
         if (
@@ -787,8 +853,8 @@ class OpaqueTypeOperation:
             and "void" not in self.type_.format()
             and "*" not in self.type_.format()
         ):
-            return f"   {self.type_.format().replace('const', '')} {self.parameter.name};\n"
-        return f"    {self.type_.format()} {self.parameter.name};\n"
+            return f"   {self.type_.format().replace('const', '')} {self.parameter.name}{init};\n"
+        return f"    {self.type_.format()} {self.parameter.name}{init};\n"
 
     def server_rpc_read(self, f):
         if not self.send:
@@ -809,127 +875,49 @@ class OpaqueTypeOperation:
 
 
 @dataclass
-class DereferenceOperation:
-    """
-    Opaque type operations are operations that are passed as an opaque type. That is, the
-    data is written directly without any additional dereferencing.
-    """
-
-    send: bool
-    recv: bool
-    parameter: Parameter
-    type_: Pointer
-
-    def client_rpc_write(self, f):
-        if not self.send:
-            return
-        f.write(
-            f"        rpc_write(conn, {self.parameter.name}, sizeof({self.type_.ptr_to.format()})) < 0 ||\n"
-        )
-
-    @property
-    def server_declaration(self) -> str:
-        c = self.type_.ptr_to.const
-        self.type_.ptr_to.const = False
-        result = f"    {self.type_.ptr_to.format()} {self.parameter.name}{{}};\n"
-        self.type_.ptr_to.const = c
-        return result
-
-    def server_rpc_read(self, f):
-        if not self.send:
-            return
-        f.write(
-            f"        rpc_read(conn, &{self.parameter.name}, sizeof({self.type_.ptr_to.format()})) < 0 ||\n"
-        )
-
-    @property
-    def server_reference(self) -> str:
-        return f"&{self.parameter.name}"
-
-    def server_rpc_write(self, f):
-        if not self.recv:
-            return
-        f.write(
-            f"        rpc_write(conn, &{self.parameter.name}, sizeof({self.type_.ptr_to.format()})) < 0 ||\n"
-        )
-
-    def client_rpc_read(self, f):
-        if not self.recv:
-            return
-        # if this parameter is recv only then dereference it.
-        f.write(
-            f"        rpc_read(conn, {self.parameter.name}, sizeof({self.type_.ptr_to.format()})) < 0 ||\n"
-        )
-
-
-@dataclass
 class ScalarOperation:
     """
-    A pointer to a scalar that the library's pointer mode places on the host or
-    on the device (a cuBLAS alpha, beta, or result). The client decides per
-    call: in host mode the value travels by copy, in device mode the address
-    travels unchanged. The width leads on the wire, and zero means an address
-    follows. `mode` is the handle or descriptor whose pointer mode decides,
-    asked as `scalar_on_host(mode, "<name>")` since a mode may place alpha and
-    beta differently; `width` is a C++ expression for the value's size, or None
-    for the pointee's sizeof.
+    A SEND_ONLY pointer to a scalar that the library's residence argument
+    places on the host or on the device. The client decides per call: in host
+    mode the value travels by copy, in device mode the address travels
+    unchanged. The width leads on the wire, and zero means an address follows.
+    `mode` is the parameter whose residence decides, asked as
+    `scalar_on_host(mode, "<name>")`; `width` is a C++ expression for the
+    value's size.
     """
 
-    send: bool
-    recv: bool
     parameter: Parameter
     ptr: Pointer
     mode: Parameter
-    width: Optional[str]
-
-    def width_expr(self) -> str:
-        return self.width or f"sizeof({self.ptr.ptr_to.format()})"
+    width: str
+    send: bool = True
+    recv: bool = False
 
     def client_declaration(self) -> str:
         name = self.parameter.name
         return (
             f"    uint32_t {name}_width = {name} != nullptr && "
             f'scalar_on_host({self.mode.name}, "{name}") ? '
-            f"static_cast<uint32_t>({self.width_expr()}) : 0;\n"
+            f"static_cast<uint32_t>({self.width}) : 0;\n"
         )
 
     def client_rpc_write(self, f):
         name = self.parameter.name
         f.write(
             f"        rpc_write(conn, &{name}_width, sizeof({name}_width)) < 0 ||\n"
-        )
-        f.write(
             f"        ({name}_width == 0 && rpc_write(conn, &{name}, sizeof({name})) < 0) ||\n"
+            f"        ({name}_width != 0 && rpc_write(conn, {name}, {name}_width) < 0) ||\n"
         )
-        if self.send:
-            f.write(
-                f"        ({name}_width != 0 && rpc_write(conn, {name}, {name}_width) < 0) ||\n"
-            )
 
     def client_rpc_read(self, f):
-        if not self.recv:
-            return
-        name = self.parameter.name
-        f.write(
-            f"        ({name}_width != 0 && rpc_read(conn, {name}, {name}_width) < 0) ||\n"
-        )
-
-    # The value lands in an inline slot, or on the heap when wider (a grouped
-    # GEMM's one-scalar-per-group alpha).
-    def server_slot(self) -> str:
-        name = self.parameter.name
-        return (
-            f"lupine_scalar_slot({name}_heap, {name}_value, "
-            f"sizeof({name}_value), {name}_width)"
-        )
+        pass
 
     @property
     def server_declaration(self) -> str:
         name = self.parameter.name
         return (
-            f"    uint32_t {name}_width;\n"
-            f"    alignas(16) unsigned char {name}_value[64];\n"
-            f"    std::vector<unsigned char> {name}_heap;\n"
+            f"    uint32_t {name}_width = 0;\n"
+            f"    lupine_scratch_buffer<64> lupine_{name}_buf;\n"
             f"    {self.ptr.format()} {name} = nullptr;\n"
         )
 
@@ -937,29 +925,17 @@ class ScalarOperation:
         name = self.parameter.name
         f.write(
             f"        rpc_read(conn, &{name}_width, sizeof({name}_width)) < 0 ||\n"
+            f"        {name}_width > (1U << 20) ||\n"
+            f"        ({name}_width == 0 ? rpc_read(conn, &{name}, sizeof({name})) < 0 : "
+            f"lupine_{name}_buf.read_array(conn, {name}, {name}_width, 1, false) < 0) ||\n"
         )
-        f.write(
-            f"        ({name}_width == 0 && rpc_read(conn, &{name}, sizeof({name})) < 0) ||\n"
-        )
-        if self.send:
-            f.write(
-                f"        ({name}_width != 0 && rpc_read(conn, {self.server_slot()}, {name}_width) < 0) ||\n"
-            )
 
     @property
     def server_reference(self) -> str:
-        name = self.parameter.name
-        return (
-            f"{name}_width != 0 ? reinterpret_cast<{self.ptr.format()}>({self.server_slot()}) : {name}"
-        )
+        return self.parameter.name
 
     def server_rpc_write(self, f):
-        if not self.recv:
-            return
-        name = self.parameter.name
-        f.write(
-            f"        ({name}_width != 0 && rpc_write(conn, {self.server_slot()}, {name}_width) < 0) ||\n"
-        )
+        pass
 
 
 @dataclass
@@ -1034,14 +1010,17 @@ class VersionedStructOperation:
     @property
     def server_declaration(self) -> str:
         name = self.parameter.name
+        type_ = self.struct_type()
         s = (
             f"    uint64_t {name}_size = 0;\n"
-            f"    std::vector<unsigned char> {name}_bytes;\n"
+            f"    lupine_scratch_buffer<(sizeof({type_}) > 256 ? sizeof({type_}) : 256)> lupine_{name}_buf;\n"
+            f"    unsigned char *{name}_bytes = nullptr;\n"
         )
         for member in self.strings:
             s += (
                 f"    uint32_t {name}_{member}_len = 0;\n"
-                f"    std::string {name}_{member};\n"
+                f"    lupine_scratch_buffer<256> lupine_{name}_{member}_buf;\n"
+                f"    char *{name}_{member} = nullptr;\n"
             )
         return s
 
@@ -1050,17 +1029,17 @@ class VersionedStructOperation:
         type_ = self.struct_type()
         f.write(
             f"        rpc_read(conn, &{name}_size, sizeof({name}_size)) < 0 ||\n"
-            f"        ({name}_bytes.assign(std::max<uint64_t>({name}_size, sizeof({type_})), 0),\n"
-            f"         {name}_size != 0 && rpc_read(conn, {name}_bytes.data(), {name}_size) < 0) ||\n"
+            f"        {name}_size > (1U << 20) ||\n"
+            f"        ({name}_size != 0 && (\n"
+            f"            !lupine_{name}_buf.alloc_into({name}_bytes, std::max<size_t>(static_cast<size_t>({name}_size), sizeof({type_})), 1, true) ||\n"
+            f"            rpc_read(conn, {name}_bytes, static_cast<size_t>({name}_size)) < 0)) ||\n"
         )
         for member in self.strings:
             f.write(
                 f"        rpc_read(conn, &{name}_{member}_len, sizeof(uint32_t)) < 0 ||\n"
-                f"        ({name}_{member}.resize({name}_{member}_len),\n"
-                f"         {name}_{member}_len != 0 &&\n"
-                f"             rpc_read(conn, &{name}_{member}[0], {name}_{member}_len) < 0) ||\n"
+                f"        {name}_{member}_len > (1U << 20) ||\n"
+                f"        lupine_{name}_{member}_buf.read_into(conn, {name}_{member}, {name}_{member}_len, 1, true) < 0 ||\n"
             )
-        return None
 
     @property
     def server_reference(self) -> str:
@@ -1069,7 +1048,7 @@ class VersionedStructOperation:
         strings = "".join(
             self.guarded(
                 member,
-                f"{{offsetof({type_}, {member}), {name}_{member}_len != 0 ? {name}_{member}.c_str() : nullptr}},\n",
+                f"{{offsetof({type_}, {member}), {name}_{member}}},\n",
             )
             for member in self.strings
         )
@@ -1091,7 +1070,6 @@ Operation = Union[
     ArrayOperation,
     NullTerminatedOperation,
     OpaqueTypeOperation,
-    DereferenceOperation,
     ScalarOperation,
     VersionedStructOperation,
 ]
@@ -1139,7 +1117,6 @@ class RoutingFallbackAnnotation:
 
 @dataclass
 class SynchronizeAnnotation:
-    deferred_dtoh: bool = False
     stdout: bool = False
 
 
@@ -1153,6 +1130,7 @@ class GraphExecNodeAnnotation:
 class GraphExecUpdateAnnotation:
     graph_exec: Parameter
     graph: Parameter
+    error: Parameter
 
 
 @dataclass(frozen=True)
@@ -1168,11 +1146,14 @@ class FunctionAnnotationMetadata:
     guard: Optional[str] = None
     disabled_client: bool = False
     disabled_server: bool = False
-    # @async: fire-and-forget op; client does not wait, server sends no response.
-    async_fire_forget: bool = False
+    # @blocking: a call answering only its status that must still wait for it.
+    blocking: bool = False
     # Optional response fields are emitted by the corresponding manual server
     # handler before the generated CUDA result.
     synchronize: Optional[SynchronizeAnnotation] = None
+    # @synchronize DEVICEPTR <param>: addresses the call writes from the
+    # device. Mapped host memory there is refreshed at the next synchronize.
+    device_writes: list[Parameter] = field(default_factory=list)
     routing_kind: Optional[str] = None
     routing_parameter: Optional[Parameter] = None
     routing_fallback: Optional[RoutingFallbackAnnotation] = None
@@ -1186,3 +1167,26 @@ class FunctionAnnotationMetadata:
     client_call_template: Optional[ClientCallTemplate] = None
     # @clearfields: members holding host addresses, cleared on both sides.
     clear_fields: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+
+
+def status_only(function, metadata: FunctionAnnotationMetadata,
+                status_type: str) -> bool:
+    """Whether a call's only answer is its status."""
+    return (
+        function.return_type.format() == status_type
+        and metadata.synchronize is None
+        and metadata.graph_exec_update is None
+        and metadata.routing_kind != "ALL"
+        and all(not getattr(op, "recv", True) for op in metadata.operations)
+    )
+
+
+def unanswered(function, metadata: FunctionAnnotationMetadata,
+               status_type: str) -> bool:
+    """Whether the client sends a call without waiting for its answer.
+
+    A call whose only answer is its status needn't wait for it: a failure
+    reaches the client from its next synchronize. @blocking marks the ones
+    whose contract is the wait itself, or whose status is their result.
+    """
+    return status_only(function, metadata, status_type) and not metadata.blocking

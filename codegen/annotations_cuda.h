@@ -1,29 +1,39 @@
 #include <cuda.h>
 
 /**
- * @disabled - the driver returns a static string of unknown length, which the
- * generated marshaller cannot receive; manual client caches, manual server
- * forwards length-prefixed bytes
+ * @disabled client - manual client caches error strings and handles
+ * disconnected fallback
  * @param error SEND_ONLY
- * @param pStr SEND_RECV
+ * @param pStr RECV_ONLY NULL_TERMINATED
  */
 CUresult cuGetErrorString(CUresult error, const char **pStr);
 /**
- * @disabled - see cuGetErrorString
+ * @disabled client - see cuGetErrorString
  * @param error SEND_ONLY
- * @param pStr SEND_RECV
+ * @param pStr RECV_ONLY NULL_TERMINATED
  */
 CUresult cuGetErrorName(CUresult error, const char **pStr);
 /**
  * @disabled client - manual client initializes every configured route
  * @param Flags SEND_ONLY
+ * @blocking - the handwritten client returns the server's status
  */
 CUresult cuInit(unsigned int Flags);
 /**
- * @disabled client - manual client caches the version per route
  * @param driverVersion RECV_ONLY
  */
-CUresult cuDriverGetVersion(int *driverVersion);
+CUresult cuDriverGetVersion(int *driverVersion) {
+  if (driverVersion == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_driver_version_cache_lookup(lupine_route_remote_conn(route),
+                                         driverVersion))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_driver_version_cache_insert(lupine_route_remote_conn(route),
+                                       *driverVersion);
+  return return_value;
+}
 /**
  * @disabled client - manual client maps the virtual device ordinal
  * @param device RECV_ONLY
@@ -36,24 +46,32 @@ CUresult cuDeviceGet(CUdevice *device, int ordinal);
  */
 CUresult cuDeviceGetCount(int *count);
 /**
- * @disabled client - manual client serves the device snapshot cache
  * @param len SEND_ONLY
  * @param name RECV_ONLY LENGTH:len
  * @param dev SEND_ONLY
  */
-CUresult cuDeviceGetName(char *name, int len, CUdevice dev);
+CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
+  if (name == nullptr || len < 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_name(lupine_route_remote_conn(route),
+                                         virtual_dev, name, len))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client serves the device snapshot cache
  * @param uuid RECV_ONLY SIZE:16
  * @param dev SEND_ONLY
  */
-CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev);
-/**
- * @disabled client - manual client serves the device snapshot cache
- * @param uuid RECV_ONLY SIZE:16
- * @param dev SEND_ONLY
- */
-CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev);
+CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev) {
+  if (uuid == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_uuid(lupine_route_remote_conn(route),
+                                         virtual_dev, uuid))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param luid RECV_ONLY SIZE:8
  * @param deviceNodeMask RECV_ONLY
@@ -62,11 +80,18 @@ CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev);
 CUresult cuDeviceGetLuid(char *luid, unsigned int *deviceNodeMask,
                          CUdevice dev);
 /**
- * @disabled client - manual client serves the device snapshot cache
  * @param bytes RECV_ONLY
  * @param dev SEND_ONLY
  */
-CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev);
+CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
+  if (bytes == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_total_mem(lupine_route_remote_conn(route),
+                                              virtual_dev, bytes))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param maxWidthInElements RECV_ONLY
  * @param format SEND_ONLY
@@ -77,12 +102,23 @@ CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidthInElements,
                                             CUarray_format format,
                                             unsigned numChannels, CUdevice dev);
 /**
- * @disabled client - manual client caches attributes per device
  * @param pi RECV_ONLY
  * @param attrib SEND_ONLY
  * @param dev SEND_ONLY
  */
-CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev);
+CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib,
+                              CUdevice dev) {
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_attribute_cache_lookup(lupine_route_remote_conn(route),
+                                           virtual_dev, attrib, pi))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_device_attribute_cache_insert(lupine_route_remote_conn(route),
+                                         virtual_dev, attrib, pi);
+  return return_value;
+}
 /**
  * @param dev SEND_ONLY
  * @param pool SEND_ONLY
@@ -110,6 +146,7 @@ CUresult cuDeviceGetExecAffinitySupport(int *pi, CUexecAffinityType type,
 /**
  * @param target SEND_ONLY
  * @param scope SEND_ONLY
+ * @blocking - returns once the writes are visible
  */
 CUresult cuFlushGPUDirectRDMAWrites(CUflushGPUDirectRDMAWritesTarget target,
                                     CUflushGPUDirectRDMAWritesScope scope);
@@ -139,19 +176,32 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
  */
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
 /**
- * @disabled client - manual client caches primary context state
  * @param dev SEND_ONLY
  * @param flags SEND_ONLY
  */
-CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev, unsigned int flags);
+CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev, unsigned int flags) {
+  lupine_invalidate_primary_ctx_state(virtual_dev);
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client caches primary context state
  * @param dev SEND_ONLY
  * @param flags RECV_ONLY
  * @param active RECV_ONLY
  */
 CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
-                                    int *active);
+                                    int *active) {
+  if (flags == nullptr || active == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_primary_ctx_state_cache_lookup(lupine_route_remote_conn(route),
+                                            virtual_dev, flags, active))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_primary_ctx_state_cache_insert(lupine_route_remote_conn(route),
+                                          virtual_dev, *flags, *active);
+  return return_value;
+}
 /**
  * @disabled - manual client caches primary context state; manual server
  * coordinates retained staging lifecycle
@@ -178,6 +228,7 @@ CUresult cuCtxCreate_v3(CUcontext *pctx, CUexecAffinityParam *paramsArray,
 /**
  * @disabled server - manual server coordinates retained staging lifecycle
  * @param ctx SEND_ONLY
+ * @blocking - context teardown reports its status to the caller
  */
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
   CUcontext lupine_current_before_destroy = nullptr;
@@ -205,6 +256,7 @@ CUresult cuCtxPopCurrent_v2(CUcontext *pctx);
 /**
  * @disabled client - manual client maintains the virtual current context
  * @param ctx SEND_ONLY
+ * @blocking - the handwritten client waits for the server
  */
 CUresult cuCtxSetCurrent(CUcontext ctx);
 /**
@@ -219,12 +271,28 @@ CUresult cuCtxGetCurrent(CUcontext *pctx);
 CUresult cuCtxGetDevice(CUdevice *device);
 /**
  * @guard CUDA_VERSION >= 13000
- * @disabled client - manual client resolves the device of the supplied context
  * @routingkey CONTEXT ctx
  * @param device RECV_ONLY
  * @param ctx SEND_ONLY
  */
-CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx);
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
+  if (device == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_cuda_is_initialized())
+    return CUDA_ERROR_NOT_INITIALIZED;
+  if (ctx == nullptr)
+    return cuCtxGetDevice(device);
+  if (!lupine_route_is_local(route) &&
+      lupine_current_context_device_cache_lookup(ctx, device))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS) {
+    *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                             *device);
+    lupine_current_context_device_cache_insert(ctx, *device);
+  }
+  return return_value;
+}
 /**
  * @param flags RECV_ONLY
  */
@@ -239,7 +307,13 @@ CUresult cuCtxGetId(CUcontext ctx, unsigned long long *ctxId);
  * @param hCtx SEND_ONLY
  * @param hEvent SEND_ONLY
  */
-CUresult cuCtxRecordEvent(CUcontext hCtx, CUevent hEvent);
+CUresult cuCtxRecordEvent(CUcontext hCtx, CUevent hEvent) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  // Re-recording re-arms the event, so its cached completion is stale.
+  // Invalidate after enqueue so an overlapping query cannot retain old state.
+  lupine_event_invalidate_completion(&lupine_events, hEvent);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12050
  * @param hCtx SEND_ONLY
@@ -247,13 +321,13 @@ CUresult cuCtxRecordEvent(CUcontext hCtx, CUevent hEvent);
  */
 CUresult cuCtxWaitEvent(CUcontext hCtx, CUevent hEvent);
 /**
- * @synchronize DEFERRED_DTOH STDOUT
+ * @synchronize STDOUT
  * @routingkey CURRENT_CONTEXT
  */
 CUresult cuCtxSynchronize();
 /**
  * @guard CUDA_VERSION >= 13000
- * @synchronize DEFERRED_DTOH STDOUT
+ * @synchronize STDOUT
  * @routingkey CONTEXT ctx
  * @param ctx SEND_ONLY
  */
@@ -261,6 +335,7 @@ CUresult cuCtxSynchronize_v2(CUcontext ctx);
 /**
  * @param limit SEND_ONLY
  * @param value SEND_ONLY
+ * @blocking - changing the stack size can wait for running work
  */
 CUresult cuCtxSetLimit(CUlimit limit, size_t value);
 /**
@@ -295,7 +370,6 @@ CUresult cuCtxSetSharedMemConfig(CUsharedconfig config);
  */
 CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version);
 /**
- * @disabled client - manual client handles nullable output pointers
  * @param leastPriority RECV_ONLY
  * @param greatestPriority RECV_ONLY
  */
@@ -318,6 +392,7 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
 /**
  * @disabled server - manual server coordinates retained staging lifecycle
  * @param ctx SEND_ONLY
+ * @blocking - context teardown reports its status to the caller
  */
 CUresult cuCtxDetach(CUcontext ctx) {
   CUresult return_value = LUPINE_GENERATED_CALL();
@@ -352,23 +427,40 @@ CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
  * @routingkey MODULE hmod
  * @release MODULE hmod
  * @param hmod SEND_ONLY
+ * @blocking - unloading waits for running work, which a held ticket must not
  */
 CUresult cuModuleUnload(CUmodule hmod);
 /**
- * @disabled client - manual client caches the mode per route
  * @param mode RECV_ONLY
  */
-CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode);
+CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
+  if (mode == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_loading_mode_cache_lookup(lupine_route_remote_conn(route), mode))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_loading_mode_cache_insert(lupine_route_remote_conn(route), *mode);
+  return return_value;
+}
 /**
- * @disabled client - manual client follows lookup with a layout snapshot
  * @routingkey MODULE hmod
- * @recordowner FUNCTION hfunc
  * @param hfunc RECV_ONLY
  * @param hmod SEND_ONLY
  * @param name SEND_ONLY NULL_TERMINATED
  */
 CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod,
-                             const char *name);
+                             const char *name) {
+  if (hfunc == nullptr || name == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_module_function(hmod, name, route, hfunc))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_finish_module_get_function(*hfunc, hmod, name, route);
+  return return_value;
+}
 /**
  * @routingkey MODULE hmod
  * @recordowner DEVICEPTR dptr
@@ -376,13 +468,17 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod,
  * @param bytes RECV_ONLY NULLABLE
  * @param hmod SEND_ONLY
  * @param name SEND_ONLY NULL_TERMINATED
- * @disabled server
  */
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
                               const char *name) {
+  size_t global_bytes = 0;
+  if (bytes == nullptr && dptr != nullptr)
+    bytes = &global_bytes;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+    lupine_adopt_managed_global(route, *dptr, *bytes);
+  }
   return return_value;
 }
 /**
@@ -410,7 +506,7 @@ CUresult cuLinkAddData_v2(CUlinkState state, CUjitInputType type, void *data,
                           unsigned int numOptions, CUjit_option *options,
                           void **optionValues);
 /**
- * @disabled - manual client handles JIT option values and file bytes
+ * @disabled none - manual client sends the file's bytes as cuLinkAddData_v2
  * @param state SEND_ONLY
  * @param type SEND_ONLY
  * @param path SEND_ONLY NULL_TERMINATED
@@ -465,42 +561,85 @@ CUresult cuLibraryLoadData(CUlibrary *library, const void *code,
                            unsigned int numLibraryOptions);
 /**
  * @disabled server - manual server keeps the library loaded, see the handler
- * @async
  * @routingkey LIBRARY library
  * @release LIBRARY library
  * @param library SEND_ONLY
  */
 CUresult cuLibraryUnload(CUlibrary library);
 /**
- * @disabled client - manual client serves the library kernel table
  * @routingkey LIBRARY library
  * @param pKernel RECV_ONLY
  * @param library SEND_ONLY
  * @param name SEND_ONLY NULL_TERMINATED
  */
 CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library,
-                            const char *name);
+                            const char *name) {
+  if (pKernel == nullptr || name == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_library_kernel(library, name, pKernel))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    return_value =
+        lupine_record_library_kernel(*pKernel, library, name, route);
+  return return_value;
+}
 /**
- * @routingkey LIBRARY library
+ * @routingkey CURRENT_CONTEXT
  * @recordowner MODULE pMod
  * @recordparent LIBRARY pMod library
  * @param pMod RECV_ONLY
  * @param library SEND_ONLY
- * @disabled server
  */
-CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library);
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+  if (pMod == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved =
+      lupine_load_recorded_library_on_route(library, route, &library);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_library_module(library, pMod)) {
+    lupine_note_module_owner_route(*pMod, route);
+    lupine_record_library_module(*pMod, library);
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client caches functions per kernel and context
  * @param pFunc RECV_ONLY
  * @param kernel SEND_ONLY
  */
-CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel);
+CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
+  CUcontext current_context = nullptr;
+  CUfunction staged_func = nullptr;
+  CUfunction *caller_func = pFunc;
+  CUresult status = lupine_prepare_kernel_get_function(
+      caller_func, &kernel, &route, &current_context);
+  if (status != CUDA_ERROR_NOT_READY)
+    return status;
+  pFunc = &staged_func;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return_value = lupine_finish_kernel_get_function(
+      return_value, route, current_context, kernel, staged_func, caller_func);
+  return return_value;
+}
 /**
- * @disabled client
+ * @routingkey FUNCTION kernel
+ * @recordowner LIBRARY pLib
  * @param pLib RECV_ONLY
  * @param kernel SEND_ONLY
  */
-CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel);
+CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
+  if (pLib == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_try_cached_kernel_library(kernel, pLib))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @disabled client - manual client caches the parameter layout per kernel
  * @routingkey FUNCTION kernel
@@ -522,7 +661,7 @@ CUresult cuKernelGetParamInfo(CUkernel kernel, size_t paramIndex,
 CUresult cuFuncGetParamInfo(CUfunction func, size_t paramIndex,
                             size_t *paramOffset, size_t *paramSize);
 /**
- * @routingkey LIBRARY library
+ * @routingkey CURRENT_CONTEXT
  * @recordowner DEVICEPTR dptr
  * @param dptr RECV_ONLY NULLABLE
  * @param bytes RECV_ONLY NULLABLE
@@ -531,6 +670,10 @@ CUresult cuFuncGetParamInfo(CUfunction func, size_t paramIndex,
  */
 CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
                             const char *name) {
+  CUresult resolved =
+      lupine_load_recorded_library_on_route(library, route, &library);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
     lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
@@ -546,9 +689,14 @@ CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
  */
 CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes,
                              CUlibrary library, const char *name) {
+  size_t global_bytes = 0;
+  if (bytes == nullptr && dptr != nullptr)
+    bytes = &global_bytes;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+    lupine_adopt_managed_global(route, *dptr, *bytes);
+  }
   return return_value;
 }
 /**
@@ -560,16 +708,28 @@ CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes,
 CUresult cuLibraryGetUnifiedFunction(void **fptr, CUlibrary library,
                                      const char *symbol);
 /**
- * @disabled client - manual client caches attributes per kernel and device
- * @param pi SEND_RECV
+ * @param pi RECV_ONLY
  * @param attrib SEND_ONLY
  * @param kernel SEND_ONLY
  * @param dev SEND_ONLY
  */
 CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib,
-                              CUkernel kernel, CUdevice dev);
+                              CUkernel kernel, CUdevice dev) {
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  lupine_kernel_attribute_key key{lupine_route_identity(route), kernel,
+                                  (int)attrib, (int)dev};
+  if (!lupine_route_is_local(route) && lupine_attribute_get(key, *pi))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_attribute_set(key, *pi);
+  return return_value;
+}
 /**
- * @async
  * @param attrib SEND_ONLY
  * @param val SEND_ONLY
  * @param kernel SEND_ONLY
@@ -577,11 +737,20 @@ CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib,
  */
 CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val,
                               CUkernel kernel, CUdevice dev) {
+  if (lupine_function_attribute_set_rejected(attrib, val))
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  lupine_kernel_attribute_key key{lupine_route_identity(route), kernel,
+                                  (int)attrib, (int)dev};
+  int cached = 0;
+  if (lupine_attribute_get(key, cached, lupine_attribute_source::set) &&
+      cached == val)
+    return CUDA_SUCCESS;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_attribute_set_note(lupine_route_identity(route), kernel,
-                                     (int)attrib, (int)dev, val);
-  }
+  if (return_value == CUDA_SUCCESS)
+    lupine_attribute_set(key, val, lupine_attribute_source::set);
   return return_value;
 }
 /**
@@ -591,6 +760,9 @@ CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val,
  */
 CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config,
                                 CUdevice dev) {
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_disable_local_occupancy();
@@ -611,19 +783,18 @@ CUresult cuKernelGetName(const char **name, CUkernel hfunc);
 CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
 /**
  * @routingkey CURRENT_CONTEXT
- * @recordowner DEVICEPTR dptr
  * @param dptr SEND_RECV
  * @param bytesize SEND_ONLY
  */
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr)
-    lupine_note_deviceptr_allocation_route(*dptr, bytesize, route);
+    return_value = lupine_record_disjoint_allocation(
+        dptr, bytesize, route, [&] { return cuMemAlloc_v2(dptr, bytesize); });
   return return_value;
 }
 /**
  * @routingkey CURRENT_CONTEXT
- * @recordowner DEVICEPTR dptr
  * @param dptr SEND_RECV
  * @param pPitch SEND_RECV
  * @param WidthInBytes SEND_ONLY
@@ -640,7 +811,11 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
       allocation_size = (*pPitch) * Height;
     else
       allocation_size = WidthInBytes * Height;
-    lupine_note_deviceptr_allocation_route(*dptr, allocation_size, route);
+    return_value =
+        lupine_record_disjoint_allocation(dptr, allocation_size, route, [&] {
+          return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
+                                    ElementSizeBytes);
+        });
   }
   return return_value;
 }
@@ -737,6 +912,7 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pdptr, CUipcMemHandle handle,
                                unsigned int Flags);
 /**
  * @param dptr SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuIpcCloseMemHandle(CUdeviceptr dptr);
 /**
@@ -755,6 +931,7 @@ CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount);
  * @param srcDevice SEND_ONLY
  * @param srcContext SEND_ONLY
  * @param ByteCount SEND_ONLY
+ * @blocking - the server's copy waits for the stream; a ticket must not
  */
 CUresult cuMemcpyPeer(CUdeviceptr dstDevice, CUcontext dstContext,
                       CUdeviceptr srcDevice, CUcontext srcContext,
@@ -781,6 +958,7 @@ CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @crossservercopy dstDevice srcDevice ByteCount
  * @param dstDevice SEND_ONLY
  * @param srcDevice SEND_ONLY
@@ -794,18 +972,30 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
  * @param dstOffset SEND_ONLY
  * @param srcDevice SEND_ONLY
  * @param ByteCount SEND_ONLY
+ * @blocking - the server's copy waits for the stream; a ticket must not
  */
 CUresult cuMemcpyDtoA_v2(CUarray dstArray, size_t dstOffset,
                          CUdeviceptr srcDevice, size_t ByteCount);
 /**
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param srcArray SEND_ONLY
  * @param srcOffset SEND_ONLY
  * @param ByteCount SEND_ONLY
+ * @blocking - the server's copy waits for the stream; a ticket must not
  */
 CUresult cuMemcpyAtoD_v2(CUdeviceptr dstDevice, CUarray srcArray,
                          size_t srcOffset, size_t ByteCount);
+/**
+ * @disabled - manual client/server pipeline large host-to-array copies
+ * @param dstArray SEND_ONLY
+ * @param dstOffset SEND_ONLY
+ * @param ByteCount SEND_ONLY
+ * @param srcHost SEND_ONLY LENGTH:ByteCount
+ */
+CUresult cuMemcpyHtoA_v2(CUarray dstArray, size_t dstOffset,
+                         const void *srcHost, size_t ByteCount);
 /**
  * @disabled - manual client/server chunk large host-copy responses
  * @param srcArray SEND_ONLY
@@ -821,6 +1011,7 @@ CUresult cuMemcpyAtoH_v2(void *dstHost, CUarray srcArray, size_t srcOffset,
  * @param srcArray SEND_ONLY
  * @param srcOffset SEND_ONLY
  * @param ByteCount SEND_ONLY
+ * @blocking - the server's copy waits for the stream; a ticket must not
  */
 CUresult cuMemcpyAtoA_v2(CUarray dstArray, size_t dstOffset, CUarray srcArray,
                          size_t srcOffset, size_t ByteCount);
@@ -877,8 +1068,8 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost,
 CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
                               size_t ByteCount, CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @crossservercopy dstDevice srcDevice ByteCount STREAM:hStream ASYNC
  * @param dstDevice SEND_ONLY
  * @param srcDevice SEND_ONLY
@@ -887,6 +1078,17 @@ CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
  */
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                               size_t ByteCount, CUstream hStream);
+/**
+ * @disabled - manual client/server pipeline large host-to-array copies
+ * @param dstArray SEND_ONLY
+ * @param dstOffset SEND_ONLY
+ * @param ByteCount SEND_ONLY
+ * @param srcHost SEND_ONLY LENGTH:ByteCount
+ * @param hStream SEND_ONLY
+ */
+CUresult cuMemcpyHtoAAsync_v2(CUarray dstArray, size_t dstOffset,
+                              const void *srcHost, size_t ByteCount,
+                              CUstream hStream);
 /**
  * @disabled - manual client/server chunk large host-copy responses
  * @param srcArray SEND_ONLY
@@ -918,6 +1120,7 @@ CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy, CUstream hStream);
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param uc SEND_ONLY
  * @param N SEND_ONLY
@@ -926,6 +1129,7 @@ CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N);
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param us SEND_ONLY
  * @param N SEND_ONLY
@@ -934,6 +1138,7 @@ CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N);
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param ui SEND_ONLY
  * @param N SEND_ONLY
@@ -942,6 +1147,7 @@ CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N);
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param uc SEND_ONLY
@@ -953,6 +1159,7 @@ CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param us SEND_ONLY
@@ -964,6 +1171,7 @@ CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
 /**
  * @synchronize
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param ui SEND_ONLY
@@ -973,8 +1181,8 @@ CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
 CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
                           unsigned int ui, size_t Width, size_t Height);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param uc SEND_ONLY
  * @param N SEND_ONLY
@@ -983,8 +1191,8 @@ CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
 CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N,
                          CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param us SEND_ONLY
  * @param N SEND_ONLY
@@ -993,8 +1201,8 @@ CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N,
 CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N,
                           CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param ui SEND_ONLY
  * @param N SEND_ONLY
@@ -1003,8 +1211,8 @@ CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N,
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N,
                           CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param uc SEND_ONLY
@@ -1016,8 +1224,8 @@ CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch,
                            unsigned char uc, size_t Width, size_t Height,
                            CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param us SEND_ONLY
@@ -1029,8 +1237,8 @@ CUresult cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch,
                             unsigned short us, size_t Width, size_t Height,
                             CUstream hStream);
 /**
- * @async
  * @routingkey DEVICEPTR dstDevice
+ * @synchronize DEVICEPTR dstDevice
  * @param dstDevice SEND_ONLY
  * @param dstPitch SEND_ONLY
  * @param ui SEND_ONLY
@@ -1091,6 +1299,7 @@ CUresult cuArrayGetPlane(CUarray *pPlaneArray, CUarray hArray,
                          unsigned int planeIdx);
 /**
  * @param hArray SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuArrayDestroy(CUarray hArray);
 /**
@@ -1124,6 +1333,7 @@ CUresult cuMipmappedArrayGetLevel(CUarray *pLevelArray,
                                   unsigned int level);
 /**
  * @param hMipmappedArray SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray);
 /**
@@ -1266,17 +1476,37 @@ CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep);
 /**
  * @param pool SEND_ONLY
  * @param attr SEND_ONLY
- * @disabled
+ * @param value SEND_ONLY SIZE:8
  */
 CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
-                               void *value);
+                               void *value) {
+  size_t value_size = 0;
+  if (value == nullptr || !lupine_mem_pool_attribute_size(attr, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  cuuint64_t staged = 0;
+  memcpy(&staged, value, value_size);
+  value = &staged;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param pool SEND_ONLY
  * @param attr SEND_ONLY
- * @disabled
+ * @param value RECV_ONLY SIZE:8
  */
 CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
-                               void *value);
+                               void *value) {
+  size_t value_size = 0;
+  if (value == nullptr || !lupine_mem_pool_attribute_size(attr, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  void *caller_value = value;
+  cuuint64_t staged = 0;
+  value = &staged;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    memcpy(caller_value, &staged, value_size);
+  return return_value;
+}
 /**
  * @param pool SEND_ONLY
  * @param map SEND_ONLY LENGTH:count
@@ -1381,27 +1611,63 @@ CUresult cuMemPoolExportPointer(CUmemPoolPtrExportData *shareData_out,
 CUresult cuMemPoolImportPointer(CUdeviceptr *ptr_out, CUmemoryPool pool,
                                 CUmemPoolPtrExportData *shareData);
 /**
+ * @routingkey DEVICEPTR ptr
+ * @param data SEND_RECV SIZE:16
  * @param attribute SEND_ONLY
  * @param ptr SEND_ONLY
- * @disabled
  */
 CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
-                               CUdeviceptr ptr);
+                               CUdeviceptr ptr) {
+  size_t value_size = 0;
+  if (data == nullptr || !lupine_pointer_attribute_size(attribute, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_pointer_query_context query = lupine_resolve_pointer_query(ptr);
+  ptr = query.query_ptr;
+  route = lupine_route_for_deviceptr(ptr);
+  if (!lupine_route_is_local(route) && query.managed_alias &&
+      attribute == CU_POINTER_ATTRIBUTE_HOST_POINTER) {
+    void *host = reinterpret_cast<void *>(query.orig_ptr);
+    memcpy(data, &host, sizeof(host));
+    return CUDA_SUCCESS;
+  }
+  void *caller_data = data;
+  unsigned char staged[16] = {};
+  memcpy(staged, caller_data, value_size);
+  data = staged;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_fixup_pointer_attribute_value(query, attribute, staged);
+  memcpy(caller_data, staged, value_size);
+  return return_value;
+}
 #ifdef cuMemPrefetchAsync
 #undef cuMemPrefetchAsync
 #endif
 /**
- * @disabled client - manual client handles managed-pointer and target routing
  * @param devPtr SEND_ONLY
  * @param count SEND_ONLY
  * @param dstDevice SEND_ONLY
  * @param hStream SEND_ONLY
  */
 CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
-                            CUdevice dstDevice, CUstream hStream);
+                            CUdevice dstDevice, CUstream hStream) {
+  if (dstDevice != CU_DEVICE_CPU) {
+    route = lupine_route_for_device(&dstDevice);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+  } else if (hStream != nullptr) {
+    route = lupine_route_for_stream(hStream);
+  }
+  if (hStream != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_stream(hStream)))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12020
- * @disabled client - manual client handles managed-pointer and target routing
  * @param devPtr SEND_ONLY
  * @param count SEND_ONLY
  * @param location SEND_ONLY
@@ -1410,29 +1676,73 @@ CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
  */
 CUresult cuMemPrefetchAsync_v2(CUdeviceptr devPtr, size_t count,
                                CUmemLocation location, unsigned int flags,
-                               CUstream hStream);
+                               CUstream hStream) {
+  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    CUdevice route_device = location.id;
+    route = lupine_route_for_device(&route_device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+    location.id = route_device;
+  } else if (hStream != nullptr) {
+    route = lupine_route_for_stream(hStream);
+  }
+  if (hStream != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_stream(hStream)))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 #ifdef cuMemAdvise
 #undef cuMemAdvise
 #endif
 /**
- * @disabled client - manual client handles managed-pointer and target routing
  * @param devPtr SEND_ONLY
  * @param count SEND_ONLY
  * @param advice SEND_ONLY
  * @param device SEND_ONLY
  */
 CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count, CUmem_advise advice,
-                     CUdevice device);
+                     CUdevice device) {
+  CUdevice virtual_device = device;
+  if (device != CU_DEVICE_CPU) {
+    route = lupine_route_for_device(&device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+  }
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return lupine_managed_mem_advise(devPtr, count, advice, virtual_device);
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12020
- * @disabled client - manual client handles managed-pointer and target routing
  * @param devPtr SEND_ONLY
  * @param count SEND_ONLY
  * @param advice SEND_ONLY
  * @param location SEND_ONLY
  */
 CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, CUmem_advise advice,
-                        CUmemLocation location);
+                        CUmemLocation location) {
+  CUdevice virtual_device = location.id;
+  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    CUdevice route_device = location.id;
+    route = lupine_route_for_device(&route_device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+    location.id = route_device;
+  }
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr)) {
+    if (location.type == CU_MEM_LOCATION_TYPE_DEVICE)
+      return lupine_managed_mem_advise(devPtr, count, advice, virtual_device);
+    if (location.type == CU_MEM_LOCATION_TYPE_HOST)
+      return lupine_managed_mem_advise(devPtr, count, advice, CU_DEVICE_CPU);
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @routingkey DEVICEPTR devPtr
  * @param dataSize SEND_ONLY
@@ -1443,9 +1753,19 @@ CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, CUmem_advise advice,
  */
 CUresult cuMemRangeGetAttribute(void *data, size_t dataSize,
                                 CUmem_range_attribute attribute,
-                                CUdeviceptr devPtr, size_t count);
+                                CUdeviceptr devPtr, size_t count) {
+  if (data == nullptr || count == 0 ||
+      !lupine_mem_range_attribute_size_valid(attribute, dataSize))
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult advice_result;
+  if (lupine_managed_mem_range_attribute(data, dataSize, attribute, devPtr,
+                                         count, &advice_result))
+    return advice_result;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled - manual client and server marshal each variable-sized result
+ * @disabled none - manual client loops over cuMemRangeGetAttribute
  * @param data SEND_RECV
  * @param dataSizes SEND_RECV
  * @param attributes SEND_RECV
@@ -1458,13 +1778,25 @@ CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes,
                                  size_t numAttributes, CUdeviceptr devPtr,
                                  size_t count);
 /**
- * @disabled - manual client sends the attribute value, not the caller's pointer
- * @param value SEND_ONLY
+ * @routingkey DEVICEPTR ptr
+ * @param value SEND_ONLY SIZE:8
  * @param attribute SEND_ONLY
  * @param ptr SEND_ONLY
  */
 CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute attribute,
-                               CUdeviceptr ptr);
+                               CUdeviceptr ptr) {
+  size_t value_size = 0;
+  if (value == nullptr ||
+      !lupine_settable_pointer_attribute_size(attribute, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  cuuint64_t staged = 0;
+  memcpy(&staged, value, value_size);
+  value = &staged;
+  ptr = lupine_resolve_pointer_attribute_target(ptr);
+  route = lupine_route_for_deviceptr(ptr);
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @disabled - manual client handles managed host aliases
  * @param numAttributes SEND_ONLY
@@ -1518,12 +1850,21 @@ CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId);
  */
 CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx);
 /**
- * @disabled client - manual client resolves the device of the stream's server
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param device RECV_ONLY
  */
-CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device);
+CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
+  if (device == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_cuda_is_initialized())
+    return CUDA_ERROR_NOT_INITIALIZED;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS)
+    *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                             *device);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 13010
  * @routingkey STREAM hStream
@@ -1579,8 +1920,7 @@ CUresult cuDevSmResourceSplitByCount(CUdevResource *result,
                                      unsigned int *nbGroups,
                                      const CUdevResource *input,
                                      CUdevResource *remainder,
-                                     unsigned int flags,
-                                     unsigned int minCount);
+                                     unsigned int flags, unsigned int minCount);
 /**
  * @guard CUDA_VERSION >= 13010
  * @routingkey CURRENT_CONTEXT
@@ -1591,10 +1931,10 @@ CUresult cuDevSmResourceSplitByCount(CUdevResource *result,
  * @param flags SEND_ONLY
  * @param groupParams SEND_RECV LENGTH:nbGroups
  */
-CUresult cuDevSmResourceSplit(
-    CUdevResource *result, unsigned int nbGroups,
-    const CUdevResource *input, CUdevResource *remainder, unsigned int flags,
-    CU_DEV_SM_RESOURCE_GROUP_PARAMS *groupParams);
+CUresult cuDevSmResourceSplit(CUdevResource *result, unsigned int nbGroups,
+                              const CUdevResource *input,
+                              CUdevResource *remainder, unsigned int flags,
+                              CU_DEV_SM_RESOURCE_GROUP_PARAMS *groupParams);
 /**
  * @guard CUDA_VERSION >= 12040
  * @routingkey CURRENT_CONTEXT
@@ -1631,6 +1971,7 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
  * @guard CUDA_VERSION >= 12040
  * @routingkey CURRENT_CONTEXT
  * @param hCtx SEND_ONLY
+ * @blocking - context teardown reports its status to the caller
  */
 CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
   CUresult return_value = LUPINE_GENERATED_CALL();
@@ -1662,7 +2003,13 @@ CUresult cuGreenCtxGetId(CUgreenCtx greenCtx, unsigned long long *greenCtxId);
  * @param hCtx SEND_ONLY
  * @param hEvent SEND_ONLY
  */
-CUresult cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent);
+CUresult cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  // Re-recording re-arms the event, so its cached completion is stale.
+  // Invalidate after enqueue so an overlapping query cannot retain old state.
+  lupine_event_invalidate_completion(&lupine_events, hEvent);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12040
  * @routingkey CURRENT_CONTEXT
@@ -1671,64 +2018,94 @@ CUresult cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent);
  */
 CUresult cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent);
 /**
- * @disabled - manual client handles cross-server event waits
+ * @disabled server - manual server tracks capture event dependencies
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param hEvent SEND_ONLY
  * @param Flags SEND_ONLY
  */
 CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent,
-                           unsigned int Flags);
+                           unsigned int Flags) {
+  if (hEvent != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_event(hEvent)))
+    return cuEventSynchronize(hEvent);
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
+ * @disabled server - manual stream callback forwarding
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param callback SEND_ONLY
+ * @param userData SEND_ONLY
  * @param flags SEND_ONLY
- * @disabled
  */
 CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callback,
-                             void *userData, unsigned int flags);
+                             void *userData, unsigned int flags) {
+  if (callback == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled handle_cuStreamBeginCapture - manual client coordinates checkpoint
- * capture admission
+ * @disabled server handle_cuStreamBeginCapture - manual server coordinates
+ * capture resources
+ * @blocking - capture state and rejection are synchronous
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param mode SEND_ONLY
  */
-CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode);
+CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
+  lupine_materialize_host_allocations();
+  lupine_capture_begin_guard capture_guard;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  (void)capture_guard.complete(return_value);
+  return return_value;
+}
 /**
- * @async
  * @disabled client - manual client tracks the thread's capture mode
  * @param mode SEND_ONLY DEREF
  */
 CUresult cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode);
 /**
- * @disabled - manual client coordinates checkpoint capture completion
+ * @disabled server - manual server coordinates capture resources
  * @recordowner GRAPH phGraph
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param phGraph SEND_RECV NULLABLE
  */
-CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
+CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  (void)lupine_complete_stream_end_capture(return_value);
+  return return_value;
+}
 /**
  * @routingkey STREAM hStream
- * @disabled client - manual client answers from the local capture count
  * @param hStream SEND_ONLY
- * @param captureStatus SEND_RECV
+ * @param captureStatus RECV_ONLY
  */
 CUresult cuStreamIsCapturing(CUstream hStream,
-                             CUstreamCaptureStatus *captureStatus);
+                             CUstreamCaptureStatus *captureStatus) {
+  if (captureStatus == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_try_cached_stream_is_capturing(hStream, captureStatus))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
- * @param dependencies SEND_RECV
  * @param numDependencies SEND_ONLY
+ * @param dependencies SEND_ONLY LENGTH:numDependencies
+ * @param dependencyData SEND_ONLY NULLABLE LENGTH:numDependencies
  * @param flags SEND_ONLY
+ * @blocking - callers act on capture dependency validation
  */
-CUresult cuStreamUpdateCaptureDependencies(CUstream hStream,
-                                           CUgraphNode *dependencies,
-                                           size_t numDependencies,
-                                           unsigned int flags);
+CUresult cuStreamUpdateCaptureDependencies(
+    CUstream hStream, CUgraphNode *dependencies,
+    const CUgraphEdgeData *dependencyData, size_t numDependencies,
+    unsigned int flags);
 /**
  * @routingkey STREAM hStream
  * @routingfallback DEVICEPTR dptr
@@ -1740,13 +2117,13 @@ CUresult cuStreamUpdateCaptureDependencies(CUstream hStream,
 CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
                                 size_t length, unsigned int flags);
 /**
- * @synchronize DEFERRED_DTOH
+ * @synchronize
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
 CUresult cuStreamQuery(CUstream hStream);
 /**
- * @synchronize DEFERRED_DTOH STDOUT
+ * @synchronize STDOUT
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
@@ -1765,6 +2142,7 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
  * @routingkey STREAM dst
  * @param dst SEND_ONLY
  * @param src SEND_ONLY
+ * @blocking - callers probe attributes and ignore the unsupported ones
  */
 CUresult cuStreamCopyAttributes(CUstream dst, CUstream src);
 /**
@@ -1780,6 +2158,7 @@ CUresult cuStreamGetAttribute(CUstream hStream, CUstreamAttrID attr,
  * @param hStream SEND_ONLY
  * @param attr SEND_ONLY
  * @param value SEND_ONLY DEREF
+ * @blocking - callers probe attributes and ignore the unsupported ones
  */
 CUresult cuStreamSetAttribute(CUstream hStream, CUstreamAttrID attr,
                               const CUstreamAttrValue *value);
@@ -1792,42 +2171,57 @@ CUresult cuStreamSetAttribute(CUstream hStream, CUstreamAttrID attr,
  */
 CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags);
 /**
- * @async
- * @disabled - manual client tracks which events have work outstanding
+ * @disabled server - manual server tracks capture and deferred-copy events
  * @routingkey STREAM hStream
  * @param hEvent SEND_ONLY
  * @param hStream SEND_ONLY
  */
-CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (!lupine_route_is_local(route))
+    lupine_event_recorded(route, hEvent, hStream);
+  return return_value;
+}
 /**
- * @async
- * @disabled - manual client tracks which events have work outstanding
+ * @disabled server - manual server tracks capture and deferred-copy events
  * @routingkey STREAM hStream
  * @param hEvent SEND_ONLY
  * @param hStream SEND_ONLY
  * @param flags SEND_ONLY
  */
 CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream,
-                                unsigned int flags);
+                                unsigned int flags) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (!lupine_route_is_local(route))
+    lupine_event_recorded(route, hEvent, hStream);
+  return return_value;
+}
 /**
  * @disabled - manual client caches completions and separately prefetches events
- * @synchronize DEFERRED_DTOH
+ * @synchronize
  * @routingkey EVENT hEvent
  * @param hEvent SEND_ONLY
  */
 CUresult cuEventQuery(CUevent hEvent);
 /**
- * @synchronize DEFERRED_DTOH STDOUT
+ * @synchronize STDOUT
  * @routingkey EVENT hEvent
  * @param hEvent SEND_ONLY
  */
 CUresult cuEventSynchronize(CUevent hEvent);
 /**
- * @disabled - manual server clears deferred-copy event bookkeeping
+ * @disabled server - manual server clears deferred-copy event bookkeeping
  * @routingkey EVENT hEvent
  * @param hEvent SEND_ONLY
  */
-CUresult cuEventDestroy_v2(CUevent hEvent);
+CUresult cuEventDestroy_v2(CUevent hEvent) {
+  std::unique_lock<std::shared_mutex> event_lifecycle_lock(
+      lupine_event_lifecycle_mutex());
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_event_owner(hEvent);
+  return return_value;
+}
 /**
  * @param pMilliseconds SEND_RECV
  * @param hStart SEND_ONLY
@@ -1859,6 +2253,7 @@ CUresult cuExternalMemoryGetMappedMipmappedArray(
     const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC *mipmapDesc);
 /**
  * @param extMem SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuDestroyExternalMemory(CUexternalMemory extMem);
 /**
@@ -1890,6 +2285,7 @@ CUresult cuWaitExternalSemaphoresAsync(
     unsigned int numExtSems, CUstream stream);
 /**
  * @param extSem SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuDestroyExternalSemaphore(CUexternalSemaphore extSem);
 /**
@@ -1934,14 +2330,26 @@ CUresult cuStreamBatchMemOp_v2(CUstream stream, unsigned int count,
                                CUstreamBatchMemOpParams *paramArray,
                                unsigned int flags);
 /**
- * @disabled client - manual client caches successful attribute queries
  * @routingkey FUNCTION hfunc
  * @param pi SEND_RECV
  * @param attrib SEND_ONLY
  * @param hfunc SEND_ONLY
  */
 CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
-                            CUfunction hfunc);
+                            CUfunction hfunc) {
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  hfunc = lupine_translate_private_function(hfunc);
+  route = lupine_route_for_function(hfunc);
+  lupine_function_attribute_key key{lupine_route_identity(route), hfunc,
+                                    (int)attrib};
+  if (!lupine_route_is_local(route) && lupine_attribute_get(key, *pi))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_attribute_set(key, *pi);
+  return return_value;
+}
 /**
  * @routingkey FUNCTION hfunc
  * @param hfunc SEND_ONLY
@@ -1950,18 +2358,18 @@ CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
  */
 CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib,
                             int value) {
+  if (lupine_function_attribute_set_rejected(attrib, value))
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_function_attribute_key key{lupine_route_identity(route),
+                                    lupine_translate_private_function(hfunc),
+                                    (int)attrib};
+  int cached = 0;
+  if (lupine_attribute_get(key, cached, lupine_attribute_source::set) &&
+      cached == value)
+    return CUDA_SUCCESS;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_attribute_cache_erase_for_function(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-    lupine_function_attribute_cache_erase(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-    lupine_occupancy_cache_erase_function(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc));
-  }
+  if (return_value == CUDA_SUCCESS)
+    lupine_attribute_set(key, value, lupine_attribute_source::set);
   return return_value;
 }
 /**
@@ -2051,11 +2459,18 @@ cuLaunchCooperativeKernelMultiDevice(CUDA_LAUNCH_PARAMS *launchParamsList,
                                      unsigned int numDevices,
                                      unsigned int flags);
 /**
- * @disabled - manual host callback forwarding
+ * @disabled server - manual host callback forwarding
+ * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  * @param fn SEND_ONLY
+ * @param userData SEND_ONLY
  */
-CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn, void *userData);
+CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn, void *userData) {
+  if (fn == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param hfunc SEND_ONLY
  * @param x SEND_ONLY
@@ -2170,18 +2585,20 @@ CUresult cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
 CUresult cuGraphMemcpyNodeGetParams(CUgraphNode hNode,
                                     CUDA_MEMCPY3D *nodeParams);
 /**
+ * @disabled server
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers act on a rejected node update
  */
 CUresult cuGraphMemcpyNodeSetParams(CUgraphNode hNode,
                                     const CUDA_MEMCPY3D *nodeParams);
 /**
- * @disabled - manual nested struct serialization
+ * @recordowner GRAPH_NODE phGraphNode
  * @param phGraphNode SEND_RECV
  * @param hGraph SEND_ONLY
- * @param dependencies SEND_RECV
  * @param numDependencies SEND_ONLY
- * @param memsetParams SEND_RECV
+ * @param dependencies SEND_ONLY LENGTH:numDependencies
+ * @param memsetParams SEND_ONLY DEREF
  * @param ctx SEND_ONLY
  */
 CUresult cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph,
@@ -2198,32 +2615,35 @@ CUresult cuGraphMemsetNodeGetParams(CUgraphNode hNode,
 /**
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers act on a rejected node update
  */
 CUresult cuGraphMemsetNodeSetParams(CUgraphNode hNode,
                                     const CUDA_MEMSET_NODE_PARAMS *nodeParams);
 /**
- * @disabled - manual callback forwarding
+ * @disabled server - manual callback forwarding
+ * @recordowner GRAPH_NODE phGraphNode
  * @param phGraphNode SEND_RECV
  * @param hGraph SEND_ONLY
- * @param dependencies SEND_RECV
  * @param numDependencies SEND_ONLY
- * @param nodeParams SEND_RECV
+ * @param dependencies SEND_ONLY LENGTH:numDependencies
+ * @param nodeParams SEND_ONLY DEREF
  */
 CUresult cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                             const CUgraphNode *dependencies,
                             size_t numDependencies,
                             const CUDA_HOST_NODE_PARAMS *nodeParams);
 /**
- * @disabled - manual host callback trampoline (see cuGraphAddHostNode)
+ * @disabled server - manual host callback trampoline (see cuGraphAddHostNode)
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_RECV
  */
 CUresult cuGraphHostNodeGetParams(CUgraphNode hNode,
                                   CUDA_HOST_NODE_PARAMS *nodeParams);
 /**
- * @disabled - manual host callback trampoline (see cuGraphAddHostNode)
+ * @disabled server - manual host callback trampoline (see cuGraphAddHostNode)
  * @param hNode SEND_ONLY
- * @param nodeParams SEND_RECV
+ * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers act on a rejected node update
  */
 CUresult cuGraphHostNodeSetParams(CUgraphNode hNode,
                                   const CUDA_HOST_NODE_PARAMS *nodeParams);
@@ -2388,6 +2808,7 @@ cuGraphBatchMemOpNodeSetParams(CUgraphNode hNode,
  * @param nodeParams SEND_ONLY
  * @deeparray nodeParams paramArray count
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecBatchMemOpNodeSetParams(
     CUgraphExec hGraphExec, CUgraphNode hNode,
@@ -2413,8 +2834,10 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
       lupine_translate_mem_location(route, route_params.poolProps.location);
   if (status != CUDA_SUCCESS)
     return status;
-  if (route_params.accessDescCount > SIZE_MAX / sizeof(*route_params.accessDescs) ||
-      (route_params.accessDescCount != 0 && route_params.accessDescs == nullptr))
+  if (route_params.accessDescCount >
+          SIZE_MAX / sizeof(*route_params.accessDescs) ||
+      (route_params.accessDescCount != 0 &&
+       route_params.accessDescs == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   std::vector<CUmemAccessDesc> route_descriptors;
   if (route_params.accessDescCount != 0)
@@ -2440,8 +2863,6 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
  */
 CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode,
                                       CUDA_MEM_ALLOC_NODE_PARAMS *params_out) {
-  if (params_out == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS) {
     lupine_restore_mem_location(route, params_out->poolProps.location);
@@ -2458,7 +2879,8 @@ CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode,
     }
     for (size_t i = 0; i < params_out->accessDescCount; ++i)
       lupine_restore_mem_location(
-          route, const_cast<CUmemAccessDesc &>(params_out->accessDescs[i]).location);
+          route,
+          const_cast<CUmemAccessDesc &>(params_out->accessDescs[i]).location);
   }
   return return_value;
 }
@@ -2485,14 +2907,15 @@ CUresult cuDeviceGraphMemTrim(CUdevice device);
 /**
  * @param device SEND_ONLY
  * @param attr SEND_ONLY
- * @disabled
+ * @param value RECV_ONLY SIZE:8
  */
 CUresult cuDeviceGetGraphMemAttribute(CUdevice device,
                                       CUgraphMem_attribute attr, void *value);
 /**
  * @param device SEND_ONLY
  * @param attr SEND_ONLY
- * @disabled
+ * @param value SEND_ONLY SIZE:8
+ * @blocking - callers check attribute support synchronously
  */
 CUresult cuDeviceSetGraphMemAttribute(CUdevice device,
                                       CUgraphMem_attribute attr, void *value);
@@ -2595,18 +3018,38 @@ CUresult cuGraphNodeGetDependentNodes(CUgraphNode hNode,
  * @param numDependencies SEND_ONLY
  * @param from SEND_ONLY LENGTH:numDependencies
  * @param to SEND_ONLY LENGTH:numDependencies
+ * @param edgeData SEND_ONLY NULLABLE LENGTH:numDependencies
+ * @blocking - callers check graph edge validation synchronously
  */
 CUresult cuGraphAddDependencies(CUgraph hGraph, const CUgraphNode *from,
-                                const CUgraphNode *to, size_t numDependencies);
+                                const CUgraphNode *to,
+                                const CUgraphEdgeData *edgeData,
+                                size_t numDependencies);
 /**
  * @param hGraph SEND_ONLY
  * @param numDependencies SEND_ONLY
  * @param from SEND_ONLY LENGTH:numDependencies
  * @param to SEND_ONLY LENGTH:numDependencies
+ * @param edgeData SEND_ONLY NULLABLE LENGTH:numDependencies
+ * @blocking - callers check graph edge validation synchronously
  */
 CUresult cuGraphRemoveDependencies(CUgraph hGraph, const CUgraphNode *from,
                                    const CUgraphNode *to,
+                                   const CUgraphEdgeData *edgeData,
                                    size_t numDependencies);
+/**
+ * @routingkey GRAPH hGraph
+ * @routingfallback CONTEXT ctx
+ * @param pHandle_out RECV_ONLY
+ * @param hGraph SEND_ONLY
+ * @param ctx SEND_ONLY
+ * @param defaultLaunchValue SEND_ONLY
+ * @param flags SEND_ONLY
+ */
+CUresult cuGraphConditionalHandleCreate(CUgraphConditionalHandle *pHandle_out,
+                                        CUgraph hGraph, CUcontext ctx,
+                                        unsigned int defaultLaunchValue,
+                                        unsigned int flags);
 /**
  * @param hNode SEND_ONLY
  */
@@ -2656,14 +3099,15 @@ CUresult cuGraphExecGetFlags(CUgraphExec hGraphExec, cuuint64_t *flags);
  * @guard CUDA_VERSION >= 12020
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers act on a rejected node update
  */
-CUresult cuGraphNodeSetParams(CUgraphNode hNode,
-                              CUgraphNodeParams *nodeParams);
+CUresult cuGraphNodeSetParams(CUgraphNode hNode, CUgraphNodeParams *nodeParams);
 /**
  * @guard CUDA_VERSION >= 12020
  * @param hGraphExec SEND_ONLY
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
                                   CUgraphNodeParams *nodeParams);
@@ -2678,11 +3122,13 @@ CUresult
 cuGraphExecKernelNodeSetParams_v2(CUgraphExec hGraphExec, CUgraphNode hNode,
                                   const CUDA_KERNEL_NODE_PARAMS *nodeParams);
 /**
+ * @disabled server
  * @param hGraphExec SEND_ONLY
  * @param hNode SEND_ONLY
  * @param copyParams SEND_ONLY DEREF
  * @param ctx SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec,
                                         CUgraphNode hNode,
@@ -2694,16 +3140,18 @@ CUresult cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec,
  * @param memsetParams SEND_ONLY DEREF
  * @param ctx SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult
 cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
                                const CUDA_MEMSET_NODE_PARAMS *memsetParams,
                                CUcontext ctx);
 /**
- * @disabled - manual host callback trampoline (see cuGraphAddHostNode)
+ * @disabled server - manual host callback trampoline (see cuGraphAddHostNode)
  * @param hGraphExec SEND_ONLY
  * @param hNode SEND_ONLY
  * @param nodeParams SEND_ONLY DEREF
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecHostNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
                                       const CUDA_HOST_NODE_PARAMS *nodeParams);
@@ -2712,6 +3160,7 @@ CUresult cuGraphExecHostNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
  * @param hNode SEND_ONLY
  * @param childGraph SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec,
                                             CUgraphNode hNode,
@@ -2721,6 +3170,7 @@ CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec,
  * @param hNode SEND_ONLY
  * @param event SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec hGraphExec,
                                             CUgraphNode hNode, CUevent event);
@@ -2729,6 +3179,7 @@ CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec hGraphExec,
  * @param hNode SEND_ONLY
  * @param event SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec,
                                           CUgraphNode hNode, CUevent event);
@@ -2739,6 +3190,7 @@ CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec,
  * @deeparray nodeParams extSemArray numExtSems
  * @deeparray nodeParams paramsArray numExtSems
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecExternalSemaphoresSignalNodeSetParams(
     CUgraphExec hGraphExec, CUgraphNode hNode,
@@ -2750,6 +3202,7 @@ CUresult cuGraphExecExternalSemaphoresSignalNodeSetParams(
  * @deeparray nodeParams extSemArray numExtSems
  * @deeparray nodeParams paramsArray numExtSems
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphExecExternalSemaphoresWaitNodeSetParams(
     CUgraphExec hGraphExec, CUgraphNode hNode,
@@ -2759,6 +3212,7 @@ CUresult cuGraphExecExternalSemaphoresWaitNodeSetParams(
  * @param hNode SEND_ONLY
  * @param isEnabled SEND_ONLY
  * @graphexecnode hGraphExec hNode
+ * @blocking - callers fall back to re-instantiating when an in-place update is rejected
  */
 CUresult cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode,
                                unsigned int isEnabled);
@@ -2776,17 +3230,28 @@ CUresult cuGraphNodeGetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode,
  */
 CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream);
 /**
- * @async
  * @param hGraphExec SEND_ONLY
  * @param hStream SEND_ONLY
  * @disabled server
  */
-CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream);
+CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  // The graph may re-record events it does not name here, so no cached
+  // completion can be trusted past the launch.
+  lupine_event_invalidate_all_completions(&lupine_events);
+  return return_value;
+}
 /**
  * @param hGraphExec SEND_ONLY
  * @disabled server
+ * @blocking - tearing down staging can wait for running work, which a held ticket must not
  */
-CUresult cuGraphExecDestroy(CUgraphExec hGraphExec);
+CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_graph_exec_owner(hGraphExec);
+  return return_value;
+}
 /**
  * @param hGraph SEND_ONLY
  * @disabled server
@@ -2804,7 +3269,7 @@ CUresult cuGraphDestroy(CUgraph hGraph) {
 #undef cuGraphExecUpdate
 #endif
 /**
- * @graphexecupdate hGraphExec hGraph
+ * @graphexecupdate hGraphExec hGraph hErrorNode_out
  * @param hGraphExec SEND_ONLY
  * @param hGraph SEND_ONLY
  * @param hErrorNode_out RECV_ONLY NULLABLE
@@ -2814,7 +3279,7 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
                            CUgraphNode *hErrorNode_out,
                            CUgraphExecUpdateResult *updateResult_out);
 /**
- * @graphexecupdate hGraphExec hGraph
+ * @graphexecupdate hGraphExec hGraph resultInfo
  * @param hGraphExec SEND_ONLY
  * @param hGraph SEND_ONLY
  * @param resultInfo SEND_RECV
@@ -2846,6 +3311,7 @@ CUresult cuGraphKernelNodeSetAttribute(CUgraphNode hNode,
  * @param hGraph SEND_ONLY
  * @param path SEND_ONLY NULL_TERMINATED
  * @param flags SEND_ONLY
+ * @blocking - the file is written before the call returns
  */
 CUresult cuGraphDebugDotPrint(CUgraph hGraph, const char *path,
                               unsigned int flags);
@@ -2875,8 +3341,7 @@ CUresult cuGraphRetainUserObject(CUgraph graph, CUuserObject object,
 CUresult cuGraphReleaseUserObject(CUgraph graph, CUuserObject object,
                                   unsigned int count);
 /**
- * @disabled client - manual client caches occupancy per function
- * @param numBlocks SEND_RECV
+ * @param numBlocks RECV_ONLY
  * @param func SEND_ONLY
  * @param blockSize SEND_ONLY
  * @param dynamicSMemSize SEND_ONLY
@@ -2884,10 +3349,23 @@ CUresult cuGraphReleaseUserObject(CUgraph graph, CUuserObject object,
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks,
                                                      CUfunction func,
                                                      int blockSize,
-                                                     size_t dynamicSMemSize);
+                                                     size_t dynamicSMemSize) {
+  if (numBlocks == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  func = lupine_translate_private_function(func);
+  route = lupine_route_for_function(func);
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_occupancy(route, func, blockSize, dynamicSMemSize, 0,
+                                  false, numBlocks))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize, 0,
+                                  false, *numBlocks);
+  return return_value;
+}
 /**
- * @disabled client - manual client caches occupancy per function
- * @param numBlocks SEND_RECV
+ * @param numBlocks RECV_ONLY
  * @param func SEND_ONLY
  * @param blockSize SEND_ONLY
  * @param dynamicSMemSize SEND_ONLY
@@ -2895,13 +3373,26 @@ CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks,
  */
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize,
-    unsigned int flags);
+    unsigned int flags) {
+  if (numBlocks == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  func = lupine_translate_private_function(func);
+  route = lupine_route_for_function(func);
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_occupancy(route, func, blockSize, dynamicSMemSize,
+                                  flags, true, numBlocks))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize,
+                                  flags, true, *numBlocks);
+  return return_value;
+}
 /**
- * @disabled
  * @param minGridSize SEND_RECV
  * @param blockSize SEND_RECV
  * @param func SEND_ONLY
- * @param blockSizeToDynamicSMemSize SEND_ONLY
+ * @param blockSizeToDynamicSMemSize NONE
  * @param dynamicSMemSize SEND_ONLY
  * @param blockSizeLimit SEND_ONLY
  */
@@ -2909,13 +3400,19 @@ CUresult
 cuOccupancyMaxPotentialBlockSize(int *minGridSize, int *blockSize,
                                  CUfunction func,
                                  CUoccupancyB2DSize blockSizeToDynamicSMemSize,
-                                 size_t dynamicSMemSize, int blockSizeLimit);
+                                 size_t dynamicSMemSize, int blockSizeLimit) {
+  if (minGridSize == nullptr || blockSize == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (blockSizeToDynamicSMemSize != nullptr)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled
  * @param minGridSize SEND_RECV
  * @param blockSize SEND_RECV
  * @param func SEND_ONLY
- * @param blockSizeToDynamicSMemSize SEND_ONLY
+ * @param blockSizeToDynamicSMemSize NONE
  * @param dynamicSMemSize SEND_ONLY
  * @param blockSizeLimit SEND_ONLY
  * @param flags SEND_ONLY
@@ -2923,7 +3420,14 @@ cuOccupancyMaxPotentialBlockSize(int *minGridSize, int *blockSize,
 CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(
     int *minGridSize, int *blockSize, CUfunction func,
     CUoccupancyB2DSize blockSizeToDynamicSMemSize, size_t dynamicSMemSize,
-    int blockSizeLimit, unsigned int flags);
+    int blockSizeLimit, unsigned int flags) {
+  if (minGridSize == nullptr || blockSize == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (blockSizeToDynamicSMemSize != nullptr)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param dynamicSmemSize SEND_RECV
  * @param func SEND_ONLY
@@ -3167,15 +3671,15 @@ CUresult cuSurfObjectDestroy(CUsurfObject surfObject);
 CUresult cuSurfObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
                                      CUsurfObject surfObject);
 /**
- * @disabled
- * @param tensorMap SEND_RECV
+ * @routingkey DEVICEPTR globalAddress
+ * @param tensorMap RECV_ONLY
  * @param tensorDataType SEND_ONLY
  * @param tensorRank SEND_ONLY
  * @param globalAddress SEND_ONLY
- * @param globalDim SEND_RECV
- * @param globalStrides SEND_RECV
- * @param boxDim SEND_RECV
- * @param elementStrides SEND_RECV
+ * @param globalDim SEND_ONLY LENGTH:tensorRank
+ * @param globalStrides SEND_ONLY LENGTH:tensorRank-1
+ * @param boxDim SEND_ONLY LENGTH:tensorRank
+ * @param elementStrides SEND_ONLY LENGTH:tensorRank
  * @param interleave SEND_ONLY
  * @param swizzle SEND_ONLY
  * @param l2Promotion SEND_ONLY
@@ -3188,20 +3692,38 @@ CUresult cuTensorMapEncodeTiled(
     const cuuint64_t *globalStrides, const cuuint32_t *boxDim,
     const cuuint32_t *elementStrides, CUtensorMapInterleave interleave,
     CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2Promotion,
-    CUtensorMapFloatOOBfill oobFill);
+    CUtensorMapFloatOOBfill oobFill) {
+  if (tensorMap == nullptr || tensorRank == 0 || tensorRank > 5 ||
+      globalAddress == nullptr || globalDim == nullptr ||
+      globalStrides == nullptr || boxDim == nullptr ||
+      elementStrides == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  std::string key;
+  uint64_t generation = 0;
+  if (!lupine_route_is_local(route) &&
+      lupine_tensor_map_cache_lookup(
+          route, tensorDataType, tensorRank, globalAddress, globalDim,
+          globalStrides, boxDim, elementStrides, interleave, swizzle,
+          l2Promotion, oobFill, &key, &generation, tensorMap))
+    return CUDA_SUCCESS;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_tensor_map_cache_insert(std::move(key), generation, *tensorMap);
+  return return_value;
+}
 /**
- * @disabled
- * @param tensorMap SEND_RECV
+ * @routingkey DEVICEPTR globalAddress
+ * @param tensorMap RECV_ONLY
  * @param tensorDataType SEND_ONLY
  * @param tensorRank SEND_ONLY
  * @param globalAddress SEND_ONLY
- * @param globalDim SEND_RECV
- * @param globalStrides SEND_RECV
- * @param pixelBoxLowerCorner SEND_RECV
- * @param pixelBoxUpperCorner SEND_RECV
+ * @param globalDim SEND_ONLY LENGTH:tensorRank
+ * @param globalStrides SEND_ONLY LENGTH:tensorRank-1
+ * @param pixelBoxLowerCorner SEND_ONLY LENGTH:tensorRank-2
+ * @param pixelBoxUpperCorner SEND_ONLY LENGTH:tensorRank-2
  * @param channelsPerPixel SEND_ONLY
  * @param pixelsPerColumn SEND_ONLY
- * @param elementStrides SEND_RECV
+ * @param elementStrides SEND_ONLY LENGTH:tensorRank
  * @param interleave SEND_ONLY
  * @param swizzle SEND_ONLY
  * @param l2Promotion SEND_ONLY
@@ -3215,7 +3737,15 @@ CUresult cuTensorMapEncodeIm2col(
     const int *pixelBoxUpperCorner, cuuint32_t channelsPerPixel,
     cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
     CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
-    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill);
+    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill) {
+  if (tensorMap == nullptr || tensorRank < 3 || tensorRank > 5 ||
+      globalAddress == nullptr || globalDim == nullptr ||
+      globalStrides == nullptr || pixelBoxLowerCorner == nullptr ||
+      pixelBoxUpperCorner == nullptr || elementStrides == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @routingkey DEVICEPTR globalAddress
  * @param tensorMap SEND_RECV
@@ -3224,35 +3754,83 @@ CUresult cuTensorMapEncodeIm2col(
  */
 CUresult cuTensorMapReplaceAddress(CUtensorMap *tensorMap, void *globalAddress);
 /**
- * @disabled client - manual client handles cross-route peer devices
+ * @routingkey DEFAULT
  * @param canAccessPeer SEND_RECV
  * @param dev SEND_ONLY
  * @param peerDev SEND_ONLY
  */
 CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev,
-                               CUdevice peerDev);
+                               CUdevice peerDev) {
+  if (canAccessPeer == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_route peer_route = lupine_route_for_device(&peerDev);
+  route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
+      peer_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (!lupine_routes_share_server(route, peer_route)) {
+    *canAccessPeer = 0;
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client validates the peer context route
+ * @routingkey CURRENT_CONTEXT
  * @param peerContext SEND_ONLY
  * @param Flags SEND_ONLY
+ * @blocking - the handwritten client returns the server's status
  */
-CUresult cuCtxEnablePeerAccess(CUcontext peerContext, unsigned int Flags);
+CUresult cuCtxEnablePeerAccess(CUcontext peerContext, unsigned int Flags) {
+  if (lupine_route_identity(route) !=
+      lupine_route_identity(lupine_route_for_context(peerContext)))
+    return CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client validates the peer context route
+ * @routingkey CURRENT_CONTEXT
  * @param peerContext SEND_ONLY
+ * @blocking - the handwritten client returns the server's status
  */
-CUresult cuCtxDisablePeerAccess(CUcontext peerContext);
+CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
+  if (lupine_route_identity(route) !=
+      lupine_route_identity(lupine_route_for_context(peerContext)))
+    return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
- * @disabled client - manual client translates both devices to one backend
+ * @routingkey DEFAULT
  * @param value SEND_RECV
  * @param attrib SEND_ONLY
  * @param srcDevice SEND_ONLY
  * @param dstDevice SEND_ONLY
  */
 CUresult cuDeviceGetP2PAttribute(int *value, CUdevice_P2PAttribute attrib,
-                                 CUdevice srcDevice, CUdevice dstDevice);
+                                 CUdevice srcDevice, CUdevice dstDevice) {
+  if (value == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (srcDevice == dstDevice)
+    return CUDA_ERROR_INVALID_DEVICE;
+  lupine_route dst_route = lupine_route_for_device(&dstDevice);
+  route = lupine_route_for_device(&srcDevice);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
+      dst_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (route.kind == LUPINE_ROUTE_INVALID ||
+      dst_route.kind == LUPINE_ROUTE_INVALID)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (!lupine_routes_share_server(route, dst_route)) {
+    *value = 0;
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param resource SEND_ONLY
+ * @blocking - tearing it down can wait for the GPU, which a held ticket must not
  */
 CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource);
 /**
@@ -3290,6 +3868,7 @@ CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
  * @param count SEND_ONLY
  * @param resources SEND_ONLY LENGTH:count
  * @param hStream SEND_ONLY
+ * @blocking - graphics access is ordered by the call returning
  */
 CUresult cuGraphicsMapResources(unsigned int count,
                                 CUgraphicsResource *resources,
@@ -3298,6 +3877,7 @@ CUresult cuGraphicsMapResources(unsigned int count,
  * @param count SEND_ONLY
  * @param resources SEND_ONLY LENGTH:count
  * @param hStream SEND_ONLY
+ * @blocking - graphics access is ordered by the call returning
  */
 CUresult cuGraphicsUnmapResources(unsigned int count,
                                   CUgraphicsResource *resources,
@@ -3326,12 +3906,7 @@ CUresult cuLogsCurrent(CUlogIterator *iterator_out, unsigned int flags);
  * @param flags SEND_ONLY
  */
 CUresult cuLogsDumpToFile(CUlogIterator *iterator, const char *pathToFile,
-                          unsigned int flags) {
-  if (pathToFile == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  CUresult return_value = LUPINE_GENERATED_CALL();
-  return return_value;
-}
+                          unsigned int flags);
 /**
  * @guard CUDA_VERSION >= 12090
  * @param iterator SEND_RECV NULLABLE
@@ -3341,11 +3916,9 @@ CUresult cuLogsDumpToFile(CUlogIterator *iterator, const char *pathToFile,
  */
 CUresult cuLogsDumpToMemory(CUlogIterator *iterator, char *buffer, size_t *size,
                             unsigned int flags) {
-  if (size == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  size_t buffer_capacity = *size;
+  size_t buffer_capacity = size != nullptr ? *size : 0;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && buffer != nullptr &&
+  if (return_value == CUDA_SUCCESS && buffer != nullptr && size != nullptr &&
       buffer_capacity > *size)
     buffer[*size] = '\0';
   return return_value;
@@ -3378,8 +3951,6 @@ void cuPrivateGetModuleNode();
 void lupineFunctionParamLayoutSnapshot();
 /** @disabled */
 void lupineFunctionAttributeSnapshot();
-/** @disabled */
-void cuGraphConditionalHandleCreate();
 /** @disabled handle_cuGraphAddNode */
 void cuGraphAddNode_v2();
 /** @disabled */
@@ -3387,17 +3958,15 @@ void lupineStreamPoolInit();
 /** @disabled */
 void lupineEventCreateBatch();
 /** @disabled */
+void lupineEventNotify();
+/** @disabled */
 void lupineLibraryLoadBatch();
 /** @disabled */
 void cuStreamBeginCaptureToGraph();
-/** @disabled handle_cuStreamUpdateCaptureDependencies */
-void cuStreamUpdateCaptureDependencies_v2();
 /** @disabled handle_cuStreamGetCaptureInfo */
 void cuStreamGetCaptureInfo_v3();
 /** @disabled */
 void lupineManagedHostFlush();
-/** @disabled */
-void lupineMemcpyDtoHAsyncPinned();
 /** @disabled */
 void lupineDeviceSnapshot();
 /** @disabled */
@@ -3408,4 +3977,6 @@ void lupineMemcpyHtoDBulk();
 void lupineBulkRead();
 /** @disabled */
 void lupineMemcpyDtoHBulk();
+/** @disabled */
+void lupineDtohPush();
 #endif

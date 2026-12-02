@@ -1,9 +1,9 @@
 """PyTorch adapter for LUPINE-backed CUDA devices.
 
 ``lupine.connect(...)`` points the process at one or more LUPINE GPU
-servers and preloads the server-selected client (the CUDA driver API and
-NVML) so ordinary CUDA consumers — PyTorch included — transparently run on
-the remote GPUs:
+servers and preloads the native client the wheel carries (the CUDA driver
+API and NVML) so ordinary CUDA consumers — PyTorch included — transparently
+run on the remote GPUs:
 
 .. code-block:: python
 
@@ -18,8 +18,7 @@ the remote GPUs:
 The adapter returns ordinary ``torch.device("cuda:N")`` objects; PyTorch
 keeps its built-in CUDA dispatch path, and its own CUDA runtime and
 libraries run against the LUPINE driver shim underneath it. No NVIDIA driver
-is required on the client: the wheel is pure Python and the bound server
-supplies its compatible client.
+is required on the client.
 """
 
 from __future__ import annotations
@@ -29,18 +28,13 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
-
-from . import _bundles
+from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_PORT = 14833
 
 
 class LupineError(RuntimeError):
     """Raised when the LUPINE adapter cannot select a usable device."""
-
-
-class LupineAuthenticationError(LupineError):
-    """Raised when Lupine Cloud needs a user credential."""
 
 
 def _torch() -> Any:
@@ -52,34 +46,50 @@ def _torch() -> Any:
 
 
 def _normalize_server(host: str, port: int | None = None) -> str:
-    from urllib.parse import urlsplit, urlunsplit
-
     host = str(host).strip()
     if not host:
         raise LupineError("host must not be empty")
     if host.startswith(("http://", "https://")):
-        parsed = urlsplit(host)
-        if not parsed.netloc:
+        try:
+            parsed = urlsplit(host)
+            hostname = parsed.hostname
+            need_port = port is not None or (
+                parsed.scheme == "http" and parsed.port is None
+            )
+        except ValueError as exc:
+            raise LupineError("host must include a server name") from exc
+        if not hostname:
             raise LupineError("host must include a server name")
         netloc = parsed.netloc
-        if port is not None or (parsed.scheme == "http" and parsed.port is None):
+        if need_port:
             endpoint_port = int(port) if port is not None else DEFAULT_PORT
-            hostname = parsed.hostname or ""
             if ":" in hostname and not hostname.startswith("["):
                 hostname = f"[{hostname}]"
-            netloc = f"{hostname}:{endpoint_port}"
+            userinfo, sep, _ = netloc.rpartition("@")
+            netloc = f"{userinfo}{sep}{hostname}:{endpoint_port}"
         return urlunsplit(
             (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
         )
     if not host.startswith("[") and host.count(":") > 1:
         host = f"[{host}]"
-    has_port = "]:" in host if host.startswith("[") else host.count(":") == 1
+    has_port = "]:" in host if host.startswith("[") else ":" in host
+    if has_port:
+        server, port_str = host.rsplit(":", 1)
+    else:
+        server, port_str = host, ""
+    if host.startswith("["):
+        if not server.endswith("]") or not server[1:-1].strip():
+            raise LupineError("host must include a server name")
+    elif not server:
+        raise LupineError("host must include a server name")
     if port is not None:
         # An explicit port replaces the one in the host, as it does for URLs.
-        return f"{host.rsplit(':', 1)[0] if has_port else host}:{int(port)}"
+        return f"{server}:{int(port)}"
     if has_port:
+        if not port_str:
+            raise LupineError("host port must not be empty")
         return host
-    return f"{host}:{DEFAULT_PORT}"
+    return f"{server}:{DEFAULT_PORT}"
 
 
 def _normalize_hosts(
@@ -92,7 +102,9 @@ def _normalize_hosts(
 
 def _servers_from_env() -> tuple[str, ...]:
     value = os.environ.get("LUPINE_SERVER", "")
-    return tuple(server.strip() for server in value.split(",") if server.strip())
+    if not value:
+        return ()
+    return tuple(s for server in value.split(",") if (s := server.strip()))
 
 
 @dataclass
@@ -172,7 +184,9 @@ class Session:
         count = self._device_count() if self.servers else 0
         if index >= count or index < -count:
             hint = ""
-            if count == 0 and _bundles.native_arm64_windows():
+            from . import _native
+
+            if count == 0 and _native.native_arm64_windows():
                 hint = (
                     "; this is a native arm64 Python on Windows on ARM, which has "
                     "no CUDA runtime: run an x64 Python (under the OS's x64 "
@@ -221,40 +235,6 @@ def connect(
     return session
 
 
-def cloud(
-    *,
-    api_url: str | None = None,
-    token: str | None = None,
-    gpu_type: str | None = None,
-    gpu_count: int | None = None,
-    region: str | None = None,
-) -> Any:
-    """Acquire and activate an authenticated Lupine Cloud GPU.
-
-    ``token`` defaults to ``LUPINE_API_TOKEN`` and then to the credential
-    stored by ``lupine login``. The lease is released when its context exits
-    or, when called without a context manager, at process shutdown.
-    """
-
-    from ._cloud import connect as connect_cloud
-
-    return connect_cloud(
-        api_url=api_url,
-        token=token,
-        gpu_type=gpu_type,
-        gpu_count=gpu_count,
-        region=region,
-    )
-
-
-def login(**kwargs: Any) -> Any:
-    """Authenticate in a browser and store a Lupine Cloud credential."""
-
-    from ._login import login as browser_login
-
-    return browser_login(**kwargs)
-
-
 def devices() -> list[Any]:
     """Return devices in PyTorch's current LUPINE-backed CUDA topology."""
 
@@ -276,7 +256,7 @@ def is_configured() -> bool:
 
 
 def load_native(*, missing_ok: bool = True) -> dict[str, str]:
-    """Load the server-selected native shims; see :mod:`lupine._native`."""
+    """Load the native shims; see :mod:`lupine._native`."""
 
     from . import _native
 
@@ -284,7 +264,7 @@ def load_native(*, missing_ok: bool = True) -> dict[str, str]:
 
 
 def libdir() -> Any:
-    """Directory holding the selected native shims, if any."""
+    """Directory holding the native shims."""
 
     from . import _native
 
@@ -293,15 +273,12 @@ def libdir() -> Any:
 
 __all__ = [
     "DEFAULT_PORT",
-    "LupineAuthenticationError",
     "LupineError",
     "Session",
-    "cloud",
     "connect",
     "devices",
     "is_configured",
     "libdir",
     "load_native",
-    "login",
     "servers",
 ]

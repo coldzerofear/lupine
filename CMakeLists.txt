@@ -20,8 +20,6 @@ set(LUPINE_CUDA_VERSION_OVERRIDE "" CACHE STRING
     "CUDA version reported by an SDK-free server build")
 set(LUPINE_PRECOMPILED_OPS "" CACHE PATH
     "Optional directory containing precompiled device operations")
-set(LUPINE_CLIENT_BUNDLE_INPUT "" CACHE PATH
-    "Directory containing staged native clients to embed in the server")
 
 # Sanitizers are applied only to the CPU-only *_test executables. Set to a
 # -fsanitize value such as "address,undefined" or "thread"; empty disables.
@@ -338,7 +336,6 @@ add_library(lupine_rpc_core STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/h2.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_stdout.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/client_bundle.cpp
 )
 lupine_internal_target(lupine_rpc_core)
 target_include_directories(lupine_rpc_core
@@ -366,19 +363,13 @@ add_library(lupine_client_transport STATIC
 lupine_internal_target(lupine_client_transport)
 target_include_directories(lupine_client_transport PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core)
+target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
+    ${CMAKE_DL_LIBS})
 
 add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp)
 lupine_internal_target(lupine_ipc)
 target_include_directories(lupine_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_ipc PUBLIC Threads::Threads)
-
-add_library(lupine_server_core STATIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/rpc_server.cpp)
-lupine_internal_target(lupine_server_core)
-target_include_directories(lupine_server_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(lupine_server_core PUBLIC lupine_rpc_core)
 
 if(LUPINE_BUILD_CUDA)
     add_library(lupine_cuda_checkpoint STATIC
@@ -388,9 +379,7 @@ if(LUPINE_BUILD_CUDA)
     target_include_directories(lupine_cuda_checkpoint PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(lupine_cuda_checkpoint PUBLIC Threads::Threads)
-endif()
 
-if(LUPINE_BUILD_CUDA)
     add_library(lupine_cuda_client SHARED
         ${CMAKE_CURRENT_SOURCE_DIR}/cache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/cuda_client.cpp
@@ -444,9 +433,7 @@ if(LUPINE_BUILD_CUDA)
                 SOVERSION 1)
         endif()
     endif()
-endif()
 
-if(LUPINE_BUILD_CUDA)
     # nccl.h and nvshmem_host.h include NVIDIA's cuda_runtime.h.
     add_library(lupine_cuda_runtime_headers INTERFACE)
     target_include_directories(lupine_cuda_runtime_headers INTERFACE
@@ -654,7 +641,7 @@ if(LUPINE_BUILD_SERVER)
                 -Wno-deprecated-declarations)
         endif()
         target_link_libraries(lupine_cuda_server PRIVATE
-            lupine_server_core lupine_cuda_checkpoint lupine_ipc
+            lupine_rpc_core lupine_cuda_checkpoint lupine_ipc
             lupine_cuda_smemcpy_module CUDA::cuda_driver)
 
         if(LUPINE_BUILD_NCCL)
@@ -665,7 +652,7 @@ if(LUPINE_BUILD_SERVER)
             target_include_directories(lupine_nccl_server PRIVATE
                 ${CUDAToolkit_INCLUDE_DIRS} ${LUPINE_NCCL_INCLUDE_DIR})
             target_link_libraries(lupine_nccl_server PRIVATE
-                lupine_server_core ${CMAKE_DL_LIBS})
+                lupine_rpc_core ${CMAKE_DL_LIBS})
         endif()
 
     endif()
@@ -677,7 +664,7 @@ if(LUPINE_BUILD_SERVER)
         lupine_internal_target(lupine_nvml_server)
         target_include_directories(lupine_nvml_server PRIVATE
             ${CUDAToolkit_INCLUDE_DIRS})
-        target_link_libraries(lupine_nvml_server PRIVATE lupine_server_core)
+        target_link_libraries(lupine_nvml_server PRIVATE lupine_rpc_core)
     endif()
 
     if(LUPINE_BUILD_HIP)
@@ -688,7 +675,7 @@ if(LUPINE_BUILD_SERVER)
             ${LUPINE_HIP_INCLUDE_DIR})
         target_compile_definitions(lupine_hip_server PRIVATE
             __HIP_PLATFORM_AMD__)
-        target_link_libraries(lupine_hip_server PRIVATE lupine_server_core)
+        target_link_libraries(lupine_hip_server PRIVATE lupine_rpc_core)
     endif()
 
     add_library(lupine_server_runtime OBJECT
@@ -707,85 +694,7 @@ if(LUPINE_BUILD_SERVER)
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen
         ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(lupine_server_runtime PRIVATE
-        lupine_server_core lupine_ipc ${CMAKE_DL_LIBS})
-    if(LUPINE_CLIENT_BUNDLE_INPUT)
-        if(NOT IS_DIRECTORY "${LUPINE_CLIENT_BUNDLE_INPUT}")
-            message(FATAL_ERROR
-                "LUPINE_CLIENT_BUNDLE_INPUT is not a directory: ${LUPINE_CLIENT_BUNDLE_INPUT}")
-        endif()
-        find_program(UV_EXECUTABLE uv REQUIRED)
-        set(LUPINE_CLIENT_BUNDLE_GENERATED_DIR
-            ${CMAKE_CURRENT_BINARY_DIR}/client-bundles)
-
-        # A bundle carries the driver, NVML and, where the platform builds
-        # them, the NCCL and nvSHMEM shims, which cannot work through the
-        # driver by itself. The NCCL and nvSHMEM majors move independently of
-        # the toolkit's, so their names come from the directory; only the two
-        # every client must have are required.
-        function(lupine_embed_client_bundle tag platforms)
-            set(input_dir
-                ${LUPINE_CLIENT_BUNDLE_INPUT}/lupine-client-${tag})
-            file(GLOB staged RELATIVE ${input_dir}
-                ${input_dir}/libcuda.so.* ${input_dir}/libnvidia-ml.so.*
-                ${input_dir}/libnccl.so.* ${input_dir}/libnvshmem_host.so.*
-                ${input_dir}/libcuda.dylib ${input_dir}/libnvidia-ml.dylib
-                ${input_dir}/nvcuda.dll ${input_dir}/nvml.dll)
-            list(SORT staged)
-            set(files ${staged})
-            foreach(required IN LISTS ARGN)
-                if(NOT required IN_LIST files)
-                    message(FATAL_ERROR
-                        "${tag} client bundle is missing ${required} in ${input_dir}")
-                endif()
-            endforeach()
-            set(output_dir ${LUPINE_CLIENT_BUNDLE_GENERATED_DIR}/${tag})
-            set(archive ${output_dir}/client.zip)
-            set(source ${LUPINE_CLIENT_BUNDLE_GENERATED_DIR}/${tag}.cpp)
-            string(REPLACE "-" "_" symbol ${tag})
-            set(inputs)
-            foreach(file IN LISTS files)
-                list(APPEND inputs ${input_dir}/${file})
-            endforeach()
-            add_custom_command(
-                OUTPUT ${source}
-                BYPRODUCTS ${archive}
-                COMMAND ${UV_EXECUTABLE} run --script
-                        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_codegen.py
-                        ${input_dir} ${archive} "${platforms}"
-                        lupine_embedded_client_bundle_${symbol} ${source} ${files}
-                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_codegen.py
-                        ${inputs}
-                COMMENT "Embedding ${tag} client bundle"
-                VERBATIM)
-            target_sources(lupine_server_runtime PRIVATE ${source})
-        endfunction()
-
-        lupine_embed_client_bundle(linux-x86_64 "linux/amd64"
-            libcuda.so.1 libnvidia-ml.so.1)
-        lupine_embed_client_bundle(linux-aarch64 "linux/arm64"
-            libcuda.so.1 libnvidia-ml.so.1)
-        # Serve the ARM64 driver built at this server revision. CUDA runtimes
-        # belong to the application and must never enter the driver bundle.
-        if(EXISTS ${LUPINE_CLIENT_BUNDLE_INPUT}/lupine-client-macosx-arm64/libcuda.dylib)
-            lupine_embed_client_bundle(macosx-universal2 "macos/amd64"
-                libcuda.dylib libnvidia-ml.dylib)
-            lupine_embed_client_bundle(macosx-arm64 "macos/arm64"
-                libcuda.dylib libnvidia-ml.dylib)
-            target_compile_definitions(lupine_server_runtime PRIVATE
-                LUPINE_EMBED_MACOS_ARM64_CLIENT)
-        else()
-            lupine_embed_client_bundle(macosx-universal2 "macos/amd64;macos/arm64"
-                libcuda.dylib libnvidia-ml.dylib)
-        endif()
-        lupine_embed_client_bundle(win-amd64 "windows/amd64"
-            nvcuda.dll nvml.dll)
-        lupine_embed_client_bundle(win-arm64 "windows/arm64"
-            nvcuda.dll nvml.dll)
-        target_compile_definitions(lupine_server_runtime PRIVATE
-            LUPINE_EMBED_CLIENT_BUNDLES)
-        message(STATUS
-            "Embedding server client bundles from: ${LUPINE_CLIENT_BUNDLE_INPUT}")
-    endif()
+        lupine_rpc_core lupine_ipc ${CMAKE_DL_LIBS})
     if(LUPINE_BUILD_CUDA)
         target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_CUDA_BACKEND
@@ -850,6 +759,14 @@ if(BUILD_TESTING)
     add_test(NAME late_trace_test COMMAND late_trace_test
         ${CMAKE_CURRENT_BINARY_DIR}/late-trace.log)
 
+    if(LUPINE_BUILD_CUDA)
+        add_executable(managed_advice_test managed_advice_test.cpp)
+        target_include_directories(managed_advice_test PRIVATE
+            ${CUDAToolkit_INCLUDE_DIRS})
+        lupine_apply_sanitizer(managed_advice_test)
+        add_test(NAME managed_advice_test COMMAND managed_advice_test)
+    endif()
+
     add_executable(fatbin_filter_test fatbin_filter_test.cpp)
     lupine_apply_sanitizer(fatbin_filter_test)
     add_test(NAME fatbin_filter_test COMMAND fatbin_filter_test)
@@ -866,7 +783,16 @@ if(BUILD_TESTING)
 
     add_executable(transport_test
         ${CMAKE_CURRENT_SOURCE_DIR}/transport_test.cpp)
-    target_link_libraries(transport_test PRIVATE lupine_rpc_core)
+    target_link_libraries(transport_test PRIVATE lupine_client_transport)
+    if(NOT WIN32)
+        add_library(transport_test_connection MODULE
+            ${CMAKE_CURRENT_SOURCE_DIR}/transport_test_connection.cpp)
+        target_include_directories(transport_test_connection PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        add_dependencies(transport_test transport_test_connection)
+        target_compile_definitions(transport_test PRIVATE
+            LUPINE_TEST_CONNECTION_LIBRARY="$<TARGET_FILE:transport_test_connection>")
+    endif()
     lupine_apply_sanitizer(transport_test)
     add_test(NAME transport_test COMMAND transport_test)
 
@@ -890,6 +816,15 @@ if(BUILD_TESTING)
     add_test(NAME checkpoint_test COMMAND checkpoint_test)
     lupine_scaled_timeout(ckpt_timeout 10)
     set_tests_properties(checkpoint_test PROPERTIES TIMEOUT ${ckpt_timeout})
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LUPINE_BUILD_CUDA AND LUPINE_BUILD_NVML)
+        add_executable(monitor_server_test monitor_server_test.cpp nvml_runtime.cpp)
+        target_compile_definitions(monitor_server_test PRIVATE LUPINE_MONITORING_ENABLED)
+        target_include_directories(monitor_server_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(monitor_server_test PRIVATE lupine_rpc_core ${CMAKE_DL_LIBS})
+        lupine_apply_sanitizer(monitor_server_test)
+        add_test(NAME monitor_server_test COMMAND monitor_server_test)
+    endif()
 
     add_executable(h2_test
         ${CMAKE_CURRENT_SOURCE_DIR}/h2_test.cpp
@@ -995,6 +930,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             $<TARGET_FILE:lupine_server>)
         set_tests_properties(server_library_test PROPERTIES
             TIMEOUT 10 SKIP_RETURN_CODE 77)
+    endif()
+
+    if(TARGET lupine_cuda_client)
+        add_test(NAME self_local_libcuda_test COMMAND python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_self_local_libcuda.py
+            $<TARGET_FILE:lupine_cuda_client>)
+        set_tests_properties(self_local_libcuda_test PROPERTIES
+            TIMEOUT 10)
     endif()
 
     if(TARGET lupine_driver_server AND LUPINE_BUILD_CUDA)

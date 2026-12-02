@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
       - uses: astral-sh/setup-uv@v5
       - name: Install build dependencies
         run: brew install libnghttp2 ninja
@@ -62,12 +63,13 @@ jobs:
     if: inputs.include_runtime
     name: Prepare ARM64 CUDA runtime
     needs: macos-driver
-    runs-on: ubuntu-24.04
+    runs-on: lupine
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
       - uses: astral-sh/setup-uv@v5
       - name: Install ARM64 Linux ABI inputs
         run: |
@@ -166,7 +168,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: lupine
             tag: linux-x86_64
             manylinux_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:531d7aa844bbb0c131d4ab011d3db741c4abc8d498cd5ccc86121046f62303b4
           - runner: ubuntu-24.04-arm
@@ -185,6 +187,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
 
       - name: Download bootstrapped ARM64 macOS driver
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
@@ -302,7 +305,7 @@ jobs:
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-abi.dylib
           clang -dynamiclib -arch arm64 python/tests/fixtures/native_abi.c -o build/host-abi.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_ABI_DYLIB="$PWD/build/native-abi.dylib" \
             LUPINE_TEST_NATIVE_ABI_HOST_DYLIB="$PWD/build/host-abi.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_abi.py
@@ -317,7 +320,7 @@ jobs:
             --native-library build/libscalar-provider.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-loader.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_LOOKUP_DYLIB="$PWD/build/native-loader.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_loader.py
 
@@ -331,7 +334,7 @@ jobs:
             --native-library build/libscalar-provider.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-query.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_QUERY_DYLIB="$PWD/build/native-query.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_function_pointers.py
 
@@ -343,7 +346,7 @@ jobs:
             --native-library build/libcuda.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-cuda-query.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_CUDA_QUERY_DYLIB="$PWD/build/native-cuda-query.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_cuda_queries.py
 
@@ -370,7 +373,7 @@ jobs:
             fi
             uv run --project third_party/machso python third_party/machso/sign_bundle.py "build/native-export-fixtures/$name.dylib"
           done
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" LUPINE_TEST_NATIVE_EXPORTS="$PWD/build/native-export-fixtures" \
+          PYTHONPATH="$PWD/python" LUPINE_TEST_NATIVE_EXPORTS="$PWD/build/native-export-fixtures" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_exports.py
 
       - name: Build client (Windows)
@@ -416,7 +419,7 @@ jobs:
           esac
           ls -1 client
 
-      - name: Upload application runtime separately from server drivers
+      - name: Upload the application runtime separately from the client
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
         uses: actions/upload-artifact@v7
         with:
@@ -451,7 +454,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p client
-          # Only driver shims go into server client bundles.
+          # Each shim both thin clients carry, in both architectures.
           for path in thin/lupine-client-macosx-arm64/*.dylib; do
             lib="$(basename "$path")"
             test -f "thin/lupine-client-macosx-x86_64/$lib" || continue

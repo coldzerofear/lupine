@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from string import Template
 from types import SimpleNamespace
 import argparse
-from collections import namedtuple
 import io
 import os
 import glob
@@ -20,6 +19,7 @@ import textwrap
 import zlib
 from client_templates import collect_client_call_templates
 from emit import (
+    REQUEST_ORDER,
     Backend,
     format_call_args,
     format_function_params,
@@ -27,12 +27,12 @@ from emit import (
     write_client_wrapper,
     write_server_handler,
     unsupported,
-    write_scalar_slot,
     write_stub,
     write_profiling_aliases,
     write_versioned_struct_helper,
 )
 from ops import (
+    unanswered,
     NullableOperation,
     ArrayOperation,
     InOutCountOperation,
@@ -40,7 +40,6 @@ from ops import (
     DeepStructOperation,
     NullTerminatedOperation,
     OpaqueTypeOperation,
-    DereferenceOperation,
     ScalarOperation,
     VersionedStructOperation,
     Operation,
@@ -62,6 +61,50 @@ from ops import (
 LEGACY_ABI_FUNCTIONS = {
     "cuGraphExecUpdate",
     "cuGraphInstantiate_v2",
+    "cuMemAdvise",
+    "cuMemPrefetchAsync",
+}
+
+# Driver functions cuda.h declares that deliberately get no generated shim
+# (hand-written elsewhere or unsupported). Any other function without an
+# annotation is an error, so a new driver API cannot be silently dropped.
+UNANNOTATED_FUNCTIONS = {
+    "cuDeviceGetHostAtomicCapabilities", "cuDeviceGetNvSciSyncAttributes",
+    "cuCtxCreate_v4", "cuCtxSetFlags", "cuModuleLoadFatBinary",
+    "cuModuleGetFunctionCount", "cuModuleEnumerateFunctions",
+    "cuLibraryLoadFromFile", "cuLibraryGetKernelCount",
+    "cuLibraryEnumerateKernels", "cuKernelGetParamCount",
+    "cuDeviceRegisterAsyncNotification",
+    "cuDeviceUnregisterAsyncNotification", "cuMemHostRegister_v2",
+    "cuMemHostUnregister", "cuMemcpyAsync", "cuMemcpyBatchAsync_v2",
+    "cuMemcpy3DBatchAsync_v2", "cuMemcpyWithAttributesAsync",
+    "cuMemcpy3DWithAttributesAsync", "cuMemBatchDecompressAsync",
+    "cuMemGetDefaultMemPool", "cuMemGetMemPool", "cuMemSetMemPool",
+    "cuMulticastCreate", "cuMulticastAddDevice", "cuMulticastBindMem",
+    "cuMulticastBindMem_v2", "cuMulticastBindAddr",
+    "cuMulticastBindAddr_v2", "cuMulticastUnbind",
+    "cuMulticastGetGranularity", "cuLogicalEndpointIdReserve",
+    "cuLogicalEndpointIdRelease", "cuLogicalEndpointCreate",
+    "cuLogicalEndpointAddDevice", "cuLogicalEndpointDestroy",
+    "cuLogicalEndpointBindAddr", "cuLogicalEndpointBindMem",
+    "cuLogicalEndpointUnbind", "cuLogicalEndpointExport",
+    "cuLogicalEndpointImport", "cuLogicalEndpointGetLimits",
+    "cuLogicalEndpointQuery", "cuMemPrefetchBatchAsync",
+    "cuMemDiscardBatchAsync", "cuMemDiscardAndPrefetchBatchAsync",
+    "cuStreamBeginCaptureToCig", "cuStreamEndCaptureToCig",
+    "cuStreamGetCtx_v2", "cuStreamBeginRecaptureToGraph",
+    "cuStreamBeginCaptureToGraph", "cuStreamGetCaptureInfo_v3",
+    "cuFuncGetParamCount", "cuFuncIsLoaded", "cuFuncLoad",
+    "cuLaunchHostFunc_v2", "cuUserObjectCreate", "cuGraphAddNode_v2",
+    "cuGraphNodeGetParams", "cuTensorMapEncodeIm2colWide",
+    "cuDeviceGetP2PAtomicCapabilities", "cuGetProcAddress_v2",
+    "cuCoredumpGetAttribute", "cuCoredumpSetAttribute",
+    "cuCoredumpRegisterStartCallback", "cuCoredumpRegisterCompleteCallback",
+    "cuCoredumpDeregisterStartCallback",
+    "cuCoredumpDeregisterCompleteCallback", "cuGetExportTable",
+    "cuCheckpointProcessGetRestoreThreadId", "cuCheckpointProcessGetState",
+    "cuCheckpointProcessLock", "cuCheckpointProcessCheckpoint",
+    "cuCheckpointProcessRestore", "cuCheckpointProcessUnlock",
 }
 
 # this table is manually generated from the cuda.h headers
@@ -89,13 +132,53 @@ MANUAL_REMAPPINGS = [
     ("cuMemsetD2D32", "cuMemsetD2D32_v2"),
     ("cuIpcOpenMemHandle", "cuIpcOpenMemHandle_v2"),
     ("cuStreamBeginCapture", "cuStreamBeginCapture_v2"),
-    ("cuMemcpy_ptds", "cuMemcpy"),
-    ("cuMemcpyAsync_ptsz", "cuMemcpyAsync"),
+    ("cuStreamDestroy", "cuStreamDestroy_v2"),
+    ("cuEventDestroy", "cuEventDestroy_v2"),
+    ("cuEventElapsedTime", "cuEventElapsedTime_v2"),
+    ("cuStreamGetDevice_ptsz", "cuStreamGetDevice"),
+    ("cuMemGetAddressRange", "cuMemGetAddressRange_v2"),
+    ("cuMemGetInfo", "cuMemGetInfo_v2"),
+    ("cuLinkCreate", "cuLinkCreate_v2"),
+    ("cuLinkAddData", "cuLinkAddData_v2"),
+    ("cuLinkAddFile", "cuLinkAddFile_v2"),
+    ("cuLaunchCooperativeKernel_ptsz", "cuLaunchCooperativeKernel"),
+    ("cuGraphKernelNodeGetParams", "cuGraphKernelNodeGetParams_v2"),
+    ("cuGraphKernelNodeSetParams", "cuGraphKernelNodeSetParams_v2"),
+    ("cuGraphAddKernelNode", "cuGraphAddKernelNode_v2"),
+    ("cuGraphExecKernelNodeSetParams", "cuGraphExecKernelNodeSetParams_v2"),
+    ("cuStreamWaitValue32", "cuStreamWaitValue32_v2"),
+    ("cuStreamWaitValue64", "cuStreamWaitValue64_v2"),
+    ("cuStreamWriteValue32", "cuStreamWriteValue32_v2"),
+    ("cuStreamWriteValue64", "cuStreamWriteValue64_v2"),
+    ("cuStreamBatchMemOp", "cuStreamBatchMemOp_v2"),
+    ("cuArrayCreate", "cuArrayCreate_v2"),
+    ("cuArray3DCreate", "cuArray3DCreate_v2"),
+    ("cuArray3DGetDescriptor", "cuArray3DGetDescriptor_v2"),
+    ("cuMemAllocHost", "cuMemAllocHost_v2"),
+    ("cuMemHostGetDevicePointer", "cuMemHostGetDevicePointer_v2"),
+    ("cuMemFree", "cuMemFree_v2"),
+    ("cuMemcpyDtoA", "cuMemcpyDtoA_v2"),
+    ("cuMemcpyAtoD", "cuMemcpyAtoD_v2"),
+    ("cuMemcpyAtoA", "cuMemcpyAtoA_v2"),
+    ("cuMemcpyHtoA", "cuMemcpyHtoA_v2"),
+    ("cuMemcpyHtoA_v2_ptds", "cuMemcpyHtoA_v2"),
+    ("cuMemcpyHtoAAsync", "cuMemcpyHtoAAsync_v2"),
+    ("cuMemcpyHtoAAsync_v2_ptsz", "cuMemcpyHtoAAsync_v2"),
+    ("cuMemcpyAtoH", "cuMemcpyAtoH_v2"),
+    ("cuMemcpyAtoH_v2_ptds", "cuMemcpyAtoH_v2"),
+    ("cuMemcpyAtoHAsync", "cuMemcpyAtoHAsync_v2"),
+    ("cuMemcpyAtoHAsync_v2_ptsz", "cuMemcpyAtoHAsync_v2"),
+    ("cuMemcpy2D", "cuMemcpy2D_v2"),
+    ("cuMemcpy2DUnaligned", "cuMemcpy2DUnaligned_v2"),
+    ("cuMemcpy2DAsync", "cuMemcpy2DAsync_v2"),
+    ("cuMemcpy2DAsync_ptsz", "cuMemcpy2DAsync_v2"),
+    ("cuMemcpy3D", "cuMemcpy3D_v2"),
+    ("cuMemcpy3DAsync", "cuMemcpy3DAsync_v2"),
+    ("cuMemcpy3DAsync_ptsz", "cuMemcpy3DAsync_v2"),
     ("cuMemcpyPeer_ptds", "cuMemcpyPeer"),
     ("cuMemcpyPeerAsync_ptsz", "cuMemcpyPeerAsync"),
     ("cuMemcpy3DPeer_ptds", "cuMemcpy3DPeer"),
     ("cuMemcpy3DPeerAsync_ptsz", "cuMemcpy3DPeerAsync"),
-    ("cuMemPrefetchAsync_ptsz", "cuMemPrefetchAsync"),
     ("cuMemsetD8Async_ptsz", "cuMemsetD8Async"),
     ("cuMemsetD16Async_ptsz", "cuMemsetD16Async"),
     ("cuMemsetD32Async_ptsz", "cuMemsetD32Async"),
@@ -109,7 +192,6 @@ MANUAL_REMAPPINGS = [
     ("cuStreamWaitEvent_ptsz", "cuStreamWaitEvent"),
     ("cuStreamEndCapture_ptsz", "cuStreamEndCapture"),
     ("cuStreamIsCapturing_ptsz", "cuStreamIsCapturing"),
-    ("cuStreamUpdateCaptureDependencies_ptsz", "cuStreamUpdateCaptureDependencies"),
     ("cuStreamAddCallback_ptsz", "cuStreamAddCallback"),
     ("cuStreamAttachMemAsync_ptsz", "cuStreamAttachMemAsync"),
     ("cuStreamQuery_ptsz", "cuStreamQuery"),
@@ -133,6 +215,7 @@ MANUAL_REMAPPINGS = [
     ("cuMemFreeAsync_ptsz", "cuMemFreeAsync"),
     ("cuMemAllocAsync_ptsz", "cuMemAllocAsync"),
     ("cuMemAllocFromPoolAsync_ptsz", "cuMemAllocFromPoolAsync"),
+    ("cuStreamUpdateCaptureDependencies_v2_ptsz", "cuStreamUpdateCaptureDependencies_v2"),
 ]
 
 # Versioned graph-query ABIs are also exported under their public, unversioned
@@ -149,6 +232,26 @@ FUNCTION_MAP_ALIASES = [
     (
         "cuGraphNodeGetDependentNodes",
         "cuGraphNodeGetDependentNodes_v2",
+        "CUDA_VERSION >= 12030",
+    ),
+    (
+        "cuGraphAddDependencies",
+        "cuGraphAddDependencies_v2",
+        "CUDA_VERSION >= 12030",
+    ),
+    (
+        "cuGraphRemoveDependencies",
+        "cuGraphRemoveDependencies_v2",
+        "CUDA_VERSION >= 12030",
+    ),
+    (
+        "cuStreamUpdateCaptureDependencies",
+        "cuStreamUpdateCaptureDependencies_v2",
+        "CUDA_VERSION >= 12030",
+    ),
+    (
+        "cuStreamUpdateCaptureDependencies_ptsz",
+        "cuStreamUpdateCaptureDependencies_v2",
         "CUDA_VERSION >= 12030",
     ),
 ]
@@ -195,10 +298,14 @@ NVML_RPC_FUNCTIONS = [
     "nvmlDeviceGetPcieReplayCounter",
     "nvmlDeviceGetComputeRunningProcesses",
     "nvmlDeviceGetComputeRunningProcesses_v2",
+    "nvmlDeviceGetComputeRunningProcesses_v3",
+    "nvmlDeviceGetProcessUtilization",
     "nvmlDeviceGetGraphicsRunningProcesses",
     "nvmlDeviceGetGraphicsRunningProcesses_v2",
+    "nvmlDeviceGetGraphicsRunningProcesses_v3",
     "nvmlDeviceGetMPSComputeRunningProcesses",
     "nvmlDeviceGetMPSComputeRunningProcesses_v2",
+    "nvmlDeviceGetMPSComputeRunningProcesses_v3",
     "nvmlEventSetCreate",
     "nvmlEventSetFree",
     "nvmlEventSetWait_v2",
@@ -226,7 +333,6 @@ HIP_MANUAL_REMAPPINGS = [
 
 PRIVATE_RPC_FUNCTIONS = [
     "cuGetExportTableMetadata",
-    "cuGraphConditionalHandleCreate",
     "cuPrivateGetModuleNode",
     "cuStreamBeginCaptureToGraph",
     "cuStreamGetCaptureInfo_v3",
@@ -234,13 +340,14 @@ PRIVATE_RPC_FUNCTIONS = [
     "lupineFunctionAttributeSnapshot",
     "lupineFunctionParamLayoutSnapshot",
     "lupineManagedHostFlush",
-    "lupineMemcpyDtoHAsyncPinned",
     "lupineBulkChunk",
     "lupineMemcpyHtoDBulk",
     "lupineBulkRead",
     "lupineMemcpyDtoHBulk",
+    "lupineDtohPush",
     "lupineStreamPoolInit",
     "lupineEventCreateBatch",
+    "lupineEventNotify",
     "lupineLibraryLoadBatch",
     "lupineDeviceOpen",
     "lupineDeviceClose",
@@ -249,6 +356,10 @@ PRIVATE_RPC_FUNCTIONS = [
 
 REGISTRY_CPP_TEMPLATE = Template(
     r'''#include "rpc_server.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
 
 #ifdef LUPINE_BUILD_CUDA_BACKEND
 #include <cuda.h>
@@ -289,13 +400,18 @@ $hip_guarded_declarations
 #endif
 #undef LUPINE_DECLARE_HANDLER
 
-const rpc_handler_registry &lupine_rpc_handlers() {
-#define LUPINE_REGISTER_HANDLER(operation, handler, backend)                    \
-  {operation, {handler, backend}},
+namespace {
+struct rpc_handler_entry { int op = 0; rpc_handler handler = {}; };
+constexpr size_t kHandlerTableSize = 2048;
+
+constexpr std::array<rpc_handler_entry, kHandlerTableSize>
+make_handler_table() {
+#define LUPINE_REGISTER_HANDLER(operation, handler, backend)                   \
+  {operation, {&handler, backend}},
   // clang-format treats registrations separated by preprocessor guards as a
   // single continued expression, adding another indentation level per guard.
   // clang-format off
-  static const rpc_handler_registry handlers = {
+  const rpc_handler_entry entries[] = {
 #ifdef LUPINE_BUILD_CUDA_BACKEND
       LUPINE_CUDA_RPC_HANDLERS(LUPINE_REGISTER_HANDLER)
 $cuda_guarded_handlers
@@ -312,10 +428,44 @@ $nvml_guarded_handlers
       LUPINE_HIP_RPC_HANDLERS(LUPINE_REGISTER_HANDLER)
 $hip_guarded_handlers
 #endif
+      {0, {nullptr, rpc_backend::cuda}},
   };
   // clang-format on
 #undef LUPINE_REGISTER_HANDLER
-  return handlers;
+  constexpr size_t count = (sizeof(entries) / sizeof(entries[0])) - 1;
+  static_assert(count < kHandlerTableSize / 2,
+                "RPC handler table load factor exceeded");
+  std::array<rpc_handler_entry, kHandlerTableSize> table = {};
+  for (size_t i = 0; i < count; ++i) {
+    const int op = entries[i].op;
+    if (op <= 0 || entries[i].handler.handler == nullptr)
+      throw "invalid RPC handler registration";
+    size_t s = (static_cast<uint32_t>(op) * 2654435761U) & (kHandlerTableSize - 1);
+    while (table[s].op != 0) {
+      if (table[s].op == op)
+        throw "duplicate RPC handler operation";
+      s = (s + 1) & (kHandlerTableSize - 1);
+    }
+    table[s] = entries[i];
+  }
+  return table;
+}
+
+constexpr auto kHandlerTable = make_handler_table();
+
+} // namespace
+
+const rpc_handler *lupine_rpc_handler_lookup(int op) {
+  if (op <= 0)
+    return nullptr;
+  for (size_t s = (static_cast<uint32_t>(op) * 2654435761U) &
+                  (kHandlerTableSize - 1);;
+       s = (s + 1) & (kHandlerTableSize - 1)) {
+    if (kHandlerTable[s].op == op)
+      return &kHandlerTable[s].handler;
+    if (kHandlerTable[s].op == 0)
+      return nullptr;
+  }
 }
 
 #undef LUPINE_CUDA_RPC_HANDLERS
@@ -367,6 +517,8 @@ def parse_server_binding(
             if handler is not None:
                 raise RuntimeError(f"Duplicate @disabled for {name}")
             rest = parts[2:] if parts[1:2] == ["server"] else parts[1:]
+            if rest and rest[0] == "none":
+                return None
             handler = rest[0] if rest and rest[0] != "-" else "handle_" + name
         elif parts[0] == "@guard":
             if guard is not None or len(parts) < 2:
@@ -401,25 +553,27 @@ def collect_server_bindings(path: str, backend: str) -> dict[str, ServerBinding]
 # whose file it lives in, so no API-name prefix is needed to tell them apart.
 CUDA = Backend(
     result="CUresult",
-    invalid_argument="CUDA_ERROR_INVALID_VALUE",
     device_routing_kind="DEVICE",
     # The driver shim links against libcuda, so its handlers call the entry
     # point directly instead of resolving it by name.
     symbol_lookup="",
     not_supported="CUDA_ERROR_NOT_SUPPORTED",
+    success="CUDA_SUCCESS",
+    invalid_result="CUDA_ERROR_UNKNOWN",
+    keep_async_error="lupine_keep_async_error",
 )
 
 NVML = Backend(
     result="nvmlReturn_t",
-    invalid_argument="NVML_ERROR_INVALID_ARGUMENT",
     device_routing_kind="NVML_DEVICE",
     symbol_lookup="nvml_symbol",
     lookup_on_all_connections=True,
+    success="NVML_SUCCESS",
+    invalid_result="NVML_ERROR_UNKNOWN",
 )
 
 HIP = Backend(
     result="hipError_t",
-    invalid_argument="hipErrorInvalidValue",
     device_routing_kind="HIP_DEVICE",
     symbol_lookup="hip_symbol",
     guard_null_conn=True,
@@ -431,13 +585,13 @@ HIP = Backend(
 # fire-and-forget: NCCL only queues them until ncclGroupEnd.
 NCCL = Backend(
     result="ncclResult_t",
-    invalid_argument="ncclInvalidArgument",
     device_routing_kind="DEVICE",
     symbol_lookup="nccl_symbol",
     guard_null_conn=True,
     not_supported="ncclInvalidUsage",
     async_success="ncclSuccess",
     alias_prefix="p",
+    stream_less_scoped=True,
 )
 
 ANNOTATION_FILES = {
@@ -448,14 +602,6 @@ ANNOTATION_FILES = {
 }
 
 
-SKIP_FUNCTIONS = {
-    "cuStreamUpdateCaptureDependencies_v2",
-    "cuGraphAddDependencies_v2",
-    "cuGraphRemoveDependencies_v2",
-}
-
-
-
 def annotation_param(params: list[Parameter], name: str) -> Parameter:
     try:
         return next(p for p in params if p.name == name)
@@ -463,10 +609,24 @@ def annotation_param(params: list[Parameter], name: str) -> Parameter:
         raise NotImplementedError(f"Parameter {name} not found")
 
 
-# Types whose value is an address in one server's library.
-LIBRARY_HANDLES = {
-    "ncclComm_t",
-    "ncclParamHandle_t",
+# The first by-value handle of one of these types selects the connection. A
+# library handle is created on one server and routes every later call there.
+INFERRED_ROUTING = {
+    "nvmlDevice_t": "NVML_DEVICE",
+    "CUdevice": "DEVICE",
+    "CUcontext": "CONTEXT",
+    "CUmodule": "MODULE",
+    "CUlibrary": "LIBRARY",
+    "CUfunction": "FUNCTION",
+    "CUstream": "STREAM",
+    "CUevent": "EVENT",
+    "CUmemoryPool": "MEMORY_POOL",
+    "CUgraph": "GRAPH",
+    "CUgraphNode": "GRAPH_NODE",
+    "CUgraphExec": "GRAPH_EXEC",
+    "CUdeviceptr": "DEVICEPTR",
+    "ncclComm_t": "HANDLE",
+    "ncclParamHandle_t": "HANDLE",
 }
 
 
@@ -476,37 +636,9 @@ def infer_routing_key(
     for param in params:
         if isinstance(param.type, Pointer):
             continue
-        type_name = param.type.format().replace("const ", "").strip()
-        if type_name == "nvmlDevice_t":
-            return "NVML_DEVICE", param
-        if type_name == "CUdevice":
-            return "DEVICE", param
-        if type_name == "CUcontext":
-            return "CONTEXT", param
-        if type_name == "CUmodule":
-            return "MODULE", param
-        if type_name == "CUlibrary":
-            return "LIBRARY", param
-        if type_name == "CUfunction":
-            return "FUNCTION", param
-        if type_name == "CUstream":
-            return "STREAM", param
-        if type_name == "CUevent":
-            return "EVENT", param
-        if type_name == "CUmemoryPool":
-            return "MEMORY_POOL", param
-        if type_name == "CUgraph":
-            return "GRAPH", param
-        if type_name == "CUgraphNode":
-            return "GRAPH_NODE", param
-        if type_name == "CUgraphExec":
-            return "GRAPH_EXEC", param
-        if type_name == "CUdeviceptr":
-            return "DEVICEPTR", param
-        # A library handle is created on one server and routes every later
-        # call there.
-        if type_name in LIBRARY_HANDLES:
-            return "HANDLE", param
+        kind = INFERRED_ROUTING.get(param.type.format().replace("const ", "").strip())
+        if kind is not None:
+            return kind, param
     return None, None
 
 
@@ -523,7 +655,9 @@ UNIFORM_ANNOTATIONS = {
 
 
 def parse_annotation(
-    annotation: str, params: list[Parameter]
+    annotation: str,
+    params: list[Parameter],
+    disabled_client_non_nullable: bool = False,
 ) -> FunctionAnnotationMetadata:
     operations: list[Operation] = []
     metadata = FunctionAnnotationMetadata(operations=operations)
@@ -543,14 +677,14 @@ def parse_annotation(
             scope = line.lstrip(" *").split()[1:2]
             if scope == ["client"]:
                 metadata.disabled_client = True
-                continue
             elif scope == ["server"]:
                 metadata.disabled_server = True
-                continue
             else:
                 metadata.disabled_client = True
                 metadata.disabled_server = True
-                continue
+    for line in annotation.split("\n"):
+        if "@disabled" in line:
+            continue
         if line.startswith("/**"):
             continue
         if line.startswith("*/"):
@@ -558,20 +692,26 @@ def parse_annotation(
         if line.startswith("*"):
             line = line[2:]
         if line.strip().startswith("@async"):
-            metadata.async_fire_forget = True
+            raise NotImplementedError(
+                "@async is inferred; mark a status-only call that must wait @blocking"
+            )
+        if line.strip().startswith("@blocking"):
+            metadata.blocking = True
             continue
         if line.strip().startswith("@synchronize"):
             parts = line.split()
+            if parts[1:2] == ["DEVICEPTR"]:
+                if len(parts) != 3:
+                    raise RuntimeError("@synchronize DEVICEPTR requires a parameter")
+                metadata.device_writes.append(annotation_param(params, parts[2]))
+                continue
             options = set(parts[1:])
-            unknown = options - {"DEFERRED_DTOH", "STDOUT"}
+            unknown = options - {"STDOUT"}
             if unknown:
                 raise NotImplementedError(
                     "Unknown @synchronize option(s): " + ", ".join(sorted(unknown))
                 )
-            metadata.synchronize = SynchronizeAnnotation(
-                deferred_dtoh="DEFERRED_DTOH" in options,
-                stdout="STDOUT" in options,
-            )
+            metadata.synchronize = SynchronizeAnnotation(stdout="STDOUT" in options)
             continue
         if line.strip().startswith("@guard"):
             guard = line.strip().removeprefix("@guard").strip()
@@ -582,7 +722,7 @@ def parse_annotation(
         if line.startswith("@routingkey"):
             parts = line.split()
             if len(parts) < 2:
-                continue
+                raise RuntimeError(f"@routingkey requires a kind: {line.strip()}")
             metadata.routing_kind = parts[1].upper()
             if len(parts) >= 3:
                 metadata.routing_parameter = annotation_param(params, parts[2])
@@ -609,7 +749,7 @@ def parse_annotation(
         if line.startswith("@crossservercopy"):
             parts = line.split()
             if len(parts) < 4:
-                continue
+                raise RuntimeError(f"@crossservercopy requires dst, src and bytes: {line.strip()}")
             stream_arg = next(
                 (arg for arg in parts[4:] if arg.startswith("STREAM:")), None
             )
@@ -645,27 +785,28 @@ def parse_annotation(
             continue
         if line.startswith("@graphexecupdate"):
             parts = line.split()
-            if len(parts) != 3 or metadata.graph_exec_update is not None:
+            if len(parts) != 4 or metadata.graph_exec_update is not None:
                 raise RuntimeError(
-                    "@graphexecupdate requires graph exec and graph parameters"
+                    "@graphexecupdate requires graph exec, graph and error parameters"
                 )
             metadata.graph_exec_update = GraphExecUpdateAnnotation(
                 graph_exec=annotation_param(params, parts[1]),
                 graph=annotation_param(params, parts[2]),
+                error=annotation_param(params, parts[3]),
             )
             continue
         if line.startswith("@deeparray"):
             # @deeparray <param> <array_member> <count_member>
             parts = line.split()
             if len(parts) < 4:
-                continue
+                raise RuntimeError(f"@deeparray requires param, array and count: {line.strip()}")
             deep_arrays.setdefault(parts[1], []).append((parts[2], parts[3]))
             continue
         if line.startswith("@param"):
             parts = line.split()
 
             if len(parts) < 3:
-                continue
+                raise RuntimeError(f"@param requires a parameter and a direction: {line.strip()}")
             param = annotation_param(params, parts[1])
             args = parts[3:]
             send = parts[2] == "SEND_ONLY" or parts[2] == "SEND_RECV"
@@ -682,10 +823,21 @@ def parse_annotation(
                 null_terminated = "NULL_TERMINATED" in args
                 nullable = "NULLABLE" in args
                 deref = "DEREF" in args
-                recv_on_error = "ON_ERROR" in args
+                if "ON_SUCCESS" in args and "ON_ERROR" in args:
+                    raise NotImplementedError("ON_SUCCESS and ON_ERROR are mutually exclusive")
+                recv_on = next((arg for arg in args if arg in ("ON_SUCCESS", "ON_ERROR")), None)
                 scalar_arg = next(
                     (arg for arg in args if arg.split(":")[0] == "SCALAR"), None
                 )
+                if recv_on and (
+                    deref or scalar_arg or "VERSIONED" in args or size_arg
+                    or null_terminated
+                    or not (nullable and length_arg and recv and not send)
+                ):
+                    raise NotImplementedError(
+                        "ON_SUCCESS/ON_ERROR require a RECV_ONLY NULLABLE LENGTH "
+                        "out-array without conflicting transfer modifiers"
+                    )
 
                 if "VERSIONED" in args:
                     # VERSIONED [STRINGS:<member>,...] [CLEARED:<member>,...]
@@ -718,33 +870,18 @@ def parse_annotation(
                     continue
 
                 if scalar_arg is not None:
-                    # SCALAR[:<owner>]: a pointer-mode scalar, sized by
-                    # SIZE:<expr> when the pointee is void. The owner is the
-                    # handle or descriptor whose pointer mode decides where it
-                    # lives; the call's first parameter when unnamed.
-                    if length_arg or null_terminated or nullable or deref:
+                    # SCALAR:<owner> SIZE:<expr>: the owner's residence
+                    # decides where the scalar lives.
+                    if not send or recv or ":" not in scalar_arg or not size_arg:
                         raise NotImplementedError(
-                            "SCALAR composes only with SIZE"
+                            "SCALAR is SEND_ONLY SCALAR:<owner> SIZE:<expr>"
                         )
-                    owner = (
-                        annotation_param(params, scalar_arg.split(":", 1)[1])
-                        if ":" in scalar_arg
-                        else params[0]
-                    )
-                    width = size_arg.split(":", 1)[1] if size_arg else None
-                    if width is None and param.type.ptr_to.format() in (
-                        "void",
-                        "const void",
-                    ):
-                        raise NotImplementedError("SCALAR on void needs SIZE")
                     operations.append(
                         ScalarOperation(
-                            send=send,
-                            recv=recv,
                             parameter=param,
                             ptr=param.type,
-                            mode=owner,
-                            width=width,
+                            mode=annotation_param(params, scalar_arg.split(":", 1)[1]),
+                            width=size_arg.split(":", 1)[1],
                         )
                     )
                     continue
@@ -759,25 +896,30 @@ def parse_annotation(
                     raise NotImplementedError(
                         "Only one of LENGTH, SIZE, NULL_TERMINATED, or NULLABLE can be specified (except NULLABLE LENGTH)"
                     )
-                if recv_on_error and not (
-                    nullable and length_arg and recv and not send
-                ):
-                    raise NotImplementedError(
-                        "ON_ERROR requires a RECV_ONLY NULLABLE LENGTH out-array"
-                    )
 
+                deref_nullable = not (
+                    (metadata.disabled_client and disabled_client_non_nullable)
+                    or metadata.disabled_server
+                )
                 if deref:
                     operations.append(
-                        DereferenceOperation(
+                        NullableOperation(
                             send=send,
                             recv=recv,
                             parameter=param,
-                            type_=param.type,
+                            ptr=param.type,
+                            nullable=deref_nullable,
                         )
                     )
                 elif length_arg:
                     # if it has a length, it's an array operation with variable length
-                    length_name = length_arg.split(":", 1)[1]
+                    length_spec = length_arg.split(":", 1)[1]
+                    if "-" in length_spec:
+                        length_name, offset_str = length_spec.split("-", 1)
+                        length_offset = -int(offset_str)
+                    else:
+                        length_name = length_spec
+                        length_offset = 0
                     length_param = next(
                         (p for p in params if p.name == length_name), None
                     )
@@ -800,6 +942,7 @@ def parse_annotation(
                                 ptr=param.type,
                                 length=length_param,
                                 nullable=True,
+                                length_offset=length_offset,
                             )
                         )
                     elif nullable:
@@ -815,7 +958,7 @@ def parse_annotation(
                                 parameter=param,
                                 ptr=param.type,
                                 count=length_param,
-                                recv_on_error=recv_on_error,
+                                recv_on=recv_on,
                             )
                         )
                     else:
@@ -826,6 +969,8 @@ def parse_annotation(
                                 parameter=param,
                                 ptr=param.type,
                                 length=length_param,
+                                nullable=deref_nullable,
+                                length_offset=length_offset,
                             )
                         )
                 elif size_arg:
@@ -837,6 +982,7 @@ def parse_annotation(
                             parameter=param,
                             ptr=param.type,
                             length=int(size_arg.split(":")[1]),
+                            nullable=deref_nullable,
                         )
                     )
                 elif null_terminated:
@@ -856,6 +1002,7 @@ def parse_annotation(
                             recv=recv,
                             parameter=param,
                             ptr=param.type,
+                            nullable=deref_nullable,
                         )
                     )
                 elif nullable:
@@ -877,11 +1024,12 @@ def parse_annotation(
                             )
                         # this is an out parameter so use the base type as the server declaration
                         operations.append(
-                            DereferenceOperation(
+                            NullableOperation(
                                 send=send,
                                 recv=recv,
                                 parameter=param,
-                                type_=param.type,
+                                ptr=param.type,
+                                nullable=deref_nullable,
                             )
                         )
                     else:
@@ -921,7 +1069,7 @@ def parse_annotation(
         for count_name, anchor in anchors.items():
             for i, op in enumerate(operations):
                 if op.parameter.name == count_name and isinstance(
-                    op, DereferenceOperation
+                    op, NullableOperation
                 ):
                     operations[i] = InOutCountOperation(
                         send=True,
@@ -988,13 +1136,16 @@ def parse_annotation(
 
 
 def client_routing_key_expr(
-    kind: Optional[str], param: Optional[Parameter], metadata: FunctionAnnotationMetadata
+    kind: Optional[str],
+    param: Optional[Parameter],
+    metadata: FunctionAnnotationMetadata,
+    allow_fallback: bool = True,
 ) -> str:
     # The kind names the selector, so a new kind needs one but no change here.
     if kind is None:
         return "lupine_route_for_default()"
     route = f"lupine_route_for_{kind.lower()}"
-    if kind == "CURRENT_CONTEXT":
+    if kind in ("CURRENT_CONTEXT", "DEFAULT"):
         return f"{route}()"
     if param is None:
         raise NotImplementedError(f"Routing key {kind} requires a parameter")
@@ -1006,15 +1157,18 @@ def client_routing_key_expr(
         name = f"reinterpret_cast<CUfunction>({name})"
     elif kind == "DEVICEPTR" and isinstance(param.type, Pointer):
         name = f"reinterpret_cast<CUdeviceptr>({name})"
-    elif kind == "STREAM":
+    elif kind == "STREAM" or (
+        allow_fallback and metadata.routing_fallback is not None
+    ):
         # The default stream belongs to no route, so a null handle falls back.
         fallback = (
             client_routing_key_expr(
                 metadata.routing_fallback.kind,
                 metadata.routing_fallback.parameter,
                 metadata,
+                allow_fallback=False,
             )
-            if metadata.routing_fallback is not None
+            if allow_fallback and metadata.routing_fallback is not None
             else "lupine_route_for_default()"
         )
         return f"({name} != nullptr ? {route}({name}) : {fallback})"
@@ -1068,32 +1222,6 @@ def write_client_post_call(f, metadata: FunctionAnnotationMetadata):
         f.write("    if (return_value == CUDA_SUCCESS) return_value = lupine_sync_mapped_device_to_host();\n")
 
 
-# The results generated code produces on its own. An entry naming a type rather
-# than a code marks a result that carries no error value.
-ResultCodes = namedtuple(
-    "ResultCodes", "unavailable invalid_device invalid_argument"
-)
-
-RESULT_CODES = {
-    "CUresult": ResultCodes(
-        "CUDA_ERROR_DEVICE_UNAVAILABLE",
-        "CUDA_ERROR_INVALID_DEVICE",
-        "CUDA_ERROR_INVALID_VALUE",
-    ),
-    "hipError_t": ResultCodes(
-        "hipErrorUnknown", "hipErrorInvalidDevice", "hipErrorInvalidValue"
-    ),
-    "nvmlReturn_t": ResultCodes("NVML_ERROR_GPU_IS_LOST", None, "NVML_ERROR_INVALID_ARGUMENT"),
-}
-
-
-def result_code(return_type: str, result: str = "unavailable") -> str:
-    codes = RESULT_CODES.get(return_type)
-    if codes is None:
-        raise NotImplementedError(f"Unknown return type: {return_type}")
-    return getattr(codes, result) or codes.unavailable
-
-
 def collect_backend_functions(
     annotations: ParsedData,
     names=None,
@@ -1113,7 +1241,10 @@ def collect_backend_functions(
         function = by_name.get(name)
         if function is None:
             raise RuntimeError(f"Annotation for {name} not found")
-        metadata = parse_annotation(function.doxygen, function.parameters)
+        try:
+            metadata = parse_annotation(function.doxygen, function.parameters)
+        except Exception as e:
+            raise RuntimeError(f"Error parsing annotation for {name}") from e
         if client_call_templates is not None:
             attach_client_call_template(function, metadata, client_call_templates)
         if string_length_type is not None:
@@ -1150,24 +1281,79 @@ def find_header_file(filename):
     )
 
 
-def validate_async_annotation(
-    function: Function, metadata: FunctionAnnotationMetadata
-) -> None:
-    if not metadata.async_fire_forget:
-        return
+def client_request_start(function: Function, metadata) -> str:
+    """The request start for a call, ordered as CUDA orders what it touches.
+
+    A call on a stream is ordered as that stream's work is; a synchronous copy
+    or set runs on the legacy stream; an event call by its events; a call that
+    waits for the device by every earlier unanswered request; and any other
+    call only behind earlier calls that touched no stream or event.
+    """
     name = function.name.format()
-    return_type = function.return_type.format()
-    if return_type != "CUresult":
-        raise RuntimeError(
-            f"{name}: @async requires a CUresult return type, got {return_type}"
+    op = f"RPC_{name}"
+
+    def first(type_name):
+        return [p.name for p in function.parameters if p.type.format() == type_name]
+
+    streams, events = first("CUstream"), first("CUevent")
+    execs = first("CUgraphExec")
+
+    def also_on(keys):
+        return "".join(
+            " < 0 ||\n"
+            f"        rpc_request_on(conn, reinterpret_cast<uintptr_t>({key}))"
+            for key in keys
         )
+
+    order = REQUEST_ORDER.get(name)
+    if order == "all":
+        # Waits for everything already; an event it records is published too.
+        return f"rpc_write_start_request(conn, {op})" + also_on(events)
+    flags = {
+        "publish": ", RPC_REQUEST_PUBLISH_CONNECTION",
+        "soft": ", RPC_REQUEST_SOFT",
+    }.get(order, "")
+    if streams:
+        start = f"lupine_rpc_start_on_stream(conn, {op}, {streams[0]}{flags})"
+        rest = streams[1:] + events
+    elif (re.match(r"cuMem(cpy|set)", name) and "Async" not in name) or name in (
+        "cuLaunch",
+        "cuLaunchGrid",
+    ):
+        start = f"lupine_rpc_start_on_stream(conn, {op}, nullptr)"
+        rest = events
+    elif events:
+        start = (
+            f"rpc_write_start_request_on(conn, {op},\n"
+            f"            reinterpret_cast<uintptr_t>({events[0]}))"
+        )
+        rest = events[1:]
+    elif execs:
+        start = (
+            f"rpc_write_start_request_on(conn, {op},\n"
+            f"            reinterpret_cast<uintptr_t>({execs[0]}))"
+        )
+        rest = execs[1:]
+        execs = []
+    else:
+        start = f"rpc_write_start_request_on(conn, {op}, RPC_SCOPE_NONE)"
+        rest = []
+    # A graph executable runs one launch at a time, and is updated or
+    # destroyed only after the launches its caller made before.
+    start += also_on(rest + execs)
+    # A semaphore's wait is submitted after the signals sent before it.
     for operation in metadata.operations:
-        # NullableArrayOperation is an out-parameter with no send/recv flags.
-        if getattr(operation, "recv", True):
-            raise RuntimeError(
-                f"{name}: @async requires every parameter to be SEND_ONLY, "
-                f"but {operation.parameter.name} is received back"
+        if (
+            isinstance(operation, ArrayOperation)
+            and operation.ptr.ptr_to.format() == "const CUexternalSemaphore"
+        ):
+            start += (
+                " < 0 ||\n"
+                "        lupine_rpc_request_on_each(conn,\n"
+                f"            reinterpret_cast<const void *const *>({operation.parameter.name}),\n"
+                f"            {operation.count_expr()})"
             )
+    return start
 
 
 def attach_client_call_template(
@@ -1263,47 +1449,23 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             "#include <cstdio>\n"
             "#include <cstring>\n"
             "#include <string>\n"
-            "#include <unordered_map>\n"
             "#include <vector>\n\n"
             '#include "gen_rpc_ids.h"\n\n'
             '#include "client_routing.h"\n'
+            '#include "cuda_client.h"\n'
+            '#include "cuda_client_memcpy.h"\n'
+            '#include "device_stdout.h"\n'
+            '#include "events.h"\n'
             '#include "rpc.h"\n\n'
-            "extern int rpc_size();\n"
-            "extern conn_t *rpc_client_get_connection(unsigned int index);\n"
-            "extern void rpc_close(conn_t *conn);\n"
             'extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot, size_t bytes);\n'
             'extern "C" void lupine_deep_node_cache_reset(CUgraphNode node);\n'
             'std::vector<CUgraphNode> lupine_deep_cache_graph_nodes(CUgraph graph);\n\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_device(CUdevice *device);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_current_context();\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_context(CUcontext ctx);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_module(CUmodule module);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_function(CUfunction function);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_stream(CUstream stream);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_event(CUevent event);\n'
-            'extern "C" conn_t *lupine_rpc_conn_for_deviceptr(CUdeviceptr ptr);\n'
-            'extern "C" CUfunction lupine_translate_private_function_for_rpc(CUfunction function);\n'
-            'extern "C" void lupine_note_context_owner(CUcontext ctx, conn_t *conn);\n'
-            'extern "C" void lupine_note_module_owner(CUmodule module, conn_t *conn);\n'
-            'extern "C" void lupine_note_library_owner(CUlibrary library, conn_t *conn);\n'
-            'extern "C" void lupine_note_function_owner(CUfunction function, conn_t *conn);\n'
-            'extern "C" void lupine_note_stream_owner(CUstream stream, conn_t *conn);\n'
-            'extern "C" void lupine_note_event_owner(CUevent event, conn_t *conn);\n'
-            'extern "C" void lupine_note_memory_pool_owner(CUmemoryPool pool, conn_t *conn);\n'
-            'extern "C" void lupine_note_graph_owner(CUgraph graph, conn_t *conn);\n'
-            'extern "C" void lupine_note_graph_node_owner(CUgraphNode node, conn_t *conn);\n'
-            'extern "C" void lupine_note_graph_exec_owner(CUgraphExec exec, conn_t *conn);\n'
-            'extern "C" void lupine_note_deviceptr_owner(CUdeviceptr ptr, conn_t *conn);\n\n'
-            'extern "C" void lupine_note_deviceptr_allocation(CUdeviceptr ptr, size_t size, conn_t *conn);\n\n'
-            'extern "C" void lupine_forget_deviceptr_owner(CUdeviceptr ptr);\n\n'
-            'extern "C" void lupine_forget_stream_owner(CUstream stream);\n\n'
+            'extern "C" CUfunction lupine_translate_private_function(CUfunction function);\n'
             'extern "C" const char *lupine_retain_returned_string(const void *handle, const char *data, size_t size);\n\n'
             'extern "C" void lupine_release_module_retained_strings(CUmodule module);\n'
             'extern "C" void lupine_release_library_retained_strings(CUlibrary library);\n\n'
             'extern "C" void lupine_record_library_module(CUmodule module, CUlibrary library);\n\n'
             'extern "C" CUresult lupine_record_library_kernel(CUkernel kernel, CUlibrary library, const char *name, lupine_route route);\n\n'
-            'extern "C" CUresult lupine_record_module_function(CUfunction function, CUmodule module, const char *name, lupine_route route);\n\n'
-            'extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first, CUdeviceptr second);\n'
             'extern "C" CUresult lupine_cuMemcpyDtoD_via_client(CUdeviceptr dstDevice,\n'
             '                                                   CUdeviceptr srcDevice,\n'
             '                                                   size_t ByteCount,\n'
@@ -1311,15 +1473,10 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             '                                                   bool async);\n\n'
             'extern "C" void lupine_invalidate_current_context_cache();\n'
             'extern "C" void lupine_forget_destroyed_context(CUcontext ctx);\n'
-            'extern "C" void lupine_mark_context_green(CUcontext ctx);\n'
-            'extern "C" void lupine_invalidate_function_caches();\n'
-            'extern "C" void lupine_function_attribute_cache_erase(int route_id, CUfunction function, int attrib);\n'
-            'extern "C" void lupine_kernel_attribute_cache_erase_for_function(int route_id, CUfunction function, int attrib);\n'
-            'extern "C" void lupine_occupancy_cache_erase_function(int route_id, CUfunction function);\n'
-            'extern "C" void lupine_kernel_attribute_set_note(int route_id, CUkernel kernel, int attrib, int dev, int val);\n'
             'extern "C" void lupine_disable_local_occupancy();\n'
-            'extern "C" int lupine_read_deferred_dtoh_copies(conn_t *conn);\n'
-            'extern "C" int lupine_forward_remote_stdout(conn_t *conn);\n'
+            'extern "C" CUresult lupine_resolve_kernel_for_route(CUkernel *kernel, lupine_route route);\n'
+            'extern "C" CUresult lupine_load_recorded_library_on_route(CUlibrary source_library, lupine_route route, CUlibrary *library);\n'
+            'extern "C" int lupine_read_dtoh_watermark(conn_t *conn);\n'
             'extern "C" CUresult lupine_sync_mapped_device_to_host();\n\n'
         )
         for function, _, _, _ in legacy_abi_functions:
@@ -1361,45 +1518,41 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
                     raise RuntimeError(
                         f"{function.name.format()}: ALL routing requires a CUdevice * output"
                     )
-                if metadata.async_fire_forget:
+                if unanswered(function, metadata, "CUresult"):
                     raise RuntimeError(
                         f"{function.name.format()}: ALL routing cannot be fire-and-forget"
                     )
 
                 output_name = all_output.name
-                checks = [f"{output_name} == nullptr"]
-                for operation in operations:
-                    if isinstance(operation, NullTerminatedOperation) and operation.send:
-                        checks.append(f"{operation.parameter.name} == nullptr")
-                    elif (
-                        isinstance(operation, DereferenceOperation)
-                        and operation.parameter.name != output_name
-                    ):
-                        checks.append(f"{operation.parameter.name} == nullptr")
-                    elif isinstance(operation, ArrayOperation):
-                        checks.append(
-                            f"({operation.transfer_size_expr()} != 0 && "
-                            f"{operation.parameter.name} == nullptr)"
-                        )
-                f.write("    if (" + " || ".join(checks) + ") {\n")
-                f.write("        return CUDA_ERROR_INVALID_VALUE;\n")
-                f.write("    }\n")
                 f.write(
                     f"    return lupine_lookup_device_on_all_routes({output_name},\n"
                     "        [&](lupine_route route, CUdevice *route_output) {\n"
                     f"            {all_output.type.format()} {output_name} = route_output;\n"
                 )
             else:
+                if (
+                    metadata.routing_kind == "DEVICE"
+                    and metadata.routing_parameter is not None
+                    and metadata.client_call_template is not None
+                    and f"virtual_{metadata.routing_parameter.name}"
+                    in (
+                        metadata.client_call_template.before_call
+                        + metadata.client_call_template.after_call
+                    )
+                ):
+                    f.write(
+                        f"    CUdevice virtual_{metadata.routing_parameter.name} = "
+                        f"{metadata.routing_parameter.name};\n"
+                    )
                 route_expr = client_routing_key_expr(
                     metadata.routing_kind, metadata.routing_parameter, metadata
                 )
                 f.write(f"    lupine_route route = {route_expr};\n")
                 if metadata.routing_kind == "DEVICE":
                     f.write("    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)\n")
-                    invalid = result_code(
-                        function.return_type.format(), "invalid_device"
-                    )
-                    f.write(f"        return {invalid};\n")
+                    f.write("        return CUDA_ERROR_INVALID_DEVICE;\n")
+                for written in metadata.device_writes:
+                    f.write(f"    lupine_note_device_write({written.name});\n")
             if metadata.cross_server_copy is not None:
                 copy = metadata.cross_server_copy
                 stream_arg = (
@@ -1444,90 +1597,32 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             f.write("    conn_t *conn = lupine_route_remote_conn(route);\n")
 
             for operation in operations:
-                if isinstance(operation, OpaqueTypeOperation):
-                    f.write(operation.client_declaration())
-                if (
-                    isinstance(operation, InOutCountOperation)
-                    or isinstance(operation, NullableArrayOperation)
-                    or isinstance(operation, NullableOperation)
-                    or isinstance(operation, DeepStructOperation)
-                    or (
-                        isinstance(operation, NullTerminatedOperation)
-                        and operation.recv
-                    )
-                ):
-                    f.write(operation.client_declaration())
+                f.write(operation.client_declaration())
 
-            for operation in operations:
-                if isinstance(operation, NullTerminatedOperation) and operation.send:
-                    f.write(f"    std::size_t {operation.parameter.name}_len = std::strlen({operation.parameter.name}) + 1;\n")
-
-            # Reject invalid send buffers before lupine_prepare_rpc() flushes
-            # pending writes and rpc_write_start_request() acquires the
-            # connection's call/write locks. Conditions in the builder below
-            # may skip optional writes, but only rpc_write* calls themselves
-            # are allowed to fail the builder.
-            for operation in operations:
-                if isinstance(operation, ArrayOperation):
-                    operation.client_preflight(
-                        f, result_code(function.return_type.format(), "invalid_argument")
-                    )
-                elif (
-                    isinstance(operation, NullTerminatedOperation)
-                    and operation.recv
-                ):
-                    operation.client_preflight(
-                        f, result_code(function.return_type.format(), "invalid_argument")
-                    )
-
-            if metadata.async_fire_forget:
-                error_return = result_code(function.return_type.format())
-                f.write(
-                    f"    uint64_t async_sequence = 0;\n"
-                    f"    if (lupine_prepare_rpc(conn) < 0 ||\n"
-                    f"        rpc_write_start_async_request(\n"
-                    f"            conn, RPC_{function.name.format()}, &async_sequence) < 0 ||\n"
-                    f"        rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||\n"
-                )
-                for operation in operations:
-                    operation.client_rpc_write(f)
-                f.write("        rpc_write_end(conn) < 0) {\n")
-                f.write(f"        return {error_return};\n")
-                f.write("    }\n")
-                post_call = io.StringIO()
-                write_client_post_call(post_call, metadata)
-                if post_call.getvalue():
-                    f.write("    return_value = CUDA_SUCCESS;\n")
-                    f.write(post_call.getvalue())
-                    f.write("    return return_value;\n")
-                else:
-                    f.write("    return CUDA_SUCCESS;\n")
-                f.write("}\n\n")
-                if metadata.guard is not None:
-                    f.write("#endif\n\n")
-                continue
-
+            unanswered_call = unanswered(function, metadata, "CUresult")
             f.write(
                 f"    if (lupine_prepare_rpc(conn) < 0 ||\n"
-                f"        rpc_write_start_request(conn, RPC_{function.name.format()}) < 0 ||\n"
+                f"        {client_request_start(function, metadata)} < 0 ||\n"
             )
 
             for operation in operations:
                 operation.client_rpc_write(f)
 
-            f.write("        rpc_wait_for_response(conn) < 0 ||\n")
-
-            if metadata.synchronize and metadata.synchronize.deferred_dtoh:
-                f.write("        lupine_read_deferred_dtoh_copies(conn) < 0 ||\n")
-            if metadata.synchronize and metadata.synchronize.stdout:
-                f.write("        lupine_forward_remote_stdout(conn) < 0 ||\n")
-
-            for operation in operations:
-                operation.client_rpc_read(f)
-
-            f.write(f"        rpc_read(conn, &return_value, sizeof({function.return_type.format()})) < 0 ||\n")
-            f.write("        rpc_read_end(conn) < 0)\n")
-            f.write(f"        return {result_code(function.return_type.format())};\n")
+            if unanswered_call:
+                f.write("        rpc_write_end(conn) < 0)\n")
+            else:
+                f.write("        rpc_wait_for_response(conn) < 0 ||\n")
+                if metadata.synchronize:
+                    f.write("        lupine_read_dtoh_watermark(conn) < 0 ||\n")
+                if metadata.synchronize and metadata.synchronize.stdout:
+                    f.write("        lupine_read_captured_stdout(conn) < 0 ||\n")
+                for operation in operations:
+                    operation.client_rpc_read(f)
+                f.write(f"        rpc_read(conn, &return_value, sizeof({function.return_type.format()})) < 0 ||\n")
+                f.write("        rpc_read_end(conn) < 0)\n")
+            f.write("        return CUDA_ERROR_DEVICE_UNAVAILABLE;\n")
+            if unanswered_call:
+                f.write("    return_value = CUDA_SUCCESS;\n")
 
             for operation in operations:
                 if isinstance(operation, NullTerminatedOperation) and operation.recv:
@@ -1560,12 +1655,9 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
 
         function_by_name = {
             function.name.format(): function
-            for function, _, _, metadata in functions_with_annotations
-            if not metadata.disabled_client
+            for function, _, _, _ in functions_with_annotations
         }
         for alias, target in MANUAL_REMAPPINGS:
-            if alias in function_by_name or target not in function_by_name:
-                continue
             target_function = function_by_name[target]
             f.write(f"#ifdef {alias}\n#undef {alias}\n#endif\n")
             f.write(
@@ -1576,85 +1668,64 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
                 )
             )
             f.write("{\n")
-            call = "{target}({args})".format(
-                target=target,
-                args=", ".join(format_call_args(target_function)),
-            )
-            if target_function.return_type.format() == "void":
-                f.write(f"    {call};\n")
-            else:
-                f.write(f"    return {call};\n")
-            f.write("}\n\n")
-        f.write("std::unordered_map<std::string, void *> functionMap = {\n")
+            args = ", ".join(format_call_args(target_function))
+            f.write(f"    return {target}({args});\n}}\n\n")
+        map_entries = {}
         for function, _, _, metadata in functions_with_annotations:
-            if metadata.guard is not None:
-                f.write(f"#if {metadata.guard}\n")
-            f.write(
-                '    {{"{name}", (void *){name}}},\n'.format(
-                    name=function.name.format()
-                )
-            )
-            if metadata.guard is not None:
-                f.write("#endif\n")
+            fname = function.name.format()
+            map_entries.setdefault(fname, (fname, metadata.guard))
         # write manual overrides
         for x, y in MANUAL_REMAPPINGS:
-            # ensure y exists in the function list
-            if y not in function_by_name:
-                print(f"Skipping manual remapping {x} -> {y}")
-                continue
-            f.write(
-                '    {{"{x}", (void *){y}}},\n'.format(
-                    x=x,
-                    y=y,
-                )
-            )
+            map_entries.setdefault(x, (y, None))
         for alias, target, guard in FUNCTION_MAP_ALIASES:
-            if target not in function_by_name:
-                continue
-            f.write(f"#if {guard}\n")
-            f.write(
-                '    {{"{alias}", (void *){target}}},\n'.format(
-                    alias=alias,
-                    target=target,
-                )
-            )
-            f.write("#endif\n")
-        f.write("};\n\n")
+            if target in function_by_name:
+                map_entries.setdefault(alias, (target, guard))
 
-        f.write("void *get_function_pointer(const char *name)\n")
-        f.write("{\n")
-        f.write("    auto it = functionMap.find(name);\n")
-        f.write("    if (it == functionMap.end())\n")
-        f.write("        return nullptr;\n")
-        f.write("    return it->second;\n")
-        f.write("}\n")
+        f.write(
+            "namespace {\n"
+            "struct lupine_cuda_function_entry { const char *name; void *pointer; };\n"
+            "const lupine_cuda_function_entry kFunctionMap[] = {\n"
+        )
+        for entry_name in sorted(map_entries):
+            target_name, guard = map_entries[entry_name]
+            if guard is not None:
+                f.write(f"#if {guard}\n")
+            f.write(f'    {{"{entry_name}", (void *){target_name}}},\n')
+            if guard is not None:
+                f.write("#endif\n")
+        f.write(
+            "};\n} // namespace\n\n"
+            "void *get_function_pointer(const char *name) {\n"
+            "  if (name == nullptr) return nullptr;\n"
+            "  const auto *end = kFunctionMap + sizeof(kFunctionMap) / sizeof(kFunctionMap[0]);\n"
+            "  const auto *it = std::lower_bound(\n"
+            "      kFunctionMap, end, name,\n"
+            "      [](const lupine_cuda_function_entry &e, const char *k) {\n"
+            "        return std::strcmp(e.name, k) < 0;\n"
+            "      });\n"
+            "  return (it != end && std::strcmp(it->name, name) == 0) ? it->pointer : nullptr;\n"
+            "}\n"
+        )
 
 
 def write_cuda_server(
-    server_functions_with_annotations,
+    functions_with_annotations,
     legacy_abi_functions,
     server_bindings,
-    annotation_only_server_functions,
 ):
     with open("gen_cuda_server.cpp", "w") as f:
         f.write(
-            "#include <iostream>\n"
             "#include <cuda.h>\n"
             '#include "cuda_compat.h"\n'
             "\n"
-            "#include <cstring>\n"
-            "#include <string>\n"
+            "#include <cstdio>\n"
+            "#include <cstring>\n\n"
             '#include "gen_rpc_ids.h"\n\n'
-            '#include <vector>\n\n'
-            '#include <cstdio>\n\n'
             '#include "cuda_server_memcpy.h"\n'
             '#include "device_stdout.h"\n'
             '#include "rpc.h"\n\n'
         )
-        annotation_only_functions = (
-            legacy_abi_functions + annotation_only_server_functions
-        )
-        for function, _, _, _ in annotation_only_functions:
+        for function, _, _, _ in legacy_abi_functions:
             name = function.name.format()
             f.write(f"#ifdef {name}\n#undef {name}\n#endif\n")
             params = ", ".join(format_function_params(function))
@@ -1662,7 +1733,7 @@ def write_cuda_server(
                 f'extern "C" {function.return_type.format()} CUDAAPI '
                 f"{name}({params});\n\n"
             )
-        for function, _, operations, metadata in server_functions_with_annotations:
+        for function, _, operations, metadata in functions_with_annotations:
             if (
                 metadata.disabled_server
                 or unsupported(function, metadata)
@@ -1702,6 +1773,65 @@ def write_registry(registry_entries, guarded_declarations, guarded_handlers):
                 hip_guarded_handlers="\n".join(guarded_handlers["HIP"]),
             )
         )
+
+
+def write_forwarding_backend(backend, target, functions, remappings):
+    header = "// Generated by codegen.py. Do not edit by hand.\n\n"
+    with open(f"gen_{target}_client.inc", "w") as f:
+        f.write(header)
+        for function, _, operations, metadata in functions:
+            if metadata.disabled_client and metadata.disabled_server:
+                continue
+            if metadata.guard is not None:
+                f.write(f"#if {metadata.guard}\n")
+            if unsupported(function, metadata):
+                write_stub(f, backend, function)
+            else:
+                write_client_rpc(f, backend, function, operations, metadata)
+                write_client_wrapper(f, backend, function, operations, metadata)
+            if metadata.guard is not None:
+                f.write("#endif\n\n")
+        client_functions = {
+            function.name.format(): function
+            for function, _, _, metadata in functions
+            if not metadata.disabled_client
+        }
+        for alias, target_name in remappings:
+            target_function = client_functions.get(target_name)
+            if alias in client_functions or target_function is None:
+                continue
+            f.write(f"#ifdef {alias}\n#undef {alias}\n#endif\n")
+            f.write(
+                'extern "C" {return_type} {alias}({params}) {{\n'
+                "  return {target}({args});\n}}\n\n".format(
+                    return_type=target_function.return_type.format(),
+                    alias=alias,
+                    params=", ".join(format_function_params(target_function)),
+                    target=target_name,
+                    args=", ".join(format_call_args(target_function)),
+                )
+            )
+        write_profiling_aliases(f, backend, functions)
+
+    served = [
+        (function, operations, metadata)
+        for function, _, operations, metadata in functions
+        if not metadata.disabled_server and not unsupported(function, metadata)
+    ]
+    with open(f"gen_{target}_server.inc", "w") as f:
+        f.write(header)
+        write_versioned_struct_helper(f, functions)
+        for function, operations, metadata in served:
+            write_server_handler(f, backend, function, operations, metadata)
+
+    with open(f"gen_{target}_server.h", "w") as f:
+        f.write(header)
+        for function, _, metadata in served:
+            if metadata.guard is not None:
+                f.write(f"#if {metadata.guard}\n")
+            f.write(f"int handle_{function.name.format()}(conn_t *conn);\n")
+            if metadata.guard is not None:
+                f.write("#endif\n")
 
 
 def main():
@@ -1763,7 +1893,6 @@ def main():
         function
         for function in cuda_ast.namespace.functions
         if function.name.format().startswith("cu")
-        and function.name.format() not in SKIP_FUNCTIONS
     ]
 
     functions_with_annotations: list[
@@ -1784,16 +1913,23 @@ def main():
                 f for f in annotations.namespace.functions if f.name == function.name
             )
         except StopIteration:
-            print(f"Annotation for {function.name} not found")
+            if function.name.format() not in UNANNOTATED_FUNCTIONS:
+                raise RuntimeError(
+                    f"{function.name.format()} has no annotation; annotate it "
+                    "or add it to UNANNOTATED_FUNCTIONS"
+                )
             continue
         try:
-            metadata = parse_annotation(annotation.doxygen, function.parameters)
+            metadata = parse_annotation(
+                annotation.doxygen,
+                function.parameters,
+                disabled_client_non_nullable=True,
+            )
         except Exception as e:
             raise RuntimeError(
                 f"Error parsing annotation for {function.name.format()}"
             ) from e
         attach_client_call_template(function, metadata, client_call_templates)
-        validate_async_annotation(function, metadata)
         functions_with_annotations.append(
             (function, annotation, metadata.operations, metadata)
         )
@@ -1801,51 +1937,28 @@ def main():
     # Generate explicitly listed legacy ABI entry points that cuda.h hides
     # behind macros. A legacy entry point may still use @disabled server when
     # its server handler needs lifecycle management beyond ordinary marshalling.
-    server_functions_with_annotations = list(functions_with_annotations)
-    server_function_names = {
-        function.name.format()
-        for function, _, _, _ in server_functions_with_annotations
-    }
     legacy_abi_functions = []
-    annotation_only_server_functions = []
     for annotation in cuda_annotations.namespace.functions:
         name = annotation.name.format()
-        if name in server_function_names:
+        if name not in LEGACY_ABI_FUNCTIONS or name in seen:
             continue
-        directives = annotation_directives(annotation.doxygen)
-        legacy_abi = name in LEGACY_ABI_FUNCTIONS
-        client_disabled = any(
-            directive.startswith("@disabled client")
-            for directive in directives
-        )
-        if not legacy_abi and not client_disabled:
-            continue
-        if not legacy_abi and any(
-            directive.startswith("@disabled")
-            and not directive.startswith("@disabled client")
-            for directive in directives
-        ):
-            continue
-        metadata = parse_annotation(annotation.doxygen, annotation.parameters)
+        try:
+            metadata = parse_annotation(
+                annotation.doxygen,
+                annotation.parameters,
+                disabled_client_non_nullable=True,
+            )
+        except Exception as e:
+            raise RuntimeError(f"Error parsing annotation for {name}") from e
         attach_client_call_template(annotation, metadata, client_call_templates)
-        validate_async_annotation(annotation, metadata)
-        annotated_function = (
-            annotation,
-            annotation,
-            metadata.operations,
-            metadata,
+        if metadata.disabled_client:
+            raise RuntimeError(
+                f"{name}: legacy ABI function cannot disable the client"
+            )
+        legacy_abi_functions.append(
+            (annotation, annotation, metadata.operations, metadata)
         )
-        if legacy_abi:
-            if metadata.disabled_client:
-                raise RuntimeError(
-                    f"{name}: legacy ABI function cannot disable the client"
-                )
-            functions_with_annotations.append(annotated_function)
-            legacy_abi_functions.append(annotated_function)
-        server_functions_with_annotations.append(annotated_function)
-        if not legacy_abi:
-            annotation_only_server_functions.append(annotated_function)
-        server_function_names.add(name)
+    functions_with_annotations += legacy_abi_functions
 
     attached_client_call_templates = {
         function.name.format()
@@ -1905,162 +2018,47 @@ def main():
         nccl_functions_with_annotations,
     )
 
-    with open("gen_nvml_client.inc", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        for function, _, operations, metadata in nvml_functions_with_annotations:
-            if metadata.disabled_client:
-                continue
-            write_client_rpc(f, NVML, function, operations, metadata)
-            write_client_wrapper(f, NVML, function, operations, metadata)
-
-    with open("gen_nvml_server.inc", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        for function, _, operations, metadata in nvml_functions_with_annotations:
-            if metadata.disabled_server:
-                continue
-            write_server_handler(f, NVML, function, operations, metadata)
-
-    with open("gen_nvml_server.h", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        for function, _, _, metadata in nvml_functions_with_annotations:
-            if metadata.disabled_server:
-                continue
-            f.write(f"int handle_{function.name.format()}(conn_t *conn);\n")
-
-    with open("gen_hip_client.inc", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        hip_client_functions = {}
-        for function, _, operations, metadata in hip_functions_with_annotations:
-            if metadata.disabled_client:
-                continue
-            hip_client_functions[function.name.format()] = function
-            if unsupported(function, metadata):
-                write_stub(f, HIP, function)
-                continue
-            write_client_rpc(f, HIP, function, operations, metadata)
-            write_client_wrapper(f, HIP, function, operations, metadata)
-        for alias, target in HIP_MANUAL_REMAPPINGS:
-            if alias in hip_client_functions:
-                continue
-            target_function = hip_client_functions.get(target)
-            if target_function is None:
-                continue
-            f.write(f"#ifdef {alias}\n#undef {alias}\n#endif\n")
-            f.write(
-                'extern "C" {return_type} {alias}({params}) {{\n'.format(
-                    return_type=target_function.return_type.format(),
-                    alias=alias,
-                    params=", ".join(format_function_params(target_function)),
-                )
-            )
-            f.write(
-                "  return {target}({args});\n}}\n\n".format(
-                    target=target,
-                    args=", ".join(format_call_args(target_function)),
-                )
-            )
-
-    with open("gen_hip_server.inc", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        for function, _, operations, metadata in hip_functions_with_annotations:
-            if metadata.disabled_server or unsupported(function, metadata):
-                continue
-            write_server_handler(f, HIP, function, operations, metadata)
-
-    with open("gen_hip_server.h", "w") as f:
-        f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-        for function, _, _, metadata in hip_functions_with_annotations:
-            if metadata.disabled_server or unsupported(function, metadata):
-                continue
-            f.write(f"int handle_{function.name.format()}(conn_t *conn);\n")
-
-    for backend, target, functions in ((NCCL, "nccl", nccl_functions_with_annotations),):
-        with open(f"gen_{target}_client.inc", "w") as f:
-            f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-            for function, _, operations, metadata in functions:
-                if metadata.disabled_client and metadata.disabled_server:
-                    continue
-                if metadata.guard is not None:
-                    f.write(f"#if {metadata.guard}\n")
-                if unsupported(function, metadata):
-                    write_stub(f, backend, function)
-                else:
-                    write_client_rpc(f, backend, function, operations, metadata)
-                    write_client_wrapper(f, backend, function, operations, metadata)
-                if metadata.guard is not None:
-                    f.write("#endif\n\n")
-            write_profiling_aliases(f, backend, functions)
-
-        with open(f"gen_{target}_server.inc", "w") as f:
-            f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-            write_scalar_slot(f, functions)
-            write_versioned_struct_helper(f, functions)
-            for function, _, operations, metadata in functions:
-                if metadata.disabled_server or unsupported(function, metadata):
-                    continue
-                write_server_handler(f, backend, function, operations, metadata)
-
-        with open(f"gen_{target}_server.h", "w") as f:
-            f.write("// Generated by codegen.py. Do not edit by hand.\n\n")
-            for function, _, _, metadata in functions:
-                if metadata.disabled_server or unsupported(function, metadata):
-                    continue
-                if metadata.guard is not None:
-                    f.write(f"#if {metadata.guard}\n")
-                f.write(f"int handle_{function.name.format()}(conn_t *conn);\n")
-                if metadata.guard is not None:
-                    f.write("#endif\n")
+    forwarding_backends = (
+        (NVML, "nvml", nvml_functions_with_annotations, ()),
+        (HIP, "hip", hip_functions_with_annotations, HIP_MANUAL_REMAPPINGS),
+        (NCCL, "nccl", nccl_functions_with_annotations, ()),
+    )
+    for backend, target, functions, remappings in forwarding_backends:
+        write_forwarding_backend(backend, target, functions, remappings)
 
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 
     write_cuda_server(
-        server_functions_with_annotations,
+        functions_with_annotations,
         legacy_abi_functions,
         server_bindings,
-        annotation_only_server_functions,
     )
 
     generated_bindings = [
         ServerBinding(
             function.name.format(),
-            "CUDA",
+            backend,
             f"handle_{function.name.format()}",
             metadata.guard,
         )
-        for function, _, _, metadata in server_functions_with_annotations
+        for backend, functions in (
+            ("CUDA", functions_with_annotations),
+            ("NVML", nvml_functions_with_annotations),
+            ("HIP", hip_functions_with_annotations),
+            ("NCCL", nccl_functions_with_annotations),
+        )
+        for function, _, _, metadata in functions
         if not metadata.disabled_server
         and not unsupported(function, metadata)
         and function.name.format() not in server_bindings
     ]
-    generated_bindings.extend(
-        ServerBinding(name, "NVML", f"handle_{name}")
-        for name in NVML_RPC_FUNCTIONS
-        if name not in server_bindings
-    )
-    generated_bindings.extend(
-        ServerBinding(function.name.format(), "HIP", f"handle_{function.name.format()}")
-        for function, _, _, metadata in hip_functions_with_annotations
-        if not metadata.disabled_server
-        and not unsupported(function, metadata)
-        and function.name.format() not in server_bindings
-    )
-    generated_bindings.extend(
-        ServerBinding(
-            function.name.format(),
-            "NCCL",
-            f"handle_{function.name.format()}",
-            metadata.guard,
-        )
-        for function, _, _, metadata in nccl_functions_with_annotations
-        if not metadata.disabled_server
-        and not unsupported(function, metadata)
-        and function.name.format() not in server_bindings
-    )
     bindings = list(server_bindings.values()) + generated_bindings
 
     operations_by_id = {}
     for binding in bindings:
         operation = zlib.crc32(binding.name.encode("utf-8")) & 0x7FFFFFFF
+        if operation == 0:
+            raise RuntimeError(f"Zero RPC operation ID reserved as empty sentinel: {binding.name}")
         if operation in operations_by_id:
             raise RuntimeError(
                 f"Duplicate RPC operation for {operations_by_id[operation]} "

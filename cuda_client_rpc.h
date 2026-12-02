@@ -13,13 +13,17 @@ extern "C" {
 typedef struct conn_t conn_t;
 
 int lupine_rpc_write_start_request(conn_t *conn, int op);
-int lupine_rpc_write_start_async_request(conn_t *conn, int op,
-                                         uint64_t *sequence);
+// Starts a request ordered by `key`, as rpc_write_start_request_on does.
+int lupine_rpc_write_start_request_on(conn_t *conn, int op, uintptr_t key);
+// Starts a request ordered as CUDA orders work on `stream` (a CUstream).
+int lupine_rpc_write_start_request_on_stream(conn_t *conn, int op,
+                                             void *stream);
 int lupine_rpc_write(conn_t *conn, const void *data, size_t size);
 int lupine_rpc_write_end(conn_t *conn);
 int lupine_rpc_wait_for_response(conn_t *conn);
 int lupine_rpc_read(conn_t *conn, void *data, size_t size);
 int lupine_rpc_read_end(conn_t *conn);
+void lupine_rpc_shutdown_transport_socket(conn_t *conn);
 
 // Existing driver routing and ownership functions, shared with sibling shims.
 conn_t *lupine_rpc_conn_for_device(int *device);

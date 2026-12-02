@@ -1,13 +1,17 @@
+#include "cuda_client.h"
 #include "device_stdout.h"
 #include "fatbin_filter.h"
 #include "lupine_platform.h"
 #include "macos_library_profile.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cuda.h>
 #include <cuda_occupancy.h>
@@ -15,15 +19,20 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -70,26 +79,19 @@
 #include "lupine_fatbin.h"
 #include "lupine_log.h"
 #include "rpc.h"
-#include "third_party/libcuckoo/libcuckoo/cuckoohash_map.hh"
 #include "transport.h"
+#include <deque>
+#include <shared_mutex>
 // Reuse Zstd's bundled xxHash to preserve existing profile-cache keys.
 #include "third_party/zstd/lib/common/xxhash.h"
-
-#ifdef cuMemPrefetchAsync
-#undef cuMemPrefetchAsync
-#endif
-#ifdef cuMemPrefetchAsync_ptsz
-#undef cuMemPrefetchAsync_ptsz
-#endif
-#ifdef cuMemAdvise
-#undef cuMemAdvise
-#endif
 
 void *rpc_client_dispatch_thread(void *arg);
 
 extern "C" void lupine_invalidate_function_caches();
+static void lupine_reset_conn_cache(conn_t *conn);
 
-static void lupine_cuda_transport_connection_changed(conn_t *) {
+static void lupine_cuda_transport_connection_changed(conn_t *conn) {
+  lupine_reset_conn_cache(conn);
   lupine_invalidate_current_context_cache();
 }
 
@@ -117,6 +119,7 @@ static void lupine_complete_pending_log_callbacks(conn_t *conn,
                                                   int32_t stream_id);
 
 static void lupine_rpc_connection_closed(conn_t *conn) {
+  lupine_reset_conn_cache(conn);
   lupine_invalidate_current_context_cache();
   lupine_discard_pending_log_callbacks(conn);
 }
@@ -153,14 +156,9 @@ struct lupine_library_kernel_record {
 
 struct lupine_module_function_record {
   CUmodule module = nullptr;
+  std::string name;
 };
 
-static CUresult
-lupine_read_func_param_sizes(CUfunction function, std::vector<size_t> *sizes,
-                             std::vector<size_t> *offsets = nullptr);
-static CUresult
-lupine_read_kernel_param_sizes(CUkernel kernel, std::vector<size_t> *sizes,
-                               std::vector<size_t> *offsets = nullptr);
 static CUresult lupine_warm_func_param_info(CUfunction function);
 static CUresult lupine_warm_kernel_param_info(CUkernel kernel);
 
@@ -169,11 +167,13 @@ extern int rpc_open();
 extern conn_t *rpc_client_get_connection(unsigned int index);
 extern void rpc_close(conn_t *conn);
 
+static bool lupine_env_flag(const char *name, bool default_value) {
+  const char *value = getenv(name);
+  return value != nullptr ? strcmp(value, "0") != 0 : default_value;
+}
+
 static bool lupine_stub_missing_enabled() {
-  static bool enabled = [] {
-    const char *value = getenv("LUPINE_STUB_MISSING");
-    return value == nullptr || strcmp(value, "0") != 0;
-  }();
+  static bool enabled = lupine_env_flag("LUPINE_STUB_MISSING", true);
   return enabled;
 }
 
@@ -228,6 +228,66 @@ extern "C" CUresult lupine_missing_driver_api_called(const char *symbol) {
   return CUDA_ERROR_NOT_SUPPORTED;
 }
 
+template <typename T, typename Tag> static T &lupine_leaked(Tag) {
+  static T *instance = new T();
+  return *instance;
+}
+
+template <typename K, typename V, typename Hash = std::hash<K>>
+struct lupine_conc_map {
+  std::atomic<size_t> count{0};
+  mutable std::shared_mutex mu;
+  std::unordered_map<K, V, Hash> map;
+
+  bool empty_fast() const { return count.load(std::memory_order_acquire) == 0; }
+  bool find(const K &k, V &v) const {
+    if (empty_fast())
+      return false;
+    std::shared_lock<std::shared_mutex> lock(mu);
+    auto it = map.find(k);
+    return it != map.end() && (v = it->second, true);
+  }
+  template <typename KK, typename VV> void insert_or_assign(KK &&k, VV &&v) {
+    std::unique_lock<std::shared_mutex> lock(mu);
+    map.insert_or_assign(std::forward<KK>(k), std::forward<VV>(v));
+    count.store(map.size(), std::memory_order_release);
+  }
+  bool erase(const K &k) {
+    if (empty_fast())
+      return false;
+    std::unique_lock<std::shared_mutex> lock(mu);
+    return map.erase(k) != 0 &&
+           (count.store(map.size(), std::memory_order_release), true);
+  }
+  void clear() {
+    if (!empty_fast()) {
+      std::unique_lock<std::shared_mutex> lock(mu);
+      map.clear(), count.store(0, std::memory_order_release);
+    }
+  }
+  template <typename Fn> void modify(Fn &&fn) {
+    if (!empty_fast()) {
+      std::unique_lock<std::shared_mutex> lock(mu);
+      fn(map);
+      count.store(map.size(), std::memory_order_release);
+    }
+  }
+  template <typename Match> void erase_if(Match match) {
+    modify([&](auto &m) {
+      for (auto it = m.begin(); it != m.end();)
+        it = match(it->first, it->second) ? m.erase(it) : std::next(it);
+    });
+  }
+};
+
+template <typename First, typename... Rest>
+static size_t lupine_hash_combine(const First &first, const Rest &...rest) {
+  size_t hash = std::hash<First>{}(first);
+  ((hash ^= std::hash<Rest>{}(rest) + 0x9e3779b9 + (hash << 6) + (hash >> 2)),
+   ...);
+  return hash;
+}
+
 static std::unordered_map<std::string, std::vector<uint64_t>> &
 lupine_private_export_hashes() {
   static std::unordered_map<std::string, std::vector<uint64_t>> hashes;
@@ -244,28 +304,17 @@ using lupine_private_jit_cache =
                        std::unique_ptr<lupine_private_jit_cache_object>>;
 
 static std::mutex &lupine_private_jit_cache_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 static lupine_private_jit_cache &lupine_private_jit_cache_objects() {
-  static auto *objects = new lupine_private_jit_cache();
-  return *objects;
+  return lupine_leaked<lupine_private_jit_cache>([] {});
 }
 
 static std::unordered_map<CUfunction, CUfunction> &lupine_private_node_map() {
   static std::unordered_map<CUfunction, CUfunction> mappings;
   return mappings;
 }
-
-struct lupine_device_attribute_key {
-  int device = 0;
-  int attribute = 0;
-
-  bool operator==(const lupine_device_attribute_key &other) const {
-    return device == other.device && attribute == other.attribute;
-  }
-};
 
 struct lupine_kernel_function_key {
   int route_id = -2;
@@ -294,61 +343,28 @@ struct lupine_occupancy_key {
   }
 };
 
-struct lupine_kernel_attribute_key {
-  int route_id = -2;
-  CUkernel kernel = nullptr;
-  int attribute = 0;
-  int device = -1;
-
-  bool operator==(const lupine_kernel_attribute_key &other) const {
-    return route_id == other.route_id && kernel == other.kernel &&
-           attribute == other.attribute && device == other.device;
-  }
+enum class lupine_attribute_cache {
+  function,
+  function_set,
+  kernel,
+  kernel_set
 };
 
-struct lupine_kernel_attribute_key_hash {
-  size_t operator()(const lupine_kernel_attribute_key &key) const {
-    size_t hash = std::hash<int>{}(key.route_id);
-    hash ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(key.kernel)) +
-            0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<int>{}(key.attribute) + 0x9e3779b9 + (hash << 6) +
-            (hash >> 2);
-    hash ^=
-        std::hash<int>{}(key.device) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-struct lupine_function_attribute_key {
-  int route_id = -2;
-  CUfunction function = nullptr;
-  int attribute = 0;
-
-  bool operator==(const lupine_function_attribute_key &other) const {
-    return route_id == other.route_id && function == other.function &&
-           attribute == other.attribute;
-  }
-};
-
-struct lupine_function_attribute_key_hash {
-  size_t operator()(const lupine_function_attribute_key &key) const {
-    size_t hash = std::hash<int>{}(key.route_id);
-    hash ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(key.function)) +
-            0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<int>{}(key.attribute) + 0x9e3779b9 + (hash << 6) +
-            (hash >> 2);
-    return hash;
-  }
-};
+#if CUDA_VERSION >= 12000
+// Cache successful remote encodings by every input, including the route.
+// Serialize insertion and eviction to keep the bound strict across threads.
+static std::mutex lupine_tensor_map_mutex;
+static std::unordered_map<std::string, CUtensorMap> lupine_tensor_maps;
+static constexpr size_t kLupineTensorMapCacheLimit = 4096;
+static uint64_t lupine_tensor_map_generation = 0;
+#endif
 
 struct lupine_param_info_key {
   uintptr_t handle = 0;
   size_t index = 0;
   bool kernel = false;
-
-  bool operator==(const lupine_param_info_key &other) const {
-    return handle == other.handle && index == other.index &&
-           kernel == other.kernel;
+  bool operator==(const lupine_param_info_key &o) const {
+    return handle == o.handle && index == o.index && kernel == o.kernel;
   }
 };
 
@@ -356,126 +372,122 @@ struct lupine_param_info_value {
   size_t offset = 0;
   size_t size = 0;
 };
+static_assert(sizeof(lupine_param_info_value) == 16);
+
+struct lupine_param_layout {
+  std::vector<size_t> sizes;
+  std::vector<size_t> offsets;
+};
 
 struct lupine_param_layout_key {
   uintptr_t handle = 0;
   bool kernel = false;
-
-  bool operator==(const lupine_param_layout_key &other) const {
-    return handle == other.handle && kernel == other.kernel;
+  bool operator==(const lupine_param_layout_key &o) const {
+    return handle == o.handle && kernel == o.kernel;
   }
 };
 
-struct lupine_device_attribute_key_hash {
-  size_t operator()(const lupine_device_attribute_key &key) const {
-    return (static_cast<size_t>(static_cast<unsigned int>(key.device)) << 32) ^
-           static_cast<size_t>(static_cast<unsigned int>(key.attribute));
+struct lupine_key_hash {
+  size_t operator()(const lupine_kernel_attribute_key &k) const {
+    return lupine_hash_combine(k.route_id,
+                               reinterpret_cast<uintptr_t>(k.kernel),
+                               k.attribute, k.device);
+  }
+  size_t operator()(const lupine_function_attribute_key &k) const {
+    return lupine_hash_combine(
+        k.route_id, reinterpret_cast<uintptr_t>(k.function), k.attribute);
+  }
+  size_t operator()(const lupine_kernel_function_key &k) const {
+    return lupine_hash_combine(k.route_id,
+                               reinterpret_cast<uintptr_t>(k.context),
+                               reinterpret_cast<uintptr_t>(k.kernel));
+  }
+  size_t operator()(const lupine_occupancy_key &k) const {
+    return lupine_hash_combine(
+        k.route_id, reinterpret_cast<uintptr_t>(k.function), k.block_size,
+        k.dynamic_smem_size, k.flags, k.with_flags);
+  }
+  size_t operator()(const lupine_param_info_key &k) const {
+    return lupine_hash_combine(k.handle, k.index, k.kernel);
+  }
+  size_t operator()(const lupine_param_layout_key &k) const {
+    return lupine_hash_combine(k.handle, k.kernel);
   }
 };
 
-struct lupine_kernel_function_key_hash {
-  size_t operator()(const lupine_kernel_function_key &key) const {
-    size_t hash = std::hash<int>{}(key.route_id);
-    hash ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(key.context)) +
-            0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(key.kernel)) +
-            0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-struct lupine_occupancy_key_hash {
-  size_t operator()(const lupine_occupancy_key &key) const {
-    size_t hash = std::hash<int>{}(key.route_id);
-    hash ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(key.function)) +
-            0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<int>{}(key.block_size) + 0x9e3779b9 + (hash << 6) +
-            (hash >> 2);
-    hash ^= std::hash<size_t>{}(key.dynamic_smem_size) + 0x9e3779b9 +
-            (hash << 6) + (hash >> 2);
-    hash ^= std::hash<unsigned int>{}(key.flags) + 0x9e3779b9 + (hash << 6) +
-            (hash >> 2);
-    hash ^= std::hash<bool>{}(key.with_flags) + 0x9e3779b9 + (hash << 6) +
-            (hash >> 2);
-    return hash;
-  }
-};
-
-struct lupine_param_info_key_hash {
-  size_t operator()(const lupine_param_info_key &key) const {
-    size_t hash = std::hash<uintptr_t>{}(key.handle);
-    hash ^=
-        std::hash<size_t>{}(key.index) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^=
-        std::hash<bool>{}(key.kernel) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-struct lupine_param_layout_key_hash {
-  size_t operator()(const lupine_param_layout_key &key) const {
-    size_t hash = std::hash<uintptr_t>{}(key.handle);
-    hash ^=
-        std::hash<bool>{}(key.kernel) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-static std::unordered_map<CUlibrary, lupine_library_image_record> &
-lupine_library_images() {
-  static auto *images =
-      new std::unordered_map<CUlibrary, lupine_library_image_record>();
-  return *images;
+template <lupine_attribute_cache Kind> static auto &get_cache() {
+  using key = std::conditional_t<Kind == lupine_attribute_cache::kernel ||
+                                     Kind == lupine_attribute_cache::kernel_set,
+                                 lupine_kernel_attribute_key,
+                                 lupine_function_attribute_key>;
+  return lupine_leaked<lupine_conc_map<key, int, lupine_key_hash>>([] {});
 }
 
+static auto &lupine_library_images() {
+  return lupine_leaked<
+      std::unordered_map<CUlibrary, lupine_library_image_record>>([] {});
+}
+
+// `module` is cuLibraryGetModule's answer in `context`, the one current when
+// the library loaded.
 struct lupine_library_enumeration {
   CUresult result = CUDA_ERROR_NOT_SUPPORTED;
   std::vector<CUkernel> kernels;
+  CUcontext context = nullptr;
+  CUmodule module = nullptr;
 };
 
-static std::unordered_map<CUlibrary, lupine_library_enumeration> &
-lupine_library_enumerations() {
-  static auto *libraries =
-      new std::unordered_map<CUlibrary, lupine_library_enumeration>();
-  return *libraries;
+static auto &lupine_library_enumerations() {
+  return lupine_leaked<
+      std::unordered_map<CUlibrary, lupine_library_enumeration>>([] {});
 }
 
-static std::unordered_map<CUkernel, lupine_library_kernel_record> &
-lupine_library_kernels() {
-  static auto *kernels =
-      new std::unordered_map<CUkernel, lupine_library_kernel_record>();
-  return *kernels;
+static auto &lupine_library_kernels() {
+  return lupine_leaked<
+      std::unordered_map<CUkernel, lupine_library_kernel_record>>([] {});
 }
 
-static std::unordered_map<CUfunction, lupine_module_function_record> &
-lupine_module_functions() {
-  static auto *functions =
-      new std::unordered_map<CUfunction, lupine_module_function_record>();
-  return *functions;
+static auto &lupine_module_functions() {
+  return lupine_leaked<
+      std::unordered_map<CUfunction, lupine_module_function_record>>([] {});
 }
 
-static std::unordered_map<CUfunction, CUkernel> &lupine_function_kernels() {
-  static auto *kernels = new std::unordered_map<CUfunction, CUkernel>();
-  return *kernels;
+static auto &lupine_function_kernels() {
+  return lupine_leaked<std::unordered_map<CUfunction, CUkernel>>([] {});
 }
 
-static std::unordered_map<CUfunction, CUlibrary> &lupine_library_functions() {
-  static auto *functions = new std::unordered_map<CUfunction, CUlibrary>();
-  return *functions;
+static auto &lupine_library_functions() {
+  return lupine_leaked<std::unordered_map<CUfunction, CUlibrary>>([] {});
 }
 
-static std::unordered_map<CUmodule, CUlibrary> &lupine_library_modules() {
-  static auto *modules = new std::unordered_map<CUmodule, CUlibrary>();
-  return *modules;
+// A library's module belongs to the context current when it was looked up.
+struct lupine_library_module {
+  CUlibrary library = nullptr;
+  CUcontext context = nullptr;
+};
+
+static auto &lupine_library_modules() {
+  return lupine_leaked<std::unordered_map<CUmodule, lupine_library_module>>(
+      [] {});
 }
 
-static libcuckoo::cuckoohash_map<lupine_device_attribute_key, int,
-                                 lupine_device_attribute_key_hash> &
-lupine_device_attribute_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_device_attribute_key, int,
-                                    lupine_device_attribute_key_hash>();
-  return *cache;
+static constexpr size_t kLupineMaxConns = 16;
+static constexpr size_t kLupineMaxCachedDevices = 128;
+static constexpr size_t kLupineMaxDevAttrs = 256;
+static constexpr uint64_t kLupineCachedBit = uint64_t{1} << 32;
+
+template <typename T>
+static bool lupine_atomic_u32_load(const std::atomic<uint64_t> &slot, T *out) {
+  uint64_t raw = slot.load(std::memory_order_acquire);
+  if (raw & kLupineCachedBit)
+    *out = static_cast<T>(static_cast<uint32_t>(raw));
+  return (raw & kLupineCachedBit) != 0;
+}
+
+template <typename T>
+static void lupine_atomic_u32_store(std::atomic<uint64_t> &slot, T val) {
+  slot.store(kLupineCachedBit | static_cast<uint32_t>(val),
+             std::memory_order_release);
 }
 
 struct lupine_device_snapshot_info {
@@ -484,26 +496,88 @@ struct lupine_device_snapshot_info {
   uint64_t total_mem = 0;
 };
 
-static libcuckoo::cuckoohash_map<int, lupine_device_snapshot_info> &
-lupine_device_snapshot_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<int, lupine_device_snapshot_info>();
-  return *cache;
+// Unlike `capabilities` vs the virtual device table, `capabilities` includes
+// devices hidden by the client's CUDA_VISIBLE_DEVICES: a CUlibrary is available
+// to all contexts on its server.
+struct lupine_conn_cache_slot {
+  std::atomic<conn_t *> conn{nullptr};
+  std::atomic<uint64_t> gen{1};
+  std::atomic<bool> initialized{false};
+  std::atomic<bool> snapshot_attempted{false};
+  std::atomic<uint64_t> u32[2]{};
+  std::shared_ptr<const std::vector<unsigned>> capabilities;
+
+  void reset(conn_t *c) {
+    gen.fetch_add(1, std::memory_order_acq_rel);
+    initialized.store(false, std::memory_order_release);
+    snapshot_attempted.store(false, std::memory_order_release);
+    u32[0].store(0, std::memory_order_release);
+    u32[1].store(0, std::memory_order_release);
+    capabilities.reset();
+    conn.store(c, std::memory_order_release);
+  }
+  bool valid(conn_t *c, uint64_t g) const {
+    return g != 0 && conn.load(std::memory_order_relaxed) == c &&
+           gen.load(std::memory_order_relaxed) == g;
+  }
+};
+
+static std::mutex &lupine_conn_cache_mutex() {
+  return lupine_leaked<std::mutex>([] {});
 }
 
-static libcuckoo::cuckoohash_map<conn_t *, bool> &
-lupine_device_snapshot_attempts() {
-  static auto *attempts = new libcuckoo::cuckoohash_map<conn_t *, bool>();
-  return *attempts;
+static lupine_conn_cache_slot *lupine_conn_caches() {
+  static auto *slots = new lupine_conn_cache_slot[kLupineMaxConns]();
+  return slots;
 }
 
-// Unlike the virtual device table, this includes devices hidden by the client's
-// CUDA_VISIBLE_DEVICES: a CUlibrary is available to all contexts on its server.
-static libcuckoo::cuckoohash_map<conn_t *, std::vector<unsigned>> &
-lupine_server_compute_capabilities() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<conn_t *, std::vector<unsigned>>();
-  return *cache;
+static lupine_conn_cache_slot *lupine_conn_slot(conn_t *conn) {
+  if (!conn || static_cast<unsigned>(conn->logical_index) >= kLupineMaxConns)
+    return nullptr;
+  auto &slot = lupine_conn_caches()[conn->logical_index];
+  if (slot.conn.load(std::memory_order_acquire) == conn)
+    return &slot;
+  std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+  if (slot.conn.load(std::memory_order_relaxed) != conn)
+    slot.reset(conn);
+  return &slot;
+}
+
+static void lupine_reset_conn_cache(conn_t *conn) {
+  if (!conn || static_cast<unsigned>(conn->logical_index) >= kLupineMaxConns)
+    return;
+  std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+  lupine_conn_caches()[conn->logical_index].reset(nullptr);
+}
+
+struct lupine_cached_device_info {
+  std::atomic<uint64_t> attrs[kLupineMaxDevAttrs]{};
+  std::atomic<bool> has_snapshot{false};
+  lupine_device_snapshot_info snapshot{};
+};
+
+static std::atomic<lupine_cached_device_info *>
+    lupine_device_caches[kLupineMaxCachedDevices]{};
+
+static lupine_cached_device_info *lupine_ensure_device_cache(int dev) {
+  if (static_cast<unsigned>(dev) >= kLupineMaxCachedDevices)
+    return nullptr;
+  if (auto *p = lupine_device_caches[dev].load(std::memory_order_acquire))
+    return p;
+  std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+  auto *p = lupine_device_caches[dev].load(std::memory_order_relaxed);
+  if (!p)
+    lupine_device_caches[dev].store(p = new lupine_cached_device_info(),
+                                    std::memory_order_release);
+  return p;
+}
+
+static bool lupine_dev_attr_get(int dev, int attrib, int *out) {
+  if (static_cast<unsigned>(dev) >= kLupineMaxCachedDevices ||
+      static_cast<unsigned>(attrib) >= kLupineMaxDevAttrs)
+    return false;
+  auto *p = lupine_device_caches[dev].load(std::memory_order_acquire);
+  return p != nullptr && lupine_atomic_u32_load(p->attrs[attrib], out);
 }
 
 // PyTorch's pin-memory path polls cuDevicePrimaryCtxGetState continuously
@@ -513,153 +587,178 @@ lupine_server_compute_capabilities() {
 // per-connection server process can only change through this client's own
 // RPCs, so the state is cached per device and invalidated by the manual
 // wrappers of the four mutators (retain/release/reset/set-flags).
-struct lupine_primary_ctx_state {
-  unsigned int flags = 0;
-  int active = 0;
+static std::atomic<uint64_t>
+    lupine_primary_ctx_states[kLupineMaxCachedDevices]{};
+
+void lupine_invalidate_primary_ctx_state(CUdevice dev) {
+  if (static_cast<unsigned>(dev) < kLupineMaxCachedDevices)
+    lupine_primary_ctx_states[dev].store(0, std::memory_order_release);
+}
+
+bool lupine_primary_ctx_state_cache_lookup(conn_t *conn, CUdevice dev,
+                                           unsigned int *flags, int *active) {
+  if (conn == nullptr || static_cast<unsigned>(dev) >= kLupineMaxCachedDevices)
+    return false;
+  uint64_t raw = lupine_primary_ctx_states[dev].load(std::memory_order_acquire);
+  if (static_cast<int64_t>(raw) >= 0)
+    return false;
+  *flags = static_cast<unsigned int>(raw);
+  *active = static_cast<int>(static_cast<int64_t>(raw << 1) >> 33);
+  return true;
+}
+
+void lupine_primary_ctx_state_cache_insert(conn_t *conn, CUdevice dev,
+                                           unsigned int flags, int active) {
+  if (conn != nullptr && static_cast<unsigned>(dev) < kLupineMaxCachedDevices) {
+    uint64_t raw =
+        (uint64_t{1} << 63) |
+        ((static_cast<uint64_t>(static_cast<uint32_t>(active)) & 0x7fffffffULL)
+         << 32) |
+        flags;
+    lupine_primary_ctx_states[dev].store(raw, std::memory_order_release);
+  }
+}
+
+static auto &lupine_kernel_function_cache() {
+  return lupine_leaked<
+      lupine_conc_map<lupine_kernel_function_key, CUfunction, lupine_key_hash>>(
+      [] {});
+}
+
+static auto &lupine_occupancy_cache() {
+  return lupine_leaked<
+      lupine_conc_map<lupine_occupancy_key, int, lupine_key_hash>>([] {});
+}
+
+template <typename T, size_t InlineCount> struct lupine_inline_buf {
+  T inline_storage[InlineCount];
+  std::unique_ptr<T[]> heap_storage;
+  T *alloc(size_t count) {
+    if (count <= InlineCount) {
+      return inline_storage;
+    }
+    heap_storage.reset(new (std::nothrow) T[count]);
+    return heap_storage.get();
+  }
 };
 
-static libcuckoo::cuckoohash_map<int, lupine_primary_ctx_state> &
-lupine_primary_ctx_state_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<int, lupine_primary_ctx_state>();
-  return *cache;
-}
+template <typename T, size_t InlineCount> struct lupine_inline_vec {
+  T inline_storage[InlineCount];
+  std::vector<T> overflow;
+  size_t count = 0;
+  const T *data() const {
+    return overflow.empty() ? inline_storage : overflow.data();
+  }
+  bool push(const T &value) {
+    if (overflow.empty() && count < InlineCount) {
+      inline_storage[count++] = value;
+      return true;
+    }
+    try {
+      if (overflow.empty()) {
+        overflow.reserve(InlineCount * 2);
+        overflow.assign(inline_storage, inline_storage + count);
+      }
+      overflow.push_back(value);
+      ++count;
+      return true;
+    } catch (const std::bad_alloc &) {
+      return false;
+    }
+  }
+};
 
-static void lupine_invalidate_primary_ctx_state(CUdevice dev) {
-  lupine_primary_ctx_state_cache().erase(static_cast<int>(dev));
-}
+struct lupine_wire_attribute_record {
+  CUresult result = CUDA_ERROR_UNKNOWN;
+  int attribute = 0;
+  int value = 0;
+};
+static_assert(sizeof(lupine_wire_attribute_record) == 12);
 
-static libcuckoo::cuckoohash_map<lupine_kernel_function_key, CUfunction,
-                                 lupine_kernel_function_key_hash> &
-lupine_kernel_function_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_kernel_function_key, CUfunction,
-                                    lupine_kernel_function_key_hash>();
-  return *cache;
-}
-
-static libcuckoo::cuckoohash_map<lupine_occupancy_key, int,
-                                 lupine_occupancy_key_hash> &
-lupine_occupancy_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_occupancy_key, int,
-                                    lupine_occupancy_key_hash>();
-  return *cache;
-}
-
-static libcuckoo::cuckoohash_map<lupine_kernel_attribute_key, int,
-                                 lupine_kernel_attribute_key_hash> &
-lupine_kernel_attribute_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_kernel_attribute_key, int,
-                                    lupine_kernel_attribute_key_hash>();
-  return *cache;
-}
-
-static libcuckoo::cuckoohash_map<lupine_function_attribute_key, int,
-                                 lupine_function_attribute_key_hash> &
-lupine_function_attribute_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_function_attribute_key, int,
-                                    lupine_function_attribute_key_hash>();
-  return *cache;
-}
-
-static int lupine_read_function_attributes(conn_t *conn, lupine_route route,
-                                           CUfunction function) {
-  int route_id = lupine_route_identity(route);
+// Snapshot responses carry the same (status, attribute, value) records for
+// functions and kernels. They populate queried values, never last-set values.
+template <typename Key>
+static int lupine_read_attributes(conn_t *conn, Key key) {
   uint32_t attribute_count = 0;
-  if (rpc_read_buffer(conn, &attribute_count, sizeof(attribute_count)) < 0) {
+  if (rpc_read(conn, &attribute_count, sizeof(attribute_count)) < 0 ||
+      attribute_count > 64 * 1024) {
+    return -1;
+  }
+  if (attribute_count == 0) {
+    return 0;
+  }
+  lupine_inline_buf<lupine_wire_attribute_record, 64> buf;
+  lupine_wire_attribute_record *records = buf.alloc(attribute_count);
+  if (!records ||
+      rpc_read(conn, records, attribute_count * sizeof(*records)) < 0) {
     return -1;
   }
   for (uint32_t i = 0; i < attribute_count; ++i) {
-    CUresult result = CUDA_ERROR_UNKNOWN;
-    int attribute = 0;
-    int value = 0;
-    if (rpc_read_buffer(conn, &result, sizeof(result)) < 0 ||
-        rpc_read_buffer(conn, &attribute, sizeof(attribute)) < 0 ||
-        rpc_read_buffer(conn, &value, sizeof(value)) < 0) {
-      return -1;
+    if (records[i].result == CUDA_SUCCESS) {
+      key.attribute = records[i].attribute;
+      lupine_attribute_set(key, records[i].value);
     }
-    if (result != CUDA_SUCCESS) {
-      continue;
-    }
-    lupine_function_attribute_cache().insert_or_assign(
-        lupine_function_attribute_key{route_id, function, attribute}, value);
   }
   return 0;
 }
 
-static int lupine_read_kernel_attributes(conn_t *conn, lupine_route route,
-                                         CUkernel kernel, CUdevice device) {
-  int route_id = lupine_route_identity(route);
-  uint32_t attribute_count = 0;
-  if (rpc_read_buffer(conn, &attribute_count, sizeof(attribute_count)) < 0) {
-    return -1;
-  }
-  for (uint32_t i = 0; i < attribute_count; ++i) {
-    CUresult result = CUDA_ERROR_UNKNOWN;
-    int attribute = 0;
-    int value = 0;
-    if (rpc_read_buffer(conn, &result, sizeof(result)) < 0 ||
-        rpc_read_buffer(conn, &attribute, sizeof(attribute)) < 0 ||
-        rpc_read_buffer(conn, &value, sizeof(value)) < 0) {
-      return -1;
-    }
-    if (result != CUDA_SUCCESS) {
-      continue;
-    }
-    lupine_kernel_attribute_cache().insert_or_assign(
-        lupine_kernel_attribute_key{route_id, kernel, attribute, device},
-        value);
-  }
-  return 0;
+static auto &lupine_param_info_cache() {
+  return lupine_leaked<lupine_conc_map<
+      lupine_param_info_key, lupine_param_info_value, lupine_key_hash>>([] {});
 }
 
-static libcuckoo::cuckoohash_map<lupine_param_info_key, lupine_param_info_value,
-                                 lupine_param_info_key_hash> &
-lupine_param_info_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_param_info_key,
-                                    lupine_param_info_value,
-                                    lupine_param_info_key_hash>();
-  return *cache;
+static auto &lupine_param_layout_cache() {
+  return lupine_leaked<lupine_conc_map<
+      lupine_param_layout_key, std::shared_ptr<const lupine_param_layout>,
+      lupine_key_hash>>([] {});
 }
 
-static libcuckoo::cuckoohash_map<lupine_param_layout_key, size_t,
-                                 lupine_param_layout_key_hash> &
-lupine_param_layout_count_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_param_layout_key, size_t,
-                                    lupine_param_layout_key_hash>();
-  return *cache;
+static std::shared_ptr<const lupine_param_layout>
+lupine_make_param_layout(const lupine_param_info_value *params, size_t count) {
+  auto layout = std::make_shared<lupine_param_layout>();
+  layout->sizes.resize(count);
+  layout->offsets.resize(count);
+  for (size_t i = 0; i < count; ++i) {
+    layout->offsets[i] = params[i].offset;
+    layout->sizes[i] = params[i].size;
+  }
+  return layout;
 }
+
+template <typename Handle, typename Value> struct lupine_named_handle_cache {
+  struct bucket {
+    std::deque<std::string> owned;
+    std::unordered_map<std::string_view, Value> by_name;
+  };
+  lupine_conc_map<Handle, bucket> map;
+
+  bool find(Handle h, std::string_view name, Value &out) const {
+    if (map.empty_fast())
+      return false;
+    std::shared_lock<std::shared_mutex> lock(map.mu);
+    auto it = map.map.find(h);
+    if (it == map.map.end())
+      return false;
+    auto nit = it->second.by_name.find(name);
+    return nit != it->second.by_name.end() && (out = nit->second, true);
+  }
+  void insert(Handle h, std::string name, Value v) {
+    std::unique_lock<std::shared_mutex> lock(map.mu);
+    auto &b = map.map[h];
+    if (auto it = b.by_name.find(name); it != b.by_name.end())
+      it->second = v;
+    else
+      b.owned.push_back(std::move(name)), b.by_name.emplace(b.owned.back(), v);
+    map.count.store(map.map.size(), std::memory_order_release);
+  }
+  void erase_handle(Handle h) { map.erase(h); }
+  void clear() { map.clear(); }
+};
 
 // Filled from library-load responses; serves cuLibraryGetKernel without a
 // round trip.
-struct lupine_library_kernel_name_key {
-  CUlibrary library = nullptr;
-  std::string name;
-
-  bool operator==(const lupine_library_kernel_name_key &other) const {
-    return library == other.library && name == other.name;
-  }
-};
-
-struct lupine_library_kernel_name_key_hash {
-  size_t operator()(const lupine_library_kernel_name_key &key) const {
-    return reinterpret_cast<uintptr_t>(key.library) ^
-           std::hash<std::string>()(key.name);
-  }
-};
-
-static libcuckoo::cuckoohash_map<lupine_library_kernel_name_key, CUkernel,
-                                 lupine_library_kernel_name_key_hash> &
-lupine_library_kernel_names() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_library_kernel_name_key, CUkernel,
-                                    lupine_library_kernel_name_key_hash>();
-  return *cache;
+static auto &lupine_library_kernel_names() {
+  return lupine_leaked<lupine_named_handle_cache<CUlibrary, CUkernel>>([] {});
 }
 
 // Filled from module-load responses; serves cuModuleGetFunction without a
@@ -669,49 +768,24 @@ lupine_library_kernel_names() {
 // that holds it drops the whole cache. Those are the only ways the server frees
 // a module handle, so a recycled one never resolves against the functions of
 // the module that held it before.
-struct lupine_module_function_name_key {
-  CUmodule module = nullptr;
-  std::string name;
-
-  bool operator==(const lupine_module_function_name_key &other) const {
-    return module == other.module && name == other.name;
-  }
-};
-
-struct lupine_module_function_name_key_hash {
-  size_t operator()(const lupine_module_function_name_key &key) const {
-    return reinterpret_cast<uintptr_t>(key.module) ^
-           std::hash<std::string>()(key.name);
-  }
-};
-
-static libcuckoo::cuckoohash_map<lupine_module_function_name_key, CUfunction,
-                                 lupine_module_function_name_key_hash> &
-lupine_module_function_names() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<lupine_module_function_name_key, CUfunction,
-                                    lupine_module_function_name_key_hash>();
-  return *cache;
+static auto &lupine_module_function_names() {
+  return lupine_leaked<lupine_named_handle_cache<CUmodule, CUfunction>>([] {});
 }
 
 static std::mutex &lupine_library_kernel_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
-static std::vector<std::unique_ptr<unsigned char[]>> &
-lupine_private_6e16_nodes() {
+static auto &lupine_private_6e16_nodes() {
   // cuFFT keeps these opaque nodes for the lifetime of its plans. Keep every
   // client-side proxy at a stable address until process exit as well; a small
   // ring aliases live nodes once a sufficiently large or multi-GPU plan asks
   // the driver to enumerate more functions.
-  static auto *nodes = new std::vector<std::unique_ptr<unsigned char[]>>();
-  return *nodes;
+  return lupine_leaked<std::vector<std::unique_ptr<unsigned char[]>>>([] {});
 }
 
 static std::mutex &lupine_private_6e16_node_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 static unsigned char *lupine_allocate_private_6e16_node() {
@@ -730,34 +804,48 @@ static unsigned char *lupine_allocate_private_6e16_node() {
   return address;
 }
 
+static std::atomic<size_t> lupine_library_kernel_count{0};
+static std::atomic<size_t> lupine_private_node_count{0};
+
 static std::mutex &lupine_private_node_mutex() {
   static std::mutex mutex;
   return mutex;
 }
 
-static std::mutex &lupine_graph_kernel_node_params_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+static bool lupine_handle_is_lupine(void *candidate) {
+  if (candidate == nullptr) {
+    return false;
+  }
+  return lupine_real_dlsym(candidate, "cuInit") ==
+             reinterpret_cast<void *>(&cuInit) ||
+         lupine_real_dlsym(candidate, "lupine_prepare_rpc") != nullptr;
 }
 
-struct lupine_graph_kernel_node_params_storage {
-  size_t count = 0;
-  void **params = nullptr;
-
-  ~lupine_graph_kernel_node_params_storage() {
-    for (size_t i = 0; i < count; ++i) {
-      std::free(params[i]);
-    }
-    std::free(params);
+static void *lupine_try_open_local_libcuda(const char *path) {
+  if (path == nullptr || path[0] == '\0') {
+    return nullptr;
   }
-};
-
-static std::unordered_map<
-    CUgraphNode, std::shared_ptr<lupine_graph_kernel_node_params_storage>> &
-lupine_graph_kernel_node_params_cache() {
-  static auto *cache = new std::unordered_map<
-      CUgraphNode, std::shared_ptr<lupine_graph_kernel_node_params_storage>>();
-  return *cache;
+#if defined(_WIN32)
+  HMODULE candidate = LoadLibraryA(path);
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  if (lupine_handle_is_lupine(reinterpret_cast<void *>(candidate))) {
+    FreeLibrary(candidate);
+    return nullptr;
+  }
+  return reinterpret_cast<void *>(candidate);
+#else
+  void *candidate = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  if (lupine_handle_is_lupine(candidate)) {
+    dlclose(candidate);
+    return nullptr;
+  }
+  return candidate;
+#endif
 }
 
 static void *lupine_local_libcuda_handle() {
@@ -769,11 +857,9 @@ static void *lupine_local_libcuda_handle() {
 #endif
     const char *override_path = getenv("LUPINE_REAL_LIBCUDA");
 #if defined(_WIN32)
-    if (override_path != nullptr && override_path[0] != '\0') {
-      handle = reinterpret_cast<void *>(LoadLibraryA(override_path));
-      if (handle != nullptr) {
-        return;
-      }
+    handle = lupine_try_open_local_libcuda(override_path);
+    if (handle != nullptr) {
+      return;
     }
     char system_directory[MAX_PATH + 1] = {};
     UINT length = GetSystemDirectoryA(system_directory, MAX_PATH);
@@ -782,7 +868,7 @@ static void *lupine_local_libcuda_handle() {
     }
     std::string path(system_directory, length);
     path += "\\nvcuda.dll";
-    handle = reinterpret_cast<void *>(LoadLibraryA(path.c_str()));
+    handle = lupine_try_open_local_libcuda(path.c_str());
 #else
     const char *paths[] = {
         override_path,
@@ -795,10 +881,7 @@ static void *lupine_local_libcuda_handle() {
         nullptr,
     };
     for (const char *path : paths) {
-      if (path == nullptr || path[0] == '\0') {
-        continue;
-      }
-      handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+      handle = lupine_try_open_local_libcuda(path);
       if (handle != nullptr) {
         return;
       }
@@ -824,103 +907,107 @@ extern "C" void *lupine_real_cuda_symbol(const char *name) {
 // forwarded ones get the server's own state.
 static std::atomic<bool> lupine_cuda_initialized{false};
 
-static bool lupine_cuda_is_initialized() {
+bool lupine_cuda_is_initialized() {
   return lupine_cuda_initialized.load(std::memory_order_acquire);
-}
-
-static libcuckoo::cuckoohash_map<conn_t *, bool> &lupine_initialized_conns() {
-  static auto *conns = new libcuckoo::cuckoohash_map<conn_t *, bool>();
-  return *conns;
 }
 
 // Every library calls cuInit; the server stays initialized, so one success
 // per connection answers the rest. The driver still rejects non-zero flags.
 static CUresult lupine_remote_cuInit(conn_t *conn, unsigned int flags) {
-  if (flags == 0 && lupine_initialized_conns().contains(conn)) {
+  auto *slot = lupine_conn_slot(conn);
+  if (flags == 0 && slot && slot->initialized.load(std::memory_order_acquire))
     return CUDA_SUCCESS;
-  }
+  uint64_t gen = slot ? slot->gen.load(std::memory_order_acquire) : 0;
   CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuInit) < 0 ||
       rpc_write(conn, &flags, sizeof(flags)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (result == CUDA_SUCCESS) {
-    lupine_initialized_conns().insert(conn, true);
+  if (result == CUDA_SUCCESS && slot) {
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    if (slot->valid(conn, gen))
+      slot->initialized.store(true, std::memory_order_release);
   }
   return result;
 }
 
 // The driver version and module loading mode are fixed for the life of the
 // server process, so one reply per connection answers every library's query.
-static libcuckoo::cuckoohash_map<conn_t *, int> &lupine_driver_version_cache() {
-  static auto *cache = new libcuckoo::cuckoohash_map<conn_t *, int>();
-  return *cache;
+static thread_local uint64_t lupine_tls_u32_gen[2][kLupineMaxConns];
+
+template <typename T>
+static bool lupine_conn_u32_lookup(conn_t *conn, int k, T *out) {
+  auto *s = lupine_conn_slot(conn);
+  if (!s)
+    return false;
+  if (lupine_atomic_u32_load(s->u32[k], out))
+    return true;
+  lupine_tls_u32_gen[k][conn->logical_index] =
+      s->gen.load(std::memory_order_acquire);
+  return false;
 }
 
-static libcuckoo::cuckoohash_map<conn_t *, CUmoduleLoadingMode> &
-lupine_loading_mode_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<conn_t *, CUmoduleLoadingMode>();
-  return *cache;
+template <typename T>
+static void lupine_conn_u32_insert(conn_t *conn, int k, T val) {
+  if (auto *s = lupine_conn_slot(conn)) {
+    uint64_t g = std::exchange(lupine_tls_u32_gen[k][conn->logical_index], 0);
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    if (s->valid(conn, g))
+      lupine_atomic_u32_store(s->u32[k], val);
+  }
 }
 
-extern "C" CUresult cuDriverGetVersion(int *driverVersion) {
-  lupine_route route = lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuDriverGetVersion", driverVersion);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (driverVersion != nullptr &&
-      lupine_driver_version_cache().find(conn, *driverVersion)) {
-    return CUDA_SUCCESS;
-  }
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDriverGetVersion) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, driverVersion, sizeof(int)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && driverVersion != nullptr) {
-    lupine_driver_version_cache().insert_or_assign(conn, *driverVersion);
-  }
-  return return_value;
+bool lupine_driver_version_cache_lookup(conn_t *conn, int *driverVersion) {
+  return lupine_conn_u32_lookup(conn, 0, driverVersion);
 }
 
-extern "C" CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
-  lupine_route route = lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuModuleGetLoadingMode", mode);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (mode != nullptr && lupine_loading_mode_cache().find(conn, *mode)) {
-    return CUDA_SUCCESS;
-  }
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleGetLoadingMode) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, mode, sizeof(CUmoduleLoadingMode)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && mode != nullptr) {
-    lupine_loading_mode_cache().insert_or_assign(conn, *mode);
-  }
-  return return_value;
+void lupine_driver_version_cache_insert(conn_t *conn, int driverVersion) {
+  lupine_conn_u32_insert(conn, 0, driverVersion);
+}
+
+bool lupine_loading_mode_cache_lookup(conn_t *conn, CUmoduleLoadingMode *mode) {
+  return lupine_conn_u32_lookup(conn, 1, mode);
+}
+
+void lupine_loading_mode_cache_insert(conn_t *conn, CUmoduleLoadingMode mode) {
+  lupine_conn_u32_insert(conn, 1, mode);
+}
+
+static std::mutex &lupine_local_cuinit_mutex() {
+  return lupine_leaked<std::mutex>([] {});
 }
 
 extern "C" CUresult cuInit(unsigned int flags) {
   CUresult first_error = CUDA_SUCCESS;
   bool initialized_any = false;
   if (lupine_local_cuda_available()) {
-    CUresult result = lupine_call_real_cuda_fn("cuInit", flags);
+    // lupine_apply_visible_devices filters the combined local + remote device
+    // table once. Hide CUDA_VISIBLE_DEVICES while initializing the local
+    // driver so it does not pre-filter or reject local devices beforehand.
+    CUresult result = CUDA_ERROR_UNKNOWN;
+    {
+      std::lock_guard<std::mutex> lock(lupine_local_cuinit_mutex());
+      const char *raw_visible = getenv("CUDA_VISIBLE_DEVICES");
+      const bool had_visible = raw_visible != nullptr;
+      std::string saved_visible = had_visible ? raw_visible : "";
+      if (had_visible) {
+#ifdef _WIN32
+        _putenv_s("CUDA_VISIBLE_DEVICES", "");
+#else
+        unsetenv("CUDA_VISIBLE_DEVICES");
+#endif
+      }
+      result = lupine_call_real_cuda_fn("cuInit", flags);
+      if (had_visible) {
+#ifdef _WIN32
+        _putenv_s("CUDA_VISIBLE_DEVICES", saved_visible.c_str());
+#else
+        setenv("CUDA_VISIBLE_DEVICES", saved_visible.c_str(), 1);
+#endif
+      }
+    }
     if (result != CUDA_SUCCESS && first_error == CUDA_SUCCESS) {
       first_error = result;
     } else if (result == CUDA_SUCCESS) {
@@ -945,223 +1032,59 @@ extern "C" CUresult cuInit(unsigned int flags) {
   if (first_error != CUDA_SUCCESS) {
     return first_error;
   }
-  return getenv("LUPINE_SERVER") != nullptr ? CUDA_ERROR_DEVICE_UNAVAILABLE
-                                            : CUDA_ERROR_NO_DEVICE;
-}
-
-extern "C" CUresult cuDeviceGetCount(int *count) {
-  return lupine_virtual_device_count(count);
-}
-
-extern "C" CUresult cuDeviceGet(CUdevice *device, int ordinal) {
-  return lupine_virtual_device_for_ordinal(device, ordinal);
-}
-
-extern "C" CUresult cuDeviceGetP2PAttribute(int *value,
-                                            CUdevice_P2PAttribute attrib,
-                                            CUdevice srcDevice,
-                                            CUdevice dstDevice) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  if (srcDevice == dstDevice) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-
-  lupine_route src_route = lupine_route_for_device(&srcDevice);
-  lupine_route dst_route = lupine_route_for_device(&dstDevice);
-  if (src_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
-      dst_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (src_route.kind == LUPINE_ROUTE_INVALID ||
-      dst_route.kind == LUPINE_ROUTE_INVALID) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-
-  if (!lupine_routes_share_server(src_route, dst_route)) {
-    *value = 0;
-    return CUDA_SUCCESS;
-  }
-  if (lupine_route_is_local(src_route)) {
-    return lupine_call_real_cuda_fn("cuDeviceGetP2PAttribute", value, attrib,
-                                    srcDevice, dstDevice);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(src_route);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetP2PAttribute) < 0 ||
-      rpc_write(conn, value, sizeof(*value)) < 0 ||
-      rpc_write(conn, &attrib, sizeof(attrib)) < 0 ||
-      rpc_write(conn, &srcDevice, sizeof(srcDevice)) < 0 ||
-      rpc_write(conn, &dstDevice, sizeof(dstDevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, value, sizeof(*value)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
-}
-
-extern "C" CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev,
-                                          CUdevice peerDev) {
-  if (canAccessPeer == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUdevice peer = peerDev;
-  lupine_route route = lupine_route_for_device(&dev);
-  lupine_route peer_route = lupine_route_for_device(&peer);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
-      peer_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (lupine_route_is_local(route)) {
-    if (!lupine_route_is_local(peer_route)) {
-      *canAccessPeer = 0;
-      return CUDA_SUCCESS;
-    }
-    return lupine_call_real_cuda_fn("cuDeviceCanAccessPeer", canAccessPeer, dev,
-                                    peer);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (conn == nullptr) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (!lupine_translate_device_for_conn(conn, &peerDev)) {
-    *canAccessPeer = 0;
-    return CUDA_SUCCESS;
-  }
-
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceCanAccessPeer) < 0 ||
-      rpc_write(conn, canAccessPeer, sizeof(*canAccessPeer)) < 0 ||
-      rpc_write(conn, &dev, sizeof(dev)) < 0 ||
-      rpc_write(conn, &peerDev, sizeof(peerDev)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, canAccessPeer, sizeof(*canAccessPeer)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
-}
-
-extern "C" CUresult cuCtxEnablePeerAccess(CUcontext peerContext,
-                                          unsigned int flags) {
-  lupine_route current_route = lupine_route_for_current_context();
-  lupine_route peer_route = lupine_route_for_context(peerContext);
-  if (lupine_route_identity(current_route) !=
-      lupine_route_identity(peer_route)) {
-    return CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
-  }
-  if (lupine_route_is_local(current_route)) {
-    return lupine_call_real_cuda_fn("cuCtxEnablePeerAccess", peerContext,
-                                    flags);
-  }
-  conn_t *conn = lupine_route_remote_conn(current_route);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxEnablePeerAccess) < 0 ||
-      rpc_write(conn, &peerContext, sizeof(peerContext)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
-}
-
-extern "C" CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
-  lupine_route current_route = lupine_route_for_current_context();
-  lupine_route peer_route = lupine_route_for_context(peerContext);
-  if (lupine_route_identity(current_route) !=
-      lupine_route_identity(peer_route)) {
-    return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
-  }
-  if (lupine_route_is_local(current_route)) {
-    return lupine_call_real_cuda_fn("cuCtxDisablePeerAccess", peerContext);
-  }
-  conn_t *conn = lupine_route_remote_conn(current_route);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxDisablePeerAccess) < 0 ||
-      rpc_write(conn, &peerContext, sizeof(peerContext)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
+  // A server is configured, or a connection library may name one.
+  return getenv("LUPINE_SERVER") != nullptr ||
+                 getenv("LUPINE_CONNECTION_LIBRARY") != nullptr
+             ? CUDA_ERROR_DEVICE_UNAVAILABLE
+             : CUDA_ERROR_NO_DEVICE;
 }
 
 static void lupine_record_library_image(CUlibrary library, lupine_route route,
                                         uint32_t kind,
-                                        std::vector<unsigned char> &&image,
-                                        const void *code) {
+                                        const unsigned char *image,
+                                        size_t image_size, const void *code) {
   int route_id = lupine_route_identity(route);
-  if (library == nullptr || image.empty() || route_id == -2 ||
-      !lupine_devices_span_routes()) {
+  if (library == nullptr || image == nullptr || image_size == 0 ||
+      route_id == -2 || !lupine_devices_span_routes()) {
     return;
   }
   std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
   lupine_library_images()[library] = {
-      kind, code, std::move(image), {{route_id, library}}};
+      kind,
+      code,
+      std::vector<unsigned char>(image, image + image_size),
+      {{route_id, library}}};
 }
 
 static void lupine_cache_library_kernel(CUkernel kernel, CUlibrary library,
                                         std::string name, lupine_route route) {
   std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-  auto &record = lupine_library_kernels()[kernel];
+  auto &kernels = lupine_library_kernels();
+  auto &record = kernels[kernel];
   record.library = library;
   record.name = std::move(name);
   record.kernels_by_route[lupine_route_identity(route)] = kernel;
+  lupine_library_kernel_count.store(kernels.size(), std::memory_order_release);
 }
 
-extern "C" CUresult lupine_record_library_kernel(CUkernel kernel,
-                                                 CUlibrary library,
-                                                 const char *name,
-                                                 lupine_route route);
+bool lupine_try_cached_library_module(CUlibrary library, CUmodule *module) {
+  CUcontext context = nullptr;
+  if (cuCtxGetCurrent(&context) != CUDA_SUCCESS || context == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+  auto it = lupine_library_enumerations().find(library);
+  if (it == lupine_library_enumerations().end() ||
+      it->second.module == nullptr || it->second.context != context) {
+    return false;
+  }
+  *module = it->second.module;
+  return true;
+}
 
-extern "C" CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library,
-                                       const char *name) {
-  if (pKernel == nullptr || name == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_library(library);
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value =
-        lupine_call_real_cuda_fn("cuLibraryGetKernel", pKernel, library, name);
-    if (return_value == CUDA_SUCCESS && pKernel != nullptr) {
-      return_value =
-          lupine_record_library_kernel(*pKernel, library, name, route);
-    }
-    return return_value;
-  }
-  // Ownership recording and param-info warming already happened at snapshot
-  // time.
-  CUkernel cached = nullptr;
-  if (lupine_library_kernel_names().find(
-          lupine_library_kernel_name_key{library, std::string(name)}, cached)) {
-    *pKernel = cached;
-    return CUDA_SUCCESS;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  std::size_t name_len = std::strlen(name) + 1;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLibraryGetKernel) < 0 ||
-      rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
-      rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pKernel, sizeof(CUkernel)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && pKernel != nullptr) {
-    return_value = lupine_record_library_kernel(*pKernel, library, name, route);
-  }
-  return return_value;
+bool lupine_try_cached_library_kernel(CUlibrary library, const char *name,
+                                      CUkernel *kernel) {
+  return lupine_library_kernel_names().find(library, name, *kernel);
 }
 
 extern "C" CUresult lupine_record_library_kernel(CUkernel kernel,
@@ -1184,6 +1107,12 @@ extern "C" CUresult lupine_record_library_kernel(CUkernel kernel,
   return CUDA_SUCCESS;
 }
 
+static void lupine_cache_kernel_function(int route_id, CUcontext context,
+                                         CUkernel kernel, CUfunction function) {
+  lupine_kernel_function_cache().insert_or_assign(
+      lupine_kernel_function_key{route_id, context, kernel}, function);
+}
+
 static void lupine_record_library_function(CUfunction function,
                                            CUkernel kernel) {
   if (function == nullptr || kernel == nullptr) {
@@ -1203,8 +1132,10 @@ extern "C" void lupine_record_library_module(CUmodule module,
   if (module == nullptr || library == nullptr) {
     return;
   }
+  CUcontext context = nullptr;
+  (void)cuCtxGetCurrent(&context);
   std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-  lupine_library_modules()[module] = library;
+  lupine_library_modules()[module] = {library, context};
 }
 
 extern "C" CUresult lupine_record_module_function(CUfunction function,
@@ -1221,8 +1152,18 @@ extern "C" CUresult lupine_record_module_function(CUfunction function,
     std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
     auto &record = lupine_module_functions()[function];
     record.module = module;
+    if (record.name.empty()) {
+      record.name = name;
+    }
   }
   return CUDA_SUCCESS;
+}
+
+static void lupine_cache_param_layout(
+    uintptr_t handle, bool is_kernel,
+    const std::shared_ptr<const lupine_param_layout> &layout) {
+  lupine_param_layout_cache().insert_or_assign(
+      lupine_param_layout_key{handle, is_kernel}, layout);
 }
 
 static void lupine_prefetch_function_param_layout(CUfunction function,
@@ -1241,29 +1182,33 @@ static void lupine_prefetch_function_param_layout(CUfunction function,
   }
 
   uintptr_t handle = reinterpret_cast<uintptr_t>(function);
-  size_t index = 0;
+  lupine_inline_vec<lupine_param_info_value, 64> params;
   CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  for (;; ++index) {
-    size_t offset = 0;
-    size_t size = 0;
-    if (rpc_read_buffer(conn, &offset, sizeof(offset)) < 0 ||
-        rpc_read_buffer(conn, &size, sizeof(size)) < 0 ||
-        rpc_read_buffer(conn, &result, sizeof(result)) < 0) {
+  for (;;) {
+    size_t offset = 0, size = 0;
+    if (rpc_read(conn, &offset, sizeof(offset)) < 0 ||
+        rpc_read(conn, &size, sizeof(size)) < 0 ||
+        rpc_read(conn, &result, sizeof(result)) < 0) {
       return;
     }
     if (result != CUDA_SUCCESS) {
       break;
     }
-    lupine_param_info_cache().insert_or_assign(
-        lupine_param_info_key{handle, index, false},
-        lupine_param_info_value{offset, size});
+    if (!params.push({offset, size})) {
+      return;
+    }
   }
   if (rpc_read_end(conn) < 0) {
     return;
   }
   if (result == CUDA_ERROR_INVALID_VALUE) {
-    lupine_param_layout_count_cache().insert_or_assign(
-        lupine_param_layout_key{handle, false}, index);
+    lupine_cache_param_layout(
+        handle, false, lupine_make_param_layout(params.data(), params.count));
+  } else {
+    for (size_t i = 0; i < params.count; ++i) {
+      lupine_param_info_cache().insert_or_assign(
+          lupine_param_info_key{handle, i, false}, params.data()[i]);
+    }
   }
 }
 
@@ -1272,46 +1217,81 @@ static void lupine_prefetch_function_param_layout(CUfunction function,
 // of the three costs a round trip. A response that carries no functions (a
 // failed load, or a server whose driver cannot enumerate a module) leaves the
 // caches alone and every lookup falls back to its own request.
+static constexpr uint32_t LUPINE_PARAM_COUNT_UNKNOWN = UINT32_MAX;
+
+static int lupine_read_callable_wire_record(
+    conn_t *conn, int route_id, CUkernel *kernel_out, CUfunction *function_out,
+    std::string *name_out,
+    std::shared_ptr<const lupine_param_layout> *layout_out,
+    uint32_t *param_count_out) {
+  uint32_t name_length = 0;
+  if (rpc_read(conn, &name_length, sizeof(name_length)) < 0 ||
+      name_length == 0 || name_length > 64 * 1024) {
+    return -1;
+  }
+  lupine_inline_buf<char, 1024> name_buf;
+  char *name = name_buf.alloc(name_length);
+  if (!name || rpc_read(conn, name, name_length) < 0 ||
+      name[name_length - 1] != '\0') {
+    return -1;
+  }
+  if (kernel_out != nullptr &&
+      (rpc_read(conn, kernel_out, sizeof(*kernel_out)) < 0 ||
+       *kernel_out == nullptr)) {
+    return -1;
+  }
+  uint32_t param_count = 0;
+  if (rpc_read(conn, function_out, sizeof(*function_out)) < 0 ||
+      rpc_read(conn, &param_count, sizeof(param_count)) < 0) {
+    return -1;
+  }
+  const bool params_known = param_count != LUPINE_PARAM_COUNT_UNKNOWN;
+  const uint32_t wire_params = params_known ? param_count : 0;
+  if (wire_params > 64 * 1024) {
+    return -1;
+  }
+  lupine_inline_buf<lupine_param_info_value, 64> params_buf;
+  lupine_param_info_value *params_ptr = params_buf.alloc(wire_params);
+  if (!params_ptr ||
+      (wire_params != 0 &&
+       rpc_read(conn, params_ptr, wire_params * sizeof(*params_ptr)) < 0) ||
+      lupine_read_attributes(conn, lupine_function_attribute_key{
+                                       route_id, *function_out, 0}) < 0) {
+    return -1;
+  }
+  *name_out = std::string(name, name_length - 1);
+  *layout_out = params_known ? lupine_make_param_layout(params_ptr, wire_params)
+                             : nullptr;
+  *param_count_out = param_count;
+  return 0;
+}
+
 static int lupine_read_module_functions(conn_t *conn, CUmodule module,
                                         lupine_route route) {
   uint32_t count = 0;
   if (rpc_read(conn, &count, sizeof(count)) < 0 || count > 1024 * 1024) {
     return -1;
   }
+  int route_id = lupine_route_identity(route);
   for (uint32_t i = 0; i < count; ++i) {
-    uint32_t name_length = 0;
-    if (rpc_read(conn, &name_length, sizeof(name_length)) < 0 ||
-        name_length == 0 || name_length > 64 * 1024) {
-      return -1;
-    }
-    std::string name(name_length, '\0');
     CUfunction function = nullptr;
+    std::string name;
+    std::shared_ptr<const lupine_param_layout> layout;
     uint32_t param_count = 0;
-    if (rpc_read(conn, name.data(), name_length) < 0 || name.back() != '\0' ||
-        rpc_read(conn, &function, sizeof(function)) < 0 ||
-        rpc_read(conn, &param_count, sizeof(param_count)) < 0 ||
-        param_count > 64 * 1024) {
+    if (lupine_read_callable_wire_record(conn, route_id, nullptr, &function,
+                                         &name, &layout, &param_count) < 0) {
       return -1;
     }
-    name.resize(name_length - 1);
-    uintptr_t handle = reinterpret_cast<uintptr_t>(function);
-    for (uint32_t index = 0; index < param_count; ++index) {
-      lupine_param_info_value param = {};
-      if (rpc_read(conn, &param.offset, sizeof(param.offset)) < 0 ||
-          rpc_read(conn, &param.size, sizeof(param.size)) < 0) {
-        return -1;
-      }
-      lupine_param_info_cache().insert_or_assign(
-          lupine_param_info_key{handle, index, false}, param);
+    if (param_count != LUPINE_PARAM_COUNT_UNKNOWN) {
+      lupine_cache_param_layout(reinterpret_cast<uintptr_t>(function), false,
+                                layout);
     }
-    if (lupine_read_function_attributes(conn, route, function) < 0) {
-      return -1;
-    }
-    lupine_param_layout_count_cache().insert_or_assign(
-        lupine_param_layout_key{handle, false}, param_count);
     lupine_note_function_owner_route(function, route);
-    lupine_module_function_names().insert_or_assign(
-        lupine_module_function_name_key{module, std::move(name)}, function);
+    {
+      std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+      lupine_module_functions()[function] = {module, name};
+    }
+    lupine_module_function_names().insert(module, std::move(name), function);
   }
   return 0;
 }
@@ -1319,75 +1299,85 @@ static int lupine_read_module_functions(conn_t *conn, CUmodule module,
 static void lupine_prefill_function_attribute_snapshot(CUfunction function,
                                                        lupine_route route,
                                                        conn_t *conn) {
-  if (function == nullptr) {
-    return;
-  }
-
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn,
-                              LUPINE_RPC_lupineFunctionAttributeSnapshot) < 0 ||
-      rpc_write(conn, &function, sizeof(function)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_function_attributes(conn, route, function) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return;
-  }
+  if (function != nullptr && lupine_prepare_rpc(conn) >= 0 &&
+      rpc_write_start_request(
+          conn, LUPINE_RPC_lupineFunctionAttributeSnapshot) >= 0 &&
+      rpc_write(conn, &function, sizeof(function)) >= 0 &&
+      rpc_wait_for_response(conn) >= 0 &&
+      lupine_read_attributes(
+          conn, lupine_function_attribute_key{lupine_route_identity(route),
+                                              function, 0}) >= 0)
+    (void)rpc_read_end(conn);
 }
 
-extern "C" CUresult cuModuleGetFunction(CUfunction *function, CUmodule module,
-                                        const char *name) {
-  if (function == nullptr || name == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_module(module);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    result =
-        lupine_call_real_cuda_fn("cuModuleGetFunction", function, module, name);
-    if (result == CUDA_SUCCESS) {
-      (void)lupine_record_module_function(*function, module, name, route);
-      lupine_prefetch_function_param_layout(*function, route);
+// A library's module in a context holds the functions cuKernelGetFunction
+// returns for its kernels there, which the library's load already resolved.
+static bool lupine_library_module_function(CUmodule module, const char *name,
+                                           lupine_route route,
+                                           CUfunction *function) {
+  lupine_library_module owner;
+  {
+    std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+    auto it = lupine_library_modules().find(module);
+    if (it == lupine_library_modules().end()) {
+      return false;
     }
-    return result;
+    owner = it->second;
   }
+  CUkernel kernel = nullptr;
+  return lupine_library_kernel_names().find(owner.library, name, kernel) &&
+         lupine_kernel_function_cache().find(
+             lupine_kernel_function_key{lupine_route_identity(route),
+                                        owner.context, kernel},
+             *function);
+}
 
-  // Param-layout and attribute warming already happened at snapshot time. A
-  // name the snapshot does not hold still asks the server rather than
-  // answering CUDA_ERROR_NOT_FOUND from an enumeration this side cannot prove
-  // complete.
+bool lupine_try_cached_module_function(CUmodule module, const char *name,
+                                       lupine_route route,
+                                       CUfunction *function) {
   CUfunction cached = nullptr;
-  if (lupine_module_function_names().find(
-          lupine_module_function_name_key{module, std::string(name)}, cached)) {
-    *function = cached;
-    (void)lupine_record_module_function(cached, module, name, route);
-    return CUDA_SUCCESS;
+  if (!lupine_module_function_names().find(module, name, cached) &&
+      !lupine_library_module_function(module, name, route, &cached)) {
+    return false;
   }
+  *function = cached;
+  (void)lupine_record_module_function(cached, module, name, route);
+  return true;
+}
 
-  conn_t *conn = lupine_route_remote_conn(route);
-  size_t name_len = std::strlen(name) + 1;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleGetFunction) < 0 ||
-      rpc_write(conn, &module, sizeof(module)) < 0 ||
-      rpc_write(conn, &name_len, sizeof(name_len)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, function, sizeof(*function)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+void lupine_finish_module_get_function(CUfunction function, CUmodule module,
+                                       const char *name, lupine_route route) {
+  (void)lupine_record_module_function(function, module, name, route);
+  lupine_prefetch_function_param_layout(function, route);
+  if (!lupine_route_is_local(route)) {
+    lupine_prefill_function_attribute_snapshot(function, route,
+                                               lupine_route_remote_conn(route));
   }
-  if (result != CUDA_SUCCESS) {
-    return result;
-  }
-  (void)lupine_record_module_function(*function, module, name, route);
-  lupine_prefetch_function_param_layout(*function, route);
-  lupine_prefill_function_attribute_snapshot(*function, route, conn);
-  return result;
 }
 
 static int lupine_read_library(conn_t *conn, CUlibrary library);
 
-static CUresult lupine_load_recorded_library_on_route(CUlibrary source_library,
-                                                      lupine_route route,
-                                                      CUlibrary *library);
+static CUresult lupine_mmap_readonly_file(const char *path, void **mapping,
+                                          size_t *size) {
+  int fd = open(path, O_RDONLY | O_BINARY);
+  if (fd < 0) {
+    return CUDA_ERROR_FILE_NOT_FOUND;
+  }
+  // FILE_NOT_FOUND is reserved for open() failing.
+  lupine_file_stat st = {};
+  if (fstat(fd, &st) < 0) {
+    close(fd);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  if (st.st_size <= 0) {
+    close(fd);
+    return CUDA_ERROR_INVALID_IMAGE;
+  }
+  *size = static_cast<size_t>(st.st_size);
+  *mapping = mmap(nullptr, *size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  return *mapping == MAP_FAILED ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
 
 extern "C" CUresult cuModuleLoad(CUmodule *module, const char *fname) {
   if (module == nullptr || fname == nullptr) {
@@ -1404,28 +1394,11 @@ extern "C" CUresult cuModuleLoad(CUmodule *module, const char *fname) {
   }
 
   conn_t *conn = lupine_route_remote_conn(route);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
   void *mapping = MAP_FAILED;
   size_t mapped_size = 0;
-  int fd = open(fname, O_RDONLY | O_BINARY);
-  if (fd < 0) {
-    return CUDA_ERROR_FILE_NOT_FOUND;
-  }
-  // FILE_NOT_FOUND is reserved for open() failing.
-  lupine_file_stat st = {};
-  if (fstat(fd, &st) < 0) {
-    close(fd);
-    return CUDA_ERROR_OUT_OF_MEMORY;
-  }
-  if (st.st_size <= 0) {
-    close(fd);
-    return CUDA_ERROR_INVALID_IMAGE;
-  }
-  mapped_size = static_cast<size_t>(st.st_size);
-  mapping = mmap(nullptr, mapped_size, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-  if (mapping == MAP_FAILED) {
-    return CUDA_ERROR_OUT_OF_MEMORY;
+  CUresult result = lupine_mmap_readonly_file(fname, &mapping, &mapped_size);
+  if (result != CUDA_SUCCESS) {
+    return result;
   }
 
   bool failed = lupine_prepare_rpc(conn) < 0 ||
@@ -1447,9 +1420,11 @@ extern "C" CUresult cuModuleLoad(CUmodule *module, const char *fname) {
   return result;
 }
 
-static CUresult lupine_load_recorded_library_on_route(CUlibrary source_library,
-                                                      lupine_route route,
-                                                      CUlibrary *library) {
+// A library's modules and globals belong to a context, so they come from the
+// library as loaded on the current context's connection.
+extern "C" CUresult
+lupine_load_recorded_library_on_route(CUlibrary source_library,
+                                      lupine_route route, CUlibrary *library) {
   if (library == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
@@ -1530,15 +1505,20 @@ static CUresult lupine_load_recorded_library_on_route(CUlibrary source_library,
   return CUDA_SUCCESS;
 }
 
-static CUresult lupine_resolve_library_kernel_for_route(CUfunction function,
-                                                        lupine_route route,
-                                                        CUfunction *resolved) {
+static CUresult
+lupine_resolve_library_kernel_for_route(CUfunction function, lupine_route route,
+                                        CUfunction *resolved,
+                                        bool *is_kernel = nullptr) {
+  if (is_kernel != nullptr) {
+    *is_kernel = false;
+  }
   if (resolved == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
   *resolved = function;
   int route_id = lupine_route_identity(route);
-  if (function == nullptr || route_id == -2) {
+  if (function == nullptr ||
+      lupine_library_kernel_count.load(std::memory_order_acquire) == 0) {
     return CUDA_SUCCESS;
   }
 
@@ -1548,6 +1528,12 @@ static CUresult lupine_resolve_library_kernel_for_route(CUfunction function,
     auto it =
         lupine_library_kernels().find(reinterpret_cast<CUkernel>(function));
     if (it == lupine_library_kernels().end()) {
+      return CUDA_SUCCESS;
+    }
+    if (is_kernel != nullptr) {
+      *is_kernel = true;
+    }
+    if (route_id == -2) {
       return CUDA_SUCCESS;
     }
     auto cached = it->second.kernels_by_route.find(route_id);
@@ -1566,48 +1552,38 @@ static CUresult lupine_resolve_library_kernel_for_route(CUfunction function,
   }
 
   CUkernel kernel = nullptr;
-  if (lupine_route_is_local(route)) {
-    result = lupine_call_real_cuda_fn("cuLibraryGetKernel", &kernel, library,
-                                      record.name.c_str());
-  } else {
-    conn_t *conn = lupine_route_remote_conn(route);
-    std::size_t name_len = record.name.size() + 1;
-    if (lupine_prepare_rpc(conn) < 0 ||
-        rpc_write_start_request(conn, RPC_cuLibraryGetKernel) < 0 ||
-        rpc_write(conn, &library, sizeof(library)) < 0 ||
-        rpc_write(conn, &name_len, sizeof(name_len)) < 0 ||
-        rpc_write(conn, record.name.c_str(), name_len) < 0 ||
-        rpc_wait_for_response(conn) < 0 ||
-        rpc_read(conn, &kernel, sizeof(kernel)) < 0 ||
-        rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-      return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
-  }
+  result = cuLibraryGetKernel(&kernel, library, record.name.c_str());
   if (result != CUDA_SUCCESS || kernel == nullptr) {
     return result;
   }
 
   {
     std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-    lupine_library_kernels()[reinterpret_cast<CUkernel>(function)]
-        .kernels_by_route[route_id] = kernel;
-    auto &new_record = lupine_library_kernels()[kernel];
-    new_record.library = library;
-    new_record.name = record.name;
-    new_record.kernels_by_route[route_id] = kernel;
-  }
-  lupine_note_function_owner_route(reinterpret_cast<CUfunction>(kernel), route);
-  if (!lupine_route_is_local(route)) {
-    result = lupine_warm_kernel_param_info(kernel);
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
+    auto &kernels = lupine_library_kernels();
+    kernels[reinterpret_cast<CUkernel>(function)].kernels_by_route[route_id] =
+        kernel;
+    lupine_library_kernel_count.store(kernels.size(),
+                                      std::memory_order_release);
   }
   *resolved = reinterpret_cast<CUfunction>(kernel);
   return CUDA_SUCCESS;
 }
 
-static CUfunction lupine_translate_private_function(CUfunction function) {
+// Library kernels are context-independent, so a device-scoped kernel call
+// must name the kernel as loaded on that device's connection.
+extern "C" CUresult lupine_resolve_kernel_for_route(CUkernel *kernel,
+                                                    lupine_route route) {
+  CUfunction resolved = nullptr;
+  CUresult result = lupine_resolve_library_kernel_for_route(
+      reinterpret_cast<CUfunction>(*kernel), route, &resolved);
+  *kernel = reinterpret_cast<CUkernel>(resolved);
+  return result;
+}
+
+extern "C" CUfunction lupine_translate_private_function(CUfunction function) {
+  if (lupine_private_node_count.load(std::memory_order_acquire) == 0) {
+    return function;
+  }
   {
     std::lock_guard<std::mutex> lock(lupine_private_node_mutex());
     auto it = lupine_private_node_map().find(function);
@@ -1623,20 +1599,16 @@ static CUresult lupine_get_remote_private_module_node(CUcontext context,
                                                       CUfunction *server_node,
                                                       uint64_t *server_owner);
 
-extern "C" CUfunction
-lupine_translate_private_function_for_rpc(CUfunction function) {
-  return lupine_translate_private_function(function);
-}
-
-extern "C" bool
-lupine_device_attribute_is_virtualized(CUdevice_attribute attrib) {
+static bool lupine_device_attribute_is_virtualized(conn_t *conn,
+                                                   CUdevice_attribute attrib) {
   switch (attrib) {
   case CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM:
   case CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS:
   case CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES:
-  case CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS:
   case CU_DEVICE_ATTRIBUTE_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST:
     return true;
+  case CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS:
+    return !lupine_connection_supports_concurrent_managed_access(conn);
   default:
     return false;
   }
@@ -1648,13 +1620,23 @@ lupine_device_attribute_is_virtualized(CUdevice_attribute attrib) {
 // instead of one per query. Attempted once per connection; on any failure the
 // per-call RPC paths still work, so this is purely best-effort.
 static void lupine_prefill_device_snapshot(conn_t *conn) {
-  if (conn == nullptr ||
-      !lupine_device_snapshot_attempts().insert(conn, true)) {
+  auto *slot = lupine_conn_slot(conn);
+  if (slot == nullptr ||
+      slot->snapshot_attempted.load(std::memory_order_acquire)) {
     return;
+  }
+  uint64_t gen = 0;
+  {
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    if (slot->conn.load(std::memory_order_relaxed) != conn ||
+        slot->snapshot_attempted.exchange(true, std::memory_order_relaxed))
+      return;
+    gen = slot->gen.load(std::memory_order_relaxed);
   }
   CUresult result = CUDA_ERROR_UNKNOWN;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_lupineDeviceSnapshot) < 0 ||
+      rpc_write_start_request_on(conn, LUPINE_RPC_lupineDeviceSnapshot,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &result, sizeof(result)) < 0) {
     return;
@@ -1698,186 +1680,92 @@ static void lupine_prefill_device_snapshot(conn_t *conn) {
                                : 0);
     CUdevice local_dev =
         lupine_local_device_for_remote(conn, static_cast<CUdevice>(ordinal));
-    if (local_dev < 0) {
+    auto *dev_cache = lupine_ensure_device_cache(local_dev);
+    if (dev_cache == nullptr) {
       continue;
     }
     for (uint32_t pair = 0; pair < pair_count; ++pair) {
-      int attrib = static_cast<int>(pairs[pair * 2]);
-      int value = static_cast<int>(pairs[pair * 2 + 1]);
       if (lupine_device_attribute_is_virtualized(
-              static_cast<CUdevice_attribute>(attrib))) {
-        value = 0;
-      }
-      lupine_device_attribute_cache().insert_or_assign(
-          lupine_device_attribute_key{static_cast<int>(local_dev), attrib},
-          value);
+              conn, static_cast<CUdevice_attribute>(pairs[pair * 2])))
+        pairs[pair * 2 + 1] = 0;
     }
     info.name[sizeof(info.name) - 1] = '\0';
-    lupine_device_snapshot_cache().insert_or_assign(static_cast<int>(local_dev),
-                                                    info);
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    if (!slot->valid(conn, gen))
+      continue;
+    for (uint32_t pair = 0; pair < pair_count; ++pair) {
+      if (auto a = static_cast<unsigned>(pairs[pair * 2]);
+          a < kLupineMaxDevAttrs)
+        lupine_atomic_u32_store(dev_cache->attrs[a], pairs[pair * 2 + 1]);
+    }
+    dev_cache->snapshot = info;
+    dev_cache->has_snapshot.store(true, std::memory_order_release);
   }
   if (rpc_read_end(conn) >= 0) {
-    lupine_server_compute_capabilities().insert_or_assign(conn, capabilities);
+    auto caps =
+        std::make_shared<const std::vector<unsigned>>(std::move(capabilities));
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    if (slot->valid(conn, gen))
+      slot->capabilities = std::move(caps);
   }
 }
 
-extern "C" CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib,
-                                         CUdevice dev) {
-  if (pi == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuDeviceGetAttribute", pi, attrib,
-                                    remote_dev);
-  }
-  lupine_device_attribute_key key{static_cast<int>(dev),
-                                  static_cast<int>(attrib)};
-  if (lupine_device_attribute_cache().find(key, *pi)) {
-    return CUDA_SUCCESS;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
+bool lupine_device_attribute_cache_lookup(conn_t *conn, CUdevice dev,
+                                          CUdevice_attribute attrib, int *pi) {
+  if (conn == nullptr)
+    return false;
+  if (lupine_dev_attr_get(dev, attrib, pi))
+    return true;
   lupine_prefill_device_snapshot(conn);
-  if (lupine_device_attribute_cache().find(key, *pi)) {
-    return CUDA_SUCCESS;
-  }
-  CUresult return_value;
-  int value = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetAttribute) < 0 ||
-      rpc_write(conn, &attrib, sizeof(attrib)) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &value, sizeof(value)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    if (lupine_device_attribute_is_virtualized(attrib)) {
-      value = 0;
-    }
-    lupine_device_attribute_cache().insert_or_assign(key, value);
-    *pi = value;
-  }
-  return return_value;
+  return lupine_dev_attr_get(dev, attrib, pi);
 }
 
-extern "C" CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
-  if (name == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuDeviceGetName", name, len, remote_dev);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (len > 0) {
-    lupine_prefill_device_snapshot(conn);
-    lupine_device_snapshot_info info;
-    if (lupine_device_snapshot_cache().find(static_cast<int>(dev), info)) {
-      snprintf(name, static_cast<size_t>(len), "%s", info.name);
-      return CUDA_SUCCESS;
-    }
-  }
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetName) < 0 ||
-      rpc_write(conn, &len, sizeof(int)) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      (len * sizeof(char) != 0 &&
-       rpc_read(conn, name, len * sizeof(char)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+void lupine_device_attribute_cache_insert(conn_t *conn, CUdevice dev,
+                                          CUdevice_attribute attrib, int *pi) {
+  if (conn == nullptr)
+    return;
+  if (lupine_device_attribute_is_virtualized(conn, attrib))
+    *pi = 0;
+  if (static_cast<unsigned>(attrib) < kLupineMaxDevAttrs)
+    if (auto *p = lupine_ensure_device_cache(dev))
+      lupine_atomic_u32_store(p->attrs[attrib], *pi);
 }
 
-extern "C" CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev) {
-  if (uuid == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuDeviceGetUuid_v2", uuid, remote_dev);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
+template <typename Fn>
+static bool lupine_device_snapshot_with(conn_t *conn, CUdevice dev, Fn &&fn) {
+  if (conn == nullptr || static_cast<unsigned>(dev) >= kLupineMaxCachedDevices)
+    return false;
   lupine_prefill_device_snapshot(conn);
+  auto *p = lupine_device_caches[dev].load(std::memory_order_acquire);
+  if (p == nullptr || !p->has_snapshot.load(std::memory_order_acquire))
+    return false;
   lupine_device_snapshot_info info;
-  if (lupine_device_snapshot_cache().find(static_cast<int>(dev), info)) {
-    *uuid = info.uuid;
-    return CUDA_SUCCESS;
+  {
+    std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+    info = p->snapshot;
   }
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetUuid_v2) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 || rpc_read(conn, uuid, 16) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+  fn(info);
+  return true;
 }
 
-extern "C" CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
-  if (bytes == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuDeviceTotalMem_v2", bytes, remote_dev);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  lupine_prefill_device_snapshot(conn);
-  lupine_device_snapshot_info info;
-  if (lupine_device_snapshot_cache().find(static_cast<int>(dev), info)) {
-    *bytes = static_cast<size_t>(info.total_mem);
-    return CUDA_SUCCESS;
-  }
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceTotalMem_v2) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, bytes, sizeof(size_t)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+bool lupine_device_snapshot_lookup_name(conn_t *conn, CUdevice dev, char *name,
+                                        int len) {
+  return len > 0 && lupine_device_snapshot_with(conn, dev, [&](const auto &i) {
+           snprintf(name, static_cast<size_t>(len), "%s", i.name);
+         });
 }
 
-#ifdef cuDeviceGetUuid
-#undef cuDeviceGetUuid
-#endif
-extern "C" CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
-  return cuDeviceGetUuid_v2(uuid, dev);
+bool lupine_device_snapshot_lookup_uuid(conn_t *conn, CUdevice dev,
+                                        CUuuid *uuid) {
+  return lupine_device_snapshot_with(conn, dev,
+                                     [&](const auto &i) { *uuid = i.uuid; });
 }
 
-#ifdef cuDeviceTotalMem
-#undef cuDeviceTotalMem
-#endif
-extern "C" CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
-  return cuDeviceTotalMem_v2(bytes, dev);
+bool lupine_device_snapshot_lookup_total_mem(conn_t *conn, CUdevice dev,
+                                             size_t *bytes) {
+  return lupine_device_snapshot_with(conn, dev, [&](const auto &i) {
+    *bytes = static_cast<size_t>(i.total_mem);
+  });
 }
 
 static void lupine_stream_pool_init(lupine_route route, CUdevice dev,
@@ -1900,15 +1788,13 @@ struct lupine_primary_ctx_retain {
 };
 
 static std::mutex &lupine_primary_ctx_retain_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 static std::unordered_map<int, lupine_primary_ctx_retain> &
 lupine_primary_ctx_retains() {
-  static auto *retains =
-      new std::unordered_map<int, lupine_primary_ctx_retain>();
-  return *retains;
+  return lupine_leaked<std::unordered_map<int, lupine_primary_ctx_retain>>(
+      [] {});
 }
 
 static CUresult lupine_remote_primary_ctx_release(conn_t *conn,
@@ -1916,19 +1802,20 @@ static CUresult lupine_remote_primary_ctx_release(conn_t *conn,
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxRelease_v2) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
+  if (return_value == CUDA_SUCCESS)
     lupine_invalidate_current_context_cache();
-  }
   return return_value;
 }
 
 extern "C" CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+  if (pctx == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   CUdevice remote_dev = dev;
   lupine_route route = lupine_route_for_device(&remote_dev);
   if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
@@ -1952,14 +1839,14 @@ extern "C" CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     conn_t *conn = lupine_route_remote_conn(route);
     CUcontext context = nullptr;
     if (lupine_prepare_rpc(conn) < 0 ||
-        rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxRetain) < 0 ||
-        rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
+        rpc_write_start_request_on(conn, RPC_cuDevicePrimaryCtxRetain,
+                                   RPC_SCOPE_NONE) < 0 ||
+        rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
         rpc_wait_for_response(conn) < 0 ||
-        rpc_read(conn, &context, sizeof(CUcontext)) < 0 ||
-        rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-        rpc_read_end(conn) < 0) {
+        rpc_read(conn, &context, sizeof(context)) < 0 ||
+        rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+        rpc_read_end(conn) < 0)
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
     if (return_value != CUDA_SUCCESS) {
       return return_value;
     }
@@ -2010,76 +1897,12 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
   }
   lupine_invalidate_primary_ctx_state(dev);
   lupine_forget_context_local_storage(context);
+  CUresult result = lupine_remote_primary_ctx_release(
+      lupine_route_remote_conn(route), remote_dev);
+  // After the server teardown: a batch requested before it is discarded too.
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
-  return lupine_remote_primary_ctx_release(lupine_route_remote_conn(route),
-                                           remote_dev);
-}
-
-extern "C" CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev,
-                                                  unsigned int flags) {
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  lupine_invalidate_primary_ctx_state(dev);
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value = lupine_call_real_cuda_fn("cuDevicePrimaryCtxSetFlags_v2",
-                                            remote_dev, flags);
-    return return_value;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxSetFlags_v2) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
-      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult
-cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
-  CUdevice remote_dev = dev;
-  lupine_route route = lupine_route_for_device(&remote_dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value = lupine_call_real_cuda_fn("cuDevicePrimaryCtxGetState",
-                                            remote_dev, flags, active);
-    return return_value;
-  }
-  if (flags != nullptr && active != nullptr) {
-    lupine_primary_ctx_state cached;
-    if (lupine_primary_ctx_state_cache().find(static_cast<int>(dev), cached)) {
-      *flags = cached.flags;
-      *active = cached.active;
-      return CUDA_SUCCESS;
-    }
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxGetState) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(unsigned int)) < 0 ||
-      rpc_read(conn, active, sizeof(int)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && flags != nullptr && active != nullptr) {
-    lupine_primary_ctx_state_cache().insert_or_assign(
-        static_cast<int>(dev), lupine_primary_ctx_state{*flags, *active});
-  }
-  return return_value;
+  return result;
 }
 
 extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
@@ -2092,8 +1915,6 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   // A reset unloads the primary context's modules; see
   // lupine_forget_destroyed_context.
   lupine_invalidate_function_caches();
-  lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
-  lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -2107,12 +1928,13 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   std::lock_guard<std::mutex> lock(lupine_primary_ctx_retain_mutex());
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxReset_v2) < 0 ||
-      rpc_write(conn, &remote_dev, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
+  lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
+  lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
   if (return_value == CUDA_SUCCESS) {
     lupine_invalidate_current_context_cache();
     auto &retains = lupine_primary_ctx_retains();
@@ -2126,34 +1948,32 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   return return_value;
 }
 
-#ifdef cuDevicePrimaryCtxRelease
-#undef cuDevicePrimaryCtxRelease
-#endif
-extern "C" CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
-  return cuDevicePrimaryCtxRelease_v2(dev);
-}
-
-#ifdef cuDevicePrimaryCtxSetFlags
-#undef cuDevicePrimaryCtxSetFlags
-#endif
-extern "C" CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev,
-                                               unsigned int flags) {
-  return cuDevicePrimaryCtxSetFlags_v2(dev, flags);
-}
-
-#ifdef cuDevicePrimaryCtxReset
-#undef cuDevicePrimaryCtxReset
-#endif
-extern "C" CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
-  return cuDevicePrimaryCtxReset_v2(dev);
-}
-
 static CUresult lupine_cuGetParamInfo_cached(uintptr_t handle,
                                              size_t param_index,
                                              size_t *param_offset,
                                              size_t *param_size, bool kernel) {
   if (param_offset == nullptr || param_size == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  std::shared_ptr<const lupine_param_layout> layout;
+  if (lupine_param_layout_cache().find(lupine_param_layout_key{handle, kernel},
+                                       layout) &&
+      layout != nullptr) {
+    if (param_index >= layout->sizes.size()) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    *param_offset = layout->offsets[param_index];
+    *param_size = layout->sizes[param_index];
+    return CUDA_SUCCESS;
+  }
+
+  lupine_param_info_key key{handle, param_index, kernel};
+  lupine_param_info_value cached;
+  if (lupine_param_info_cache().find(key, cached)) {
+    *param_offset = cached.offset;
+    *param_size = cached.size;
+    return CUDA_SUCCESS;
   }
 
   CUfunction function = reinterpret_cast<CUfunction>(handle);
@@ -2168,19 +1988,11 @@ static CUresult lupine_cuGetParamInfo_cached(uintptr_t handle,
         "cuFuncGetParamInfo", function, param_index, param_offset, param_size);
   }
 
-  lupine_param_info_key key{handle, param_index, kernel};
-  lupine_param_info_value cached;
-  if (lupine_param_info_cache().find(key, cached)) {
-    *param_offset = cached.offset;
-    *param_size = cached.size;
-    return CUDA_SUCCESS;
-  }
-
-  size_t param_count = 0;
-  if (lupine_param_layout_count_cache().find(
-          lupine_param_layout_key{handle, kernel}, param_count) &&
-      param_index >= param_count) {
-    return CUDA_ERROR_INVALID_VALUE;
+  CUcontext current_ctx = lupine_current_context_hint();
+  if (kernel && current_ctx != nullptr &&
+      lupine_routes_share_server(lupine_route_for_context(current_ctx),
+                                 route)) {
+    (void)lupine_set_current_context_on_route(route, current_ctx);
   }
 
   CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2188,15 +2000,15 @@ static CUresult lupine_cuGetParamInfo_cached(uintptr_t handle,
   size_t size = 0;
   conn_t *conn = lupine_route_remote_conn(route);
   int rpc = kernel ? RPC_cuKernelGetParamInfo : RPC_cuFuncGetParamInfo;
-  if (lupine_prepare_rpc(conn) < 0 || rpc_write_start_request(conn, rpc) < 0 ||
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, rpc, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &handle, sizeof(handle)) < 0 ||
       rpc_write(conn, &param_index, sizeof(param_index)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &offset, sizeof(offset)) < 0 ||
       rpc_read(conn, &size, sizeof(size)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   if (result == CUDA_SUCCESS) {
     lupine_param_info_cache().insert_or_assign(
         key, lupine_param_info_value{offset, size});
@@ -2220,151 +2032,63 @@ extern "C" CUresult cuFuncGetParamInfo(CUfunction func, size_t paramIndex,
                                       false);
 }
 
-extern "C" CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
+CUresult lupine_prepare_kernel_get_function(CUfunction *pFunc, CUkernel *kernel,
+                                            lupine_route *route,
+                                            CUcontext *current_context) {
   if (pFunc == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  CUcontext current_context = nullptr;
-  CUresult context_status = cuCtxGetCurrent(&current_context);
+  CUresult context_status = cuCtxGetCurrent(current_context);
   if (context_status != CUDA_SUCCESS) {
     return context_status;
   }
-  lupine_route route = lupine_route_for_default();
-  if (route.kind == LUPINE_ROUTE_INVALID) {
-    route = lupine_route_for_function(reinterpret_cast<CUfunction>(kernel));
+  if (route->kind == LUPINE_ROUTE_INVALID) {
+    *route = lupine_route_for_function(reinterpret_cast<CUfunction>(*kernel));
   }
-  CUfunction route_kernel_function = reinterpret_cast<CUfunction>(kernel);
+  CUfunction route_kernel_function = reinterpret_cast<CUfunction>(*kernel);
   CUresult resolve_status = lupine_resolve_library_kernel_for_route(
-      route_kernel_function, route, &route_kernel_function);
+      route_kernel_function, *route, &route_kernel_function);
   if (resolve_status != CUDA_SUCCESS) {
     return resolve_status;
   }
-  CUkernel route_kernel = reinterpret_cast<CUkernel>(route_kernel_function);
-  if (lupine_route_is_local(route)) {
-    CUresult result =
-        lupine_call_real_cuda_fn("cuKernelGetFunction", pFunc, route_kernel);
-    if (result == CUDA_SUCCESS) {
-      lupine_note_function_owner_route(*pFunc, route);
-      lupine_record_library_function(*pFunc, route_kernel);
-    }
-    return result;
-  }
-  lupine_kernel_function_key key{lupine_route_identity(route), current_context,
-                                 route_kernel};
-  if (lupine_kernel_function_cache().find(key, *pFunc)) {
-    lupine_record_library_function(*pFunc, route_kernel);
+  *kernel = reinterpret_cast<CUkernel>(route_kernel_function);
+  if (!lupine_route_is_local(*route) &&
+      lupine_kernel_function_cache().find(
+          lupine_kernel_function_key{lupine_route_identity(*route),
+                                     *current_context, *kernel},
+          *pFunc)) {
+    lupine_record_library_function(*pFunc, *kernel);
     return CUDA_SUCCESS;
   }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction function = nullptr;
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuKernelGetFunction) < 0 ||
-      rpc_write(conn, &route_kernel, sizeof(route_kernel)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &function, sizeof(function)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return CUDA_ERROR_NOT_READY;
+}
+
+CUresult lupine_finish_kernel_get_function(CUresult return_value,
+                                           lupine_route route,
+                                           CUcontext current_context,
+                                           CUkernel kernel, CUfunction function,
+                                           CUfunction *pFunc) {
+  if (return_value != CUDA_SUCCESS) {
+    return return_value;
   }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_function_owner(function, conn);
+  lupine_note_function_owner_route(function, route);
+  if (!lupine_route_is_local(route)) {
     return_value = lupine_warm_func_param_info(function);
+    if (return_value != CUDA_SUCCESS) {
+      return return_value;
+    }
+    lupine_cache_kernel_function(lupine_route_identity(route), current_context,
+                                 kernel, function);
   }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_function_cache().insert_or_assign(key, function);
-    *pFunc = function;
-    lupine_record_library_function(function, route_kernel);
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib,
-                                         CUkernel kernel, CUdevice dev) {
-  if (pi == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_device(&dev);
-  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-    return CUDA_ERROR_INVALID_DEVICE;
-  }
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value = lupine_call_real_cuda_fn("cuKernelGetAttribute", pi, attrib,
-                                            kernel, dev);
-    return return_value;
-  }
-  lupine_kernel_attribute_key key{lupine_route_identity(route), kernel,
-                                  static_cast<int>(attrib),
-                                  static_cast<int>(dev)};
-  if (lupine_kernel_attribute_cache().find(key, *pi)) {
-    return CUDA_SUCCESS;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  int value = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuKernelGetAttribute) < 0 ||
-      rpc_write(conn, &value, sizeof(value)) < 0 ||
-      rpc_write(conn, &attrib, sizeof(attrib)) < 0 ||
-      rpc_write(conn, &kernel, sizeof(kernel)) < 0 ||
-      rpc_write(conn, &dev, sizeof(dev)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &value, sizeof(value)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_attribute_cache().insert_or_assign(key, value);
-    *pi = value;
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
-                                       CUfunction hfunc) {
-  if (pi == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  CUfunction translated = lupine_translate_private_function(hfunc);
-  lupine_route route = lupine_route_for_function(translated);
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value =
-        lupine_call_real_cuda_fn("cuFuncGetAttribute", pi, attrib, translated);
-    return return_value;
-  }
-  lupine_function_attribute_key key{lupine_route_identity(route), translated,
-                                    static_cast<int>(attrib)};
-  if (lupine_function_attribute_cache().find(key, *pi)) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  int value = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncGetAttribute) < 0 ||
-      rpc_write(conn, &value, sizeof(value)) < 0 ||
-      rpc_write(conn, &attrib, sizeof(attrib)) < 0 ||
-      rpc_write(conn, &translated, sizeof(translated)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &value, sizeof(value)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_function_attribute_cache().insert_or_assign(key, value);
-    *pi = value;
-  }
-  return return_value;
+  *pFunc = function;
+  lupine_record_library_function(function, kernel);
+  return CUDA_SUCCESS;
 }
 
 // A function is one kernel instantiated in one context, so a set on it moves
 // exactly one kernel-attribute entry, and a function of a plain module moves
 // none; without either pairing the whole cache is the only safe target.
-extern "C" void lupine_kernel_attribute_cache_erase_for_function(
+static void lupine_kernel_attribute_cache_erase_for_function(
     int route_id, CUfunction function, int attrib) {
   CUkernel kernel = nullptr;
   int device = -1;
@@ -2382,36 +2106,21 @@ extern "C" void lupine_kernel_attribute_cache_erase_for_function(
     }
   }
   if (kernel == nullptr ||
-      !lupine_function_attribute_cache().find(
+      !lupine_attribute_get(
           lupine_function_attribute_key{route_id, function,
                                         LUPINE_FUNC_ATTRIBUTE_DEVICE},
           device)) {
-    lupine_kernel_attribute_cache().clear();
+    get_cache<lupine_attribute_cache::kernel>().clear();
     return;
   }
-  lupine_kernel_attribute_cache().erase(
+  get_cache<lupine_attribute_cache::kernel>().erase(
       lupine_kernel_attribute_key{route_id, kernel, attrib, device});
-}
-
-extern "C" void lupine_function_attribute_cache_erase(int route_id,
-                                                      CUfunction function,
-                                                      int attrib) {
-  lupine_function_attribute_cache().erase(
-      lupine_function_attribute_key{route_id, function, attrib});
-}
-
-template <typename Cache, typename Match>
-static void lupine_cache_erase_if(Cache &cache, Match match) {
-  auto table = cache.lock_table();
-  for (auto it = table.begin(); it != table.end();) {
-    it = match(it->first, it->second) ? table.erase(it) : std::next(it);
-  }
 }
 
 // Drops the occupancy answers that depend on one kernel, whichever handle the
 // caller queried it through. Occupancy of every other kernel stays valid.
-extern "C" void lupine_occupancy_cache_erase_function(int route_id,
-                                                      CUfunction function) {
+static void lupine_occupancy_cache_erase_function(int route_id,
+                                                  CUfunction function) {
   std::vector<CUfunction> handles = {function};
   {
     std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
@@ -2426,26 +2135,66 @@ extern "C" void lupine_occupancy_cache_erase_function(int route_id,
       }
     }
   }
-  lupine_cache_erase_if(lupine_occupancy_cache(), [&](const auto &key,
-                                                      const auto &) {
+  lupine_occupancy_cache().erase_if([&](const auto &key, const auto &) {
     return key.route_id == route_id && std::find(handles.begin(), handles.end(),
                                                  key.function) != handles.end();
   });
 }
 
-// The set is fire-and-forget, so the caller was already told it succeeded;
-// the cache mirrors that. A repeat of the value in place (torch sets the same
-// dynamic shared-memory limit before every launch) touches nothing.
-extern "C" void lupine_kernel_attribute_set_note(int route_id, CUkernel kernel,
-                                                 int attrib, int dev, int val) {
-  lupine_kernel_attribute_key key{route_id, kernel, attrib, dev};
-  int cached = 0;
-  if (lupine_kernel_attribute_cache().find(key, cached) && cached == val) {
+bool lupine_attribute_get(const lupine_function_attribute_key &key, int &value,
+                          lupine_attribute_source source) {
+  auto &cache = source == lupine_attribute_source::set
+                    ? get_cache<lupine_attribute_cache::function_set>()
+                    : get_cache<lupine_attribute_cache::function>();
+  return cache.find(key, value);
+}
+
+bool lupine_attribute_get(const lupine_kernel_attribute_key &key, int &value,
+                          lupine_attribute_source source) {
+  auto &cache = source == lupine_attribute_source::set
+                    ? get_cache<lupine_attribute_cache::kernel_set>()
+                    : get_cache<lupine_attribute_cache::kernel>();
+  return cache.find(key, value);
+}
+
+void lupine_attribute_set(const lupine_function_attribute_key &key, int value,
+                          lupine_attribute_source source) {
+  if (source == lupine_attribute_source::query) {
+    get_cache<lupine_attribute_cache::function>().insert_or_assign(key, value);
     return;
   }
-  lupine_kernel_attribute_cache().insert_or_assign(key, val);
-  lupine_occupancy_cache_erase_function(route_id,
-                                        reinterpret_cast<CUfunction>(kernel));
+  lupine_kernel_attribute_cache_erase_for_function(key.route_id, key.function,
+                                                   key.attribute);
+  get_cache<lupine_attribute_cache::function>().erase(key);
+  lupine_occupancy_cache_erase_function(key.route_id, key.function);
+  get_cache<lupine_attribute_cache::function_set>().insert_or_assign(key,
+                                                                     value);
+}
+
+void lupine_attribute_set(const lupine_kernel_attribute_key &key, int value,
+                          lupine_attribute_source source) {
+  auto &cache = get_cache<lupine_attribute_cache::kernel>();
+  int cached = 0;
+  if (source == lupine_attribute_source::query) {
+    cache.insert_or_assign(key, value);
+    return;
+  }
+  get_cache<lupine_attribute_cache::kernel_set>().insert_or_assign(key, value);
+  if (cache.find(key, cached) && cached == value) {
+    return;
+  }
+  // The set goes unanswered and may yet be rejected, so it is not an answer.
+  cache.erase(key);
+  lupine_occupancy_cache_erase_function(
+      key.route_id, reinterpret_cast<CUfunction>(key.kernel));
+  // A kernel set changes functions without a function-level override.
+  // Conservatively drop queries of this attribute and last-set memos; retain
+  // unrelated snapshot inputs. The next query resolves override precedence.
+  get_cache<lupine_attribute_cache::function>().erase_if([&](const auto &other,
+                                                             const auto &) {
+    return other.route_id == key.route_id && other.attribute == key.attribute;
+  });
+  get_cache<lupine_attribute_cache::function_set>().clear();
 }
 
 // Occupancy is a pure function of the kernel's attributes and the device's
@@ -2493,12 +2242,12 @@ static bool lupine_occupancy_local(lupine_route route, CUfunction function,
   CUdevice device = -1;
   // A CUfunction carries its context's device in the snapshot; a CUkernel
   // handle (cudart's lazy-loading path) is evaluated on the current context.
-  if (lupine_function_attribute_cache().find(
+  if (lupine_attribute_get(
           lupine_function_attribute_key{route_id, function, kFunctionInputs[0]},
           f[0])) {
     device = lupine_local_device_for_remote(conn, f[0]);
     for (size_t i = 1; i < sizeof(f) / sizeof(f[0]); ++i) {
-      if (!lupine_function_attribute_cache().find(
+      if (!lupine_attribute_get(
               lupine_function_attribute_key{route_id, function,
                                             kFunctionInputs[i]},
               f[i])) {
@@ -2514,7 +2263,7 @@ static bool lupine_occupancy_local(lupine_route route, CUfunction function,
       return false;
     }
     for (size_t i = 1; i < sizeof(f) / sizeof(f[0]); ++i) {
-      if (!lupine_kernel_attribute_cache().find(
+      if (!lupine_attribute_get(
               lupine_kernel_attribute_key{
                   route_id, reinterpret_cast<CUkernel>(function),
                   kFunctionInputs[i], static_cast<int>(remote_device)},
@@ -2529,10 +2278,7 @@ static bool lupine_occupancy_local(lupine_route route, CUfunction function,
   lupine_prefill_device_snapshot(conn);
   int d[sizeof(kDeviceInputs) / sizeof(kDeviceInputs[0])];
   for (size_t i = 0; i < sizeof(d) / sizeof(d[0]); ++i) {
-    if (!lupine_device_attribute_cache().find(
-            lupine_device_attribute_key{static_cast<int>(device),
-                                        static_cast<int>(kDeviceInputs[i])},
-            d[i])) {
+    if (!lupine_dev_attr_get(device, kDeviceInputs[i], &d[i])) {
       return false;
     }
   }
@@ -2571,82 +2317,35 @@ static bool lupine_occupancy_local(lupine_route route, CUfunction function,
   return true;
 }
 
-static CUresult lupine_cuOccupancy_cached(int *numBlocks, CUfunction func,
-                                          int blockSize, size_t dynamicSMemSize,
-                                          unsigned int flags, bool with_flags) {
-  if (numBlocks == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUfunction translated = lupine_translate_private_function(func);
-  lupine_route route = lupine_route_for_function(translated);
-  if (lupine_route_is_local(route)) {
-    const char *symbol =
-        with_flags ? "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags"
-                   : "cuOccupancyMaxActiveBlocksPerMultiprocessor";
-    if (with_flags) {
-      return lupine_call_real_cuda_fn(symbol, numBlocks, translated, blockSize,
-                                      dynamicSMemSize, flags);
-    }
-    return lupine_call_real_cuda_fn(symbol, numBlocks, translated, blockSize,
-                                    dynamicSMemSize);
-  }
+bool lupine_try_cached_occupancy(lupine_route route, CUfunction func,
+                                 int blockSize, size_t dynamicSMemSize,
+                                 unsigned int flags, bool with_flags,
+                                 int *numBlocks) {
   lupine_occupancy_key key{lupine_route_identity(route),
-                           translated,
+                           func,
                            blockSize,
                            dynamicSMemSize,
                            flags,
                            with_flags};
   if (lupine_occupancy_cache().find(key, *numBlocks)) {
-    return CUDA_SUCCESS;
+    return true;
   }
-  if (lupine_occupancy_local(route, translated, blockSize, dynamicSMemSize,
-                             flags, numBlocks)) {
+  if (lupine_occupancy_local(route, func, blockSize, dynamicSMemSize, flags,
+                             numBlocks)) {
     lupine_occupancy_cache().insert_or_assign(key, *numBlocks);
-    return CUDA_SUCCESS;
+    return true;
   }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  int remote_num_blocks = 0;
-  int opcode = with_flags
-                   ? RPC_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
-                   : RPC_cuOccupancyMaxActiveBlocksPerMultiprocessor;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, opcode) < 0 ||
-      rpc_write(conn, &remote_num_blocks, sizeof(remote_num_blocks)) < 0 ||
-      rpc_write(conn, &translated, sizeof(translated)) < 0 ||
-      rpc_write(conn, &blockSize, sizeof(blockSize)) < 0 ||
-      rpc_write(conn, &dynamicSMemSize, sizeof(dynamicSMemSize)) < 0 ||
-      (with_flags && rpc_write(conn, &flags, sizeof(flags)) < 0) ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_num_blocks, sizeof(remote_num_blocks)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_occupancy_cache().insert_or_assign(key, remote_num_blocks);
-    *numBlocks = remote_num_blocks;
-  }
-  return return_value;
+  return false;
 }
 
-extern "C" CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(
-    int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize) {
-  return lupine_cuOccupancy_cached(numBlocks, func, blockSize, dynamicSMemSize,
-                                   0, false);
-}
-
-extern "C" CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-    int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize,
-    unsigned int flags) {
-  return lupine_cuOccupancy_cached(numBlocks, func, blockSize, dynamicSMemSize,
-                                   flags, true);
-}
-
-static bool lupine_is_library_kernel(CUfunction function) {
-  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-  return lupine_library_kernels().find(reinterpret_cast<CUkernel>(function)) !=
-         lupine_library_kernels().end();
+void lupine_store_cached_occupancy(lupine_route route, CUfunction func,
+                                   int blockSize, size_t dynamicSMemSize,
+                                   unsigned int flags, bool with_flags,
+                                   int numBlocks) {
+  lupine_occupancy_cache().insert_or_assign(
+      lupine_occupancy_key{lupine_route_identity(route), func, blockSize,
+                           dynamicSMemSize, flags, with_flags},
+      numBlocks);
 }
 
 static CUresult lupine_get_remote_private_module_node(CUcontext context,
@@ -2668,15 +2367,15 @@ static CUresult lupine_get_remote_private_module_node(CUcontext context,
   conn_t *conn = lupine_route_remote_conn(route);
   CUresult result = CUDA_ERROR_UNKNOWN;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_cuPrivateGetModuleNode) < 0 ||
+      rpc_write_start_request_on(conn, LUPINE_RPC_cuPrivateGetModuleNode,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &context, sizeof(context)) < 0 ||
       rpc_write(conn, &module, sizeof(module)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, server_node, sizeof(*server_node)) < 0 ||
       rpc_read(conn, server_owner, sizeof(*server_owner)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   if (result == CUDA_SUCCESS && *server_node != nullptr) {
     lupine_note_function_owner_route(*server_node, route);
     result = lupine_warm_func_param_info(*server_node);
@@ -2758,7 +2457,7 @@ lupine_private_export_slot_called(int slot, const char *table_name,
       return CUDA_SUCCESS;
     }
 
-    if (slot == 3) {
+    if (slot == 3 || slot == 4) {
       if (arg0 == 0 || arg2 == 0 || arg3 == 0) {
         return CUDA_ERROR_INVALID_VALUE;
       }
@@ -2774,43 +2473,31 @@ lupine_private_export_slot_called(int slot, const char *table_name,
       if (it->second->type != 1) {
         return CUDA_ERROR_NOT_FOUND;
       }
-      uint32_t cubin_size = static_cast<uint32_t>(it->second->data.size());
-      void *cubin = malloc(cubin_size);
-      if (cubin == nullptr) {
-        return CUDA_ERROR_OUT_OF_MEMORY;
+      const auto &bytes = it->second->data;
+      if (slot == 3) {
+        auto cubin_size = static_cast<uint32_t>(bytes.size());
+        void *cubin = malloc(cubin_size);
+        if (cubin == nullptr) {
+          return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        memcpy(cubin, bytes.data(), cubin_size);
+        *reinterpret_cast<void **>(arg2) = cubin;
+        *reinterpret_cast<uint32_t *>(arg3) = cubin_size;
+        return CUDA_SUCCESS;
       }
-      memcpy(cubin, it->second->data.data(), cubin_size);
-      *reinterpret_cast<void **>(arg2) = cubin;
-      *reinterpret_cast<uint32_t *>(arg3) = cubin_size;
+      if (arg3 < bytes.size()) {
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+      memcpy(reinterpret_cast<void *>(arg2), bytes.data(), bytes.size());
       return CUDA_SUCCESS;
     }
 
     if (slot == 2) {
       std::lock_guard<std::mutex> lock(lupine_private_jit_cache_mutex());
-      size_t erased = lupine_private_jit_cache_objects().erase(
-          reinterpret_cast<void *>(arg0));
-      return erased == 0 ? CUDA_ERROR_INVALID_HANDLE : CUDA_SUCCESS;
-    }
-
-    if (slot == 4) {
-      if (arg0 == 0 || arg2 == 0 || arg3 == 0) {
-        return CUDA_ERROR_INVALID_VALUE;
-      }
-      std::lock_guard<std::mutex> lock(lupine_private_jit_cache_mutex());
-      auto it = lupine_private_jit_cache_objects().find(
-          reinterpret_cast<void *>(arg0));
-      if (it == lupine_private_jit_cache_objects().end()) {
-        return CUDA_ERROR_INVALID_HANDLE;
-      }
-      if (it->second->type != 1) {
-        return CUDA_ERROR_NOT_FOUND;
-      }
-      if (arg3 < it->second->data.size()) {
-        return CUDA_ERROR_INVALID_VALUE;
-      }
-      memcpy(reinterpret_cast<void *>(arg2), it->second->data.data(),
-             it->second->data.size());
-      return CUDA_SUCCESS;
+      return lupine_private_jit_cache_objects().erase(
+                 reinterpret_cast<void *>(arg0)) == 0
+                 ? CUDA_ERROR_INVALID_HANDLE
+                 : CUDA_SUCCESS;
     }
 
     if (slot == 6) {
@@ -2823,39 +2510,34 @@ lupine_private_export_slot_called(int slot, const char *table_name,
   }
 
   if (table_name != nullptr &&
-      strcmp(table_name, "21318c60971432488ca641ff7324c8f2") == 0 &&
-      slot == 4) {
-    if (arg1 == 0) {
-      return CUDA_ERROR_UNKNOWN;
+      strcmp(table_name, "21318c60971432488ca641ff7324c8f2") == 0) {
+    if (slot == 4) {
+      if (arg1 == 0) {
+        return CUDA_ERROR_UNKNOWN;
+      }
+      uint64_t output = arg0 == 0 ? 0 : 1;
+      *reinterpret_cast<uint64_t *>(arg1) = output;
+      LUPINE_TRACE_LOG("LUPINE private 2131[4] output=" << output);
+      return CUDA_SUCCESS;
     }
-    uint64_t output = arg0 == 0 ? 0 : 1;
-    *reinterpret_cast<uint64_t *>(arg1) = output;
-    LUPINE_TRACE_LOG("LUPINE private 2131[4] output=" << output);
-    return CUDA_SUCCESS;
-  }
-
-  if (table_name != nullptr &&
-      strcmp(table_name, "21318c60971432488ca641ff7324c8f2") == 0 &&
-      slot == 51) {
-    if (arg2 == 0) {
-      return CUDA_ERROR_INVALID_VALUE;
+    if (slot == 51) {
+      if (arg2 == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+      if (arg1 == UINT64_MAX) {
+        return static_cast<CUresult>(400);
+      }
+      *reinterpret_cast<uint64_t *>(arg2) =
+          reinterpret_cast<uint64_t>(&lupine_private_2131_fake_object[0]);
+      return CUDA_SUCCESS;
     }
-    if (arg1 == UINT64_MAX) {
-      return static_cast<CUresult>(400);
+    if (slot == 39) {
+      if (arg1 == 0 || arg2 == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+      *reinterpret_cast<uint64_t *>(arg2) = 0;
+      return CUDA_SUCCESS;
     }
-    *reinterpret_cast<uint64_t *>(arg2) =
-        reinterpret_cast<uint64_t>(&lupine_private_2131_fake_object[0]);
-    return CUDA_SUCCESS;
-  }
-
-  if (table_name != nullptr &&
-      strcmp(table_name, "21318c60971432488ca641ff7324c8f2") == 0 &&
-      slot == 39) {
-    if (arg1 == 0 || arg2 == 0) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-    *reinterpret_cast<uint64_t *>(arg2) = 0;
-    return CUDA_SUCCESS;
   }
 
   if (table_name != nullptr &&
@@ -2886,9 +2568,12 @@ lupine_private_export_slot_called(int slot, const char *table_name,
     *reinterpret_cast<uint64_t *>(client_node + 0x480) = 0;
     {
       std::lock_guard<std::mutex> lock(lupine_private_node_mutex());
-      lupine_private_node_map()[reinterpret_cast<CUfunction>(client_node)] =
-          server_node;
+      auto &nodes = lupine_private_node_map();
+      nodes[reinterpret_cast<CUfunction>(client_node)] = server_node;
+      lupine_private_node_count.store(nodes.size(), std::memory_order_release);
     }
+    lupine_note_function_owner_route(reinterpret_cast<CUfunction>(client_node),
+                                     lupine_route_for_function(server_node));
     LUPINE_TRACE_LOG("LUPINE private 6e16[7] mapped client_node="
                      << static_cast<void *>(client_node)
                      << " server_node=" << server_node << " server_owner="
@@ -2904,22 +2589,6 @@ lupine_private_export_slot_called(int slot, const char *table_name,
   }
 
   return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-static bool lupine_stub_private_exports_enabled() {
-  static bool enabled = [] {
-    const char *value = getenv("LUPINE_STUB_PRIVATE_EXPORTS");
-    return value != nullptr && strcmp(value, "0") != 0;
-  }();
-  return enabled;
-}
-
-static bool lupine_remote_private_exports_enabled() {
-  static bool enabled = [] {
-    const char *value = getenv("LUPINE_REMOTE_PRIVATE_EXPORTS");
-    return value == nullptr || strcmp(value, "0") != 0;
-  }();
-  return enabled;
 }
 
 #if defined(__aarch64__)
@@ -2943,6 +2612,33 @@ static void lupine_a64_emit_mov_imm64(uint32_t *out, unsigned reg,
 }
 #endif
 
+#if defined(__x86_64__) || defined(__aarch64__) || defined(_M_X64)
+static void *lupine_publish_exec_stub(const void *bytes, size_t size) {
+  unsigned char *code =
+      static_cast<unsigned char *>(mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  if (code == MAP_FAILED) {
+    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
+  }
+  memcpy(code, bytes, size);
+#if defined(__aarch64__)
+  // The writes land in the data cache and are not otherwise visible to the
+  // instruction fetcher.
+  __builtin___clear_cache(reinterpret_cast<char *>(code),
+                          reinterpret_cast<char *>(code + size));
+#endif
+  // Publish immutable executable code only after construction. macOS rejects
+  // anonymous mappings that request write and execute permissions together.
+  if (mprotect(code, size, PROT_READ | PROT_EXEC) != 0) {
+    LUPINE_LOG_ERROR(
+        "Failed to protect private export trampoline: " << strerror(errno));
+    munmap(code, size);
+    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
+  }
+  return code;
+}
+#endif
+
 static void *lupine_make_private_export_stub(int slot, const char *table_name) {
 #if defined(_WIN32)
   (void)slot;
@@ -2952,14 +2648,7 @@ static void *lupine_make_private_export_stub(int slot, const char *table_name) {
   // fully available; return the standard unsupported stub for private slots.
   return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
 #elif defined(__x86_64__)
-  constexpr size_t stub_size = 52;
-  unsigned char *code = static_cast<unsigned char *>(
-      mmap(nullptr, stub_size, PROT_READ | PROT_WRITE,
-           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  if (code == MAP_FAILED) {
-    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
-  }
-
+  unsigned char code[52];
   void *handler = reinterpret_cast<void *>(&lupine_private_export_slot_called);
   size_t offset = 0;
   const unsigned char prologue[] = {
@@ -2990,15 +2679,7 @@ static void *lupine_make_private_export_stub(int slot, const char *table_name) {
       0xc3                    // ret
   };
   memcpy(code + offset, epilogue, sizeof(epilogue));
-  // Publish immutable executable code only after construction. macOS rejects
-  // anonymous mappings that request write and execute permissions together.
-  if (mprotect(code, stub_size, PROT_READ | PROT_EXEC) != 0) {
-    LUPINE_LOG_ERROR(
-        "Failed to protect private export trampoline: " << strerror(errno));
-    munmap(code, stub_size);
-    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
-  }
-  return code;
+  return lupine_publish_exec_stub(code, sizeof(code));
 #elif defined(__aarch64__)
   // AAPCS64 mirror of the x86-64 thunk above: the six incoming integer/pointer
   // arguments are shifted up two slots and the (slot, table_name) pair is
@@ -3008,35 +2689,20 @@ static void *lupine_make_private_export_stub(int slot, const char *table_name) {
   //
   //   stub(a0..a5) -> lupine_private_export_slot_called(slot, table_name,
   //                                                     a0..a5)
-  constexpr size_t stub_words = 17;
-  constexpr size_t stub_size = stub_words * sizeof(uint32_t);
-  unsigned char *code = static_cast<unsigned char *>(
-      mmap(nullptr, stub_size, PROT_READ | PROT_WRITE,
-           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  if (code == MAP_FAILED) {
-    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
-  }
-
   void *handler = reinterpret_cast<void *>(&lupine_private_export_slot_called);
-  uint32_t words[stub_words];
+  uint32_t words[17];
   size_t n = 0;
   // Shift x0-x5 up into x2-x7. This MUST run highest-destination first so a
   // source register is never clobbered before it is read.
   // `mov Xd, Xm` is `orr Xd, xzr, Xm` = 0xaa0003e0 | (Rm << 16) | Rd.
-  words[n++] = 0xaa0503e7u; // mov x7, x5
-  words[n++] = 0xaa0403e6u; // mov x6, x4
-  words[n++] = 0xaa0303e5u; // mov x5, x3
-  words[n++] = 0xaa0203e4u; // mov x4, x2
-  words[n++] = 0xaa0103e3u; // mov x3, x1
-  words[n++] = 0xaa0003e2u; // mov x2, x0
+  for (unsigned r = 6; r-- > 0;) {
+    words[n++] = 0xaa0003e0u | (r << 16) | (r + 2);
+  }
   // w0 = slot. `int` is 32-bit, and writing w0 zeroes the upper half of x0,
   // which matches the x86 `mov edi, imm32`.
   uint32_t slot_bits = static_cast<uint32_t>(slot);
-  // movz w0, #imm16
-  words[n++] = 0x52800000u | ((slot_bits & 0xffffu) << 5) | 0u;
-  // movk w0, #imm16, lsl #16
-  words[n++] = 0x72a00000u | (((slot_bits >> 16) & 0xffffu) << 5) | 0u;
-  // x1 = table_name
+  words[n++] = 0x52800000u | ((slot_bits & 0xffffu) << 5);
+  words[n++] = 0x72a00000u | (((slot_bits >> 16) & 0xffffu) << 5);
   lupine_a64_emit_mov_imm64(&words[n], 1,
                             reinterpret_cast<uint64_t>(table_name));
   n += 4;
@@ -3045,21 +2711,7 @@ static void *lupine_make_private_export_stub(int slot, const char *table_name) {
   lupine_a64_emit_mov_imm64(&words[n], 16, reinterpret_cast<uint64_t>(handler));
   n += 4;
   words[n++] = 0xd61f0200u; // br x16
-  memcpy(code, words, stub_size);
-  // Instruction-cache maintenance is mandatory on AArch64: the writes above
-  // land in the data cache and are not otherwise visible to the instruction
-  // fetcher.
-  __builtin___clear_cache(reinterpret_cast<char *>(code),
-                          reinterpret_cast<char *>(code + stub_size));
-  // Publish immutable executable code only after construction. macOS rejects
-  // anonymous mappings that request write and execute permissions together.
-  if (mprotect(code, stub_size, PROT_READ | PROT_EXEC) != 0) {
-    LUPINE_LOG_ERROR(
-        "Failed to protect private export trampoline: " << strerror(errno));
-    munmap(code, stub_size);
-    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
-  }
-  return code;
+  return lupine_publish_exec_stub(words, sizeof(words));
 #else
   (void)slot;
   (void)table_name;
@@ -3095,7 +2747,7 @@ static const void *lupine_make_private_export_table(
   return inserted.first->second.data();
 }
 
-static std::string lupine_uuid_hex(const CUuuid *uuid) {
+std::string lupine_uuid_hex(const CUuuid *uuid) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
   if (uuid == nullptr) {
@@ -3110,16 +2762,18 @@ static std::string lupine_uuid_hex(const CUuuid *uuid) {
 }
 
 static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
-  if (uuid == nullptr || !lupine_remote_private_exports_enabled()) {
+  static const bool enabled =
+      lupine_env_flag("LUPINE_REMOTE_PRIVATE_EXPORTS", true);
+  if (uuid == nullptr || !enabled) {
     return nullptr;
   }
   // The server answers from its own driver, so the reply, refusals included,
   // is fixed per table id for the life of the process.
-  static auto *answered =
-      new libcuckoo::cuckoohash_map<std::string, const void *>();
+  auto &answered =
+      lupine_leaked<lupine_conc_map<std::string, const void *>>([] {});
   std::string uuid_hex = lupine_uuid_hex(uuid);
   const void *table = nullptr;
-  if (answered->find(uuid_hex, table)) {
+  if (answered.find(uuid_hex, table)) {
     return table;
   }
 
@@ -3131,7 +2785,8 @@ static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
   uint64_t hashes[LUPINE_PRIVATE_EXPORT_MAX_SLOTS] = {};
 
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_cuGetExportTableMetadata) < 0 ||
+      rpc_write_start_request_on(conn, LUPINE_RPC_cuGetExportTableMetadata,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, uuid->bytes, sizeof(uuid->bytes)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &result, sizeof(result)) < 0 ||
@@ -3158,7 +2813,7 @@ static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
       byte_size % sizeof(void *) != 0 || slot_count == 0 ||
       slot_count != byte_size / sizeof(void *) ||
       slot_count > LUPINE_PRIVATE_EXPORT_MAX_SLOTS) {
-    answered->insert_or_assign(uuid_hex, nullptr);
+    answered.insert_or_assign(uuid_hex, nullptr);
     return nullptr;
   }
 
@@ -3168,7 +2823,7 @@ static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
                    << " slots=" << slot_count);
   table = lupine_make_private_export_table(
       uuid_hex.c_str(), static_cast<size_t>(byte_size), code_hashes);
-  answered->insert_or_assign(uuid_hex, table);
+  answered.insert_or_assign(uuid_hex, table);
   return table;
 }
 
@@ -3221,8 +2876,7 @@ static const void *lupine_private_export_table_from_env(const CUuuid *uuid) {
 //
 // CUDA promises the returned pointer has static lifetime, so answers are
 // interned in a never-erased map and each code costs at most one round trip per
-// process. unordered_map nodes are stable, so c_str() stays valid; a present
-// but empty entry records a code the driver rejected.
+// process. unordered_map nodes are stable, so c_str() stays valid.
 static CUresult lupine_error_string_lookup(int rpc_op, const char *symbol,
                                            bool want_name, CUresult error,
                                            const char **pStr) {
@@ -3244,19 +2898,25 @@ static CUresult lupine_error_string_lookup(int rpc_op, const char *symbol,
     return CUDA_SUCCESS;
   }
 
-  // Forward every other code to the server's driver. The result is held in a
-  // per-thread buffer so the returned pointer stays valid until this thread's
-  // next lookup; a length past any real driver string means a desynced stream.
-  thread_local std::string name_result;
-  thread_local std::string description_result;
-  std::string &result = want_name ? name_result : description_result;
+  static auto *mutex = new std::mutex();
+  static auto *interned = new std::unordered_map<int, std::string>[2];
+  std::unordered_map<int, std::string> &strings = interned[want_name];
+  {
+    std::lock_guard<std::mutex> lock(*mutex);
+    auto found = strings.find(error);
+    if (found != strings.end()) {
+      *pStr = found->second.c_str();
+      return CUDA_SUCCESS;
+    }
+  }
 
-  constexpr uint32_t kMaxLength = 4096;
+  // A length past any real driver string means a desynced stream.
+  constexpr std::size_t kMaxLength = 4096;
   conn_t *conn = lupine_route_remote_conn(route);
   CUresult return_value;
-  uint32_t length = 0;
+  std::size_t length = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, rpc_op) < 0 ||
+      rpc_write_start_request_on(conn, rpc_op, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &error, sizeof(error)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &length, sizeof(length)) < 0 || length > kMaxLength) {
@@ -3271,8 +2931,8 @@ static CUresult lupine_error_string_lookup(int rpc_op, const char *symbol,
   if (return_value != CUDA_SUCCESS) {
     return return_value;
   }
-  result = std::move(text);
-  *pStr = result.c_str();
+  std::lock_guard<std::mutex> lock(*mutex);
+  *pStr = strings.emplace(error, std::move(text)).first->second.c_str();
   return CUDA_SUCCESS;
 }
 
@@ -3319,28 +2979,34 @@ struct lupine_stream_pool {
 };
 
 static std::mutex &lupine_stream_pool_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 static std::map<std::pair<int, CUcontext>, lupine_stream_pool> &
 lupine_stream_pools() {
-  static auto *pools =
-      new std::map<std::pair<int, CUcontext>, lupine_stream_pool>();
-  return *pools;
+  return lupine_leaked<std::map<std::pair<int, CUcontext>, lupine_stream_pool>>(
+      [] {});
 }
+
+// Bumped by each discard, under the pool mutex. A batch created across a
+// discard may have died with its context, whose handle value may already be
+// reused, so it is dropped. Accepted: a batch for an unrelated context is
+// dropped too, and its unclaimed handles live until that context goes.
+static uint64_t lupine_stream_pool_generation;
 
 // The handles arrive in creation order (stream-major, priority-minor); they
 // are pushed in reverse so hand-out pops them in that order.
 static void lupine_stream_pool_init(lupine_route route, CUdevice dev,
                                     CUcontext ctx) {
   auto key = std::make_pair(lupine_route_identity(route), ctx);
+  uint64_t generation;
   {
     std::lock_guard<std::mutex> lock(lupine_stream_pool_mutex());
     auto &pools = lupine_stream_pools();
     if (pools.find(key) != pools.end()) {
       return;
     }
+    generation = lupine_stream_pool_generation;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   uint32_t created = 0;
@@ -3348,7 +3014,8 @@ static void lupine_stream_pool_init(lupine_route route, CUdevice dev,
   int least = 0;
   CUstream streams[kLupineStreamPoolMax];
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_lupineStreamPoolInit) < 0 ||
+      rpc_write_start_request_on(conn, LUPINE_RPC_lupineStreamPoolInit,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &ctx, sizeof(ctx)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &created, sizeof(created)) < 0 ||
@@ -3360,6 +3027,9 @@ static void lupine_stream_pool_init(lupine_route route, CUdevice dev,
     return;
   }
   std::lock_guard<std::mutex> lock(lupine_stream_pool_mutex());
+  if (generation != lupine_stream_pool_generation) {
+    return;
+  }
   auto &pools = lupine_stream_pools();
   auto &pool = pools[key];
   pool.dev = dev;
@@ -3372,6 +3042,7 @@ static void lupine_stream_pool_init(lupine_route route, CUdevice dev,
 static void lupine_stream_pool_discard(int route_id, CUdevice dev,
                                        CUcontext ctx) {
   std::lock_guard<std::mutex> lock(lupine_stream_pool_mutex());
+  ++lupine_stream_pool_generation;
   auto &pools = lupine_stream_pools();
   for (auto it = pools.begin(); it != pools.end();) {
     bool matches = ctx != nullptr
@@ -3384,34 +3055,67 @@ static void lupine_stream_pool_discard(int route_id, CUdevice dev,
 static CUresult lupine_stream_create_remote(lupine_route route,
                                             CUstream *phStream,
                                             unsigned int flags, int priority) {
+  if (phStream == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   CUcontext ctx = lupine_current_context_hint();
   if (ctx != nullptr) {
-    std::lock_guard<std::mutex> lock(lupine_stream_pool_mutex());
-    auto &pools = lupine_stream_pools();
-    auto pool = pools.find({lupine_route_identity(route), ctx});
-    if (pool != pools.end()) {
-      auto bucket = pool->second.streams.find({flags, priority});
-      if (bucket != pool->second.streams.end() && !bucket->second.empty()) {
-        *phStream = bucket->second.back();
-        bucket->second.pop_back();
-        lupine_note_stream_owner_route(*phStream, route);
-        return CUDA_SUCCESS;
+    CUstream pooled = nullptr;
+    bool found = false;
+    {
+      std::lock_guard<std::mutex> lock(lupine_stream_pool_mutex());
+      auto &pools = lupine_stream_pools();
+      auto pool = pools.find({lupine_route_identity(route), ctx});
+      if (pool != pools.end()) {
+        auto bucket = pool->second.streams.find({flags, priority});
+        if (bucket != pool->second.streams.end() && !bucket->second.empty()) {
+          pooled = bucket->second.back();
+          bucket->second.pop_back();
+          found = true;
+        }
       }
+    }
+    if (found) {
+      *phStream = pooled;
+      lupine_note_stream_owner_route(pooled, route);
+      lupine_note_stream_blocking(pooled,
+                                  (flags & CU_STREAM_NON_BLOCKING) == 0);
+      return CUDA_SUCCESS;
     }
   }
   conn_t *conn = lupine_route_remote_conn(route);
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamCreateWithPriority) < 0 ||
-      rpc_write(conn, phStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, &priority, sizeof(int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuStreamCreateWithPriority,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, phStream, sizeof(*phStream)) < 0 ||
+      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
+      rpc_write(conn, &priority, sizeof(priority)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phStream, sizeof(CUstream)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read(conn, phStream, sizeof(*phStream)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phStream != nullptr) {
+    lupine_note_stream_owner_route(*phStream, route);
+    lupine_note_stream_blocking(*phStream,
+                                (flags & CU_STREAM_NON_BLOCKING) == 0);
   }
+  return return_value;
+}
+
+static CUresult lupine_stream_create_impl(CUstream *phStream,
+                                          unsigned int flags, int priority,
+                                          bool with_priority) {
+  lupine_route route = lupine_route_for_current_context();
+  if (!lupine_route_is_local(route)) {
+    return lupine_stream_create_remote(route, phStream, flags, priority);
+  }
+  CUresult return_value =
+      with_priority
+          ? lupine_call_real_cuda_fn("cuStreamCreateWithPriority", phStream,
+                                     flags, priority)
+          : lupine_call_real_cuda_fn("cuStreamCreate", phStream, flags);
   if (return_value == CUDA_SUCCESS && phStream != nullptr) {
     lupine_note_stream_owner_route(*phStream, route);
   }
@@ -3419,31 +3123,13 @@ static CUresult lupine_stream_create_remote(lupine_route route,
 }
 
 extern "C" CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
-  lupine_route route = lupine_route_for_current_context();
-  if (!lupine_route_is_local(route)) {
-    return lupine_stream_create_remote(route, phStream, Flags, 0);
-  }
-  CUresult return_value =
-      lupine_call_real_cuda_fn("cuStreamCreate", phStream, Flags);
-  if (return_value == CUDA_SUCCESS && phStream != nullptr) {
-    lupine_note_stream_owner_route(*phStream, route);
-  }
-  return return_value;
+  return lupine_stream_create_impl(phStream, Flags, 0, false);
 }
 
 extern "C" CUresult cuStreamCreateWithPriority(CUstream *phStream,
                                                unsigned int flags,
                                                int priority) {
-  lupine_route route = lupine_route_for_current_context();
-  if (!lupine_route_is_local(route)) {
-    return lupine_stream_create_remote(route, phStream, flags, priority);
-  }
-  CUresult return_value = lupine_call_real_cuda_fn("cuStreamCreateWithPriority",
-                                                   phStream, flags, priority);
-  if (return_value == CUDA_SUCCESS && phStream != nullptr) {
-    lupine_note_stream_owner_route(*phStream, route);
-  }
-  return return_value;
+  return lupine_stream_create_impl(phStream, flags, priority, true);
 }
 
 CUresult cuStreamDestroy_v2(CUstream hStream);
@@ -3459,20 +3145,22 @@ struct lupine_event_pool {
 };
 
 static std::mutex &lupine_event_pool_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 static std::map<std::tuple<int, CUcontext, unsigned>, lupine_event_pool> &
 lupine_event_pools() {
-  static auto *pools =
-      new std::map<std::tuple<int, CUcontext, unsigned>, lupine_event_pool>();
-  return *pools;
+  return lupine_leaked<
+      std::map<std::tuple<int, CUcontext, unsigned>, lupine_event_pool>>([] {});
 }
+
+// Bumped by each discard, under the pool mutex, like the stream pool's.
+static uint64_t lupine_event_pool_generation;
 
 static void lupine_event_pool_discard(int route_id, CUdevice remote_device,
                                       CUcontext ctx) {
   std::lock_guard<std::mutex> lock(lupine_event_pool_mutex());
+  ++lupine_event_pool_generation;
   auto &pools = lupine_event_pools();
   for (auto it = pools.begin(); it != pools.end();) {
     const bool matches =
@@ -3502,8 +3190,10 @@ extern "C" CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
   if (context != nullptr && (Flags & ~pool_flags) == 0) {
     const auto key =
         std::make_tuple(lupine_route_identity(route), context, Flags);
+    uint64_t generation;
     {
       std::lock_guard<std::mutex> lock(lupine_event_pool_mutex());
+      generation = lupine_event_pool_generation;
       auto &pools = lupine_event_pools();
       auto it = pools.find(key);
       if (it != pools.end() && !it->second.events.empty()) {
@@ -3518,7 +3208,8 @@ extern "C" CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     uint32_t count = 0;
     CUresult result = CUDA_ERROR_UNKNOWN;
     if (lupine_prepare_rpc(conn) < 0 ||
-        rpc_write_start_request(conn, LUPINE_RPC_lupineEventCreateBatch) < 0 ||
+        rpc_write_start_request_on(conn, LUPINE_RPC_lupineEventCreateBatch,
+                                   RPC_SCOPE_NONE) < 0 ||
         rpc_write(conn, &context, sizeof(context)) < 0 ||
         rpc_write(conn, &Flags, sizeof(Flags)) < 0 ||
         rpc_wait_for_response(conn) < 0 ||
@@ -3536,16 +3227,17 @@ extern "C" CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     if (count == 0) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
     }
+    *phEvent = events[0];
     {
       std::lock_guard<std::mutex> lock(lupine_event_pool_mutex());
-      auto &pool = lupine_event_pools()[key];
-      pool.remote_device = device;
-      // Preserve creation order when popping the next handle.
-      pool.events.insert(pool.events.end(),
-                         std::reverse_iterator<CUevent *>(events + count),
-                         std::reverse_iterator<CUevent *>(events));
-      *phEvent = pool.events.back();
-      pool.events.pop_back();
+      if (generation == lupine_event_pool_generation) {
+        auto &pool = lupine_event_pools()[key];
+        pool.remote_device = device;
+        // Preserve creation order when popping the next handle.
+        pool.events.insert(pool.events.end(),
+                           std::reverse_iterator<CUevent *>(events + count),
+                           std::reverse_iterator<CUevent *>(events + 1));
+      }
     }
     lupine_note_event_owner_route(*phEvent, route);
     return CUDA_SUCCESS;
@@ -3555,49 +3247,21 @@ extern "C" CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
   // context, including its unchanged output value on a driver error.
   CUresult result;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuEventCreate) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuEventCreate, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, phEvent, sizeof(*phEvent)) < 0 ||
       rpc_write(conn, &Flags, sizeof(Flags)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, phEvent, sizeof(*phEvent)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   if (result == CUDA_SUCCESS) {
     lupine_note_event_owner_route(*phEvent, route);
   }
   return result;
 }
 
-extern "C" CUresult cuEventDestroy_v2(CUevent hEvent) {
-  std::unique_lock<std::shared_mutex> event_lifecycle_lock(
-      lupine_event_lifecycle_mutex());
-  lupine_route route = lupine_route_for_event(hEvent);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    result = lupine_call_real_cuda_fn("cuEventDestroy_v2", hEvent);
-    if (result == CUDA_SUCCESS) {
-      lupine_forget_event_owner(hEvent);
-    }
-    return result;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuEventDestroy_v2) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (result == CUDA_SUCCESS) {
-    lupine_forget_event_owner(hEvent);
-  }
-  return result;
-}
 CUresult cuEventElapsedTime_v2(float *pMilliseconds, CUevent hStart,
                                CUevent hEnd);
-CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags);
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
 CUresult cuMemFree_v2(CUdeviceptr dptr);
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
@@ -3611,62 +3275,6 @@ CUresult cuStreamSynchronize(CUstream hStream);
 // Defined with the capture wrappers below; nonzero only while this client holds
 // a stream capture open, where a pageable copy must stay a graph node.
 extern std::atomic<int> lupine_active_stream_captures;
-extern "C" CUresult cuStreamQuery_ptsz(CUstream hStream);
-extern "C" CUresult cuStreamSynchronize_ptsz(CUstream hStream);
-
-#ifdef cuStreamDestroy
-#undef cuStreamDestroy
-#endif
-extern "C" CUresult cuStreamDestroy(CUstream hStream) {
-  return cuStreamDestroy_v2(hStream);
-}
-
-#ifdef cuEventDestroy
-#undef cuEventDestroy
-#endif
-extern "C" CUresult cuEventDestroy(CUevent hEvent) {
-  return cuEventDestroy_v2(hEvent);
-}
-
-#ifdef cuEventElapsedTime
-#undef cuEventElapsedTime
-#endif
-extern "C" CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
-                                       CUevent hEnd) {
-  return cuEventElapsedTime_v2(pMilliseconds, hStart, hEnd);
-}
-
-extern "C" CUresult cuMemPoolSetAttribute(CUmemoryPool pool,
-                                          CUmemPool_attribute attr,
-                                          void *value) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  size_t value_size = 0;
-  if (!lupine_mem_pool_attribute_size(attr, &value_size)) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  lupine_route route = lupine_route_for_memory_pool(pool);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemPoolSetAttribute", pool, attr, value);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolSetAttribute) < 0 ||
-      rpc_write(conn, &pool, sizeof(pool)) < 0 ||
-      rpc_write(conn, &attr, sizeof(attr)) < 0 ||
-      rpc_write(conn, &value_size, sizeof(value_size)) < 0 ||
-      rpc_write(conn, value, value_size) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
 
 static thread_local CUcontext lupine_current_context = nullptr;
 static thread_local CUcontext lupine_default_context_hint = nullptr;
@@ -3701,27 +3309,61 @@ extern "C" void lupine_forget_destroyed_context(CUcontext ctx) {
   lupine_forget_context_owner(ctx);
   lupine_forget_context_local_storage(ctx);
   lupine_stream_pool_discard(-1, -1, ctx);
+  lupine_context_stack->erase(std::remove(lupine_context_stack->begin(),
+                                          lupine_context_stack->end(), ctx),
+                              lupine_context_stack->end());
   if (lupine_current_context == ctx) {
-    lupine_current_context = nullptr;
+    if (!lupine_context_stack->empty()) {
+      lupine_current_context = lupine_context_stack->back();
+      lupine_context_stack->pop_back();
+    } else {
+      lupine_current_context = nullptr;
+    }
   }
   if (lupine_default_context_hint == ctx) {
-    lupine_default_context_hint = nullptr;
+    lupine_default_context_hint = lupine_current_context;
   }
   CUcontext global_hint =
       lupine_global_default_context_hint.load(std::memory_order_relaxed);
   if (global_hint == ctx) {
-    lupine_global_default_context_hint.store(nullptr,
+    lupine_global_default_context_hint.store(lupine_current_context,
                                              std::memory_order_relaxed);
   }
-  lupine_context_stack->erase(std::remove(lupine_context_stack->begin(),
-                                          lupine_context_stack->end(), ctx),
-                              lupine_context_stack->end());
 }
 
 // CUDA IPC shareable handles of type POSIX fd cannot cross the wire as raw
 // fd numbers. The server child exports the real fd, parks it with the parent
 // broker under a random token, and the client hands the application a local
 // proxy fd wrapping that token (see ipc.h). Import reverses the exchange.
+
+template <typename Handle>
+static CUresult
+lupine_export_shareable_handle(lupine_route route, int rpc_id, uint32_t kind,
+                               void *shareableHandle, Handle handle,
+                               CUmemAllocationHandleType handleType,
+                               unsigned long long flags) {
+  CUresult return_value;
+  conn_t *conn = lupine_route_remote_conn(route);
+  lupine_ipc_token token = {};
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, rpc_id, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &handle, sizeof(handle)) < 0 ||
+      rpc_write(conn, &handleType, sizeof(handleType)) < 0 ||
+      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &token, sizeof(token)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && shareableHandle != nullptr) {
+    int proxy_fd = -1;
+    if (lupine_ipc_create_proxy_fd(kind, &token, &proxy_fd) < 0) {
+      return CUDA_ERROR_UNKNOWN;
+    }
+    *reinterpret_cast<int *>(shareableHandle) = proxy_fd;
+  }
+  return return_value;
+}
 
 CUresult cuMemExportToShareableHandle(void *shareableHandle,
                                       CUmemGenericAllocationHandle handle,
@@ -3732,27 +3374,36 @@ CUresult cuMemExportToShareableHandle(void *shareableHandle,
     return lupine_call_real_cuda_fn("cuMemExportToShareableHandle",
                                     shareableHandle, handle, handleType, flags);
   }
-  CUresult return_value;
-  conn_t *conn = lupine_route_remote_conn(route);
+  return lupine_export_shareable_handle(route, RPC_cuMemExportToShareableHandle,
+                                        LUPINE_IPC_FD_KIND_VMM_ALLOCATION,
+                                        shareableHandle, handle, handleType,
+                                        flags);
+}
+
+template <typename Handle>
+static CUresult lupine_import_shareable_handle(
+    lupine_route route, uint32_t rpc_op, uint32_t expected_kind, Handle *out,
+    void *os_handle, CUmemAllocationHandleType handle_type,
+    const unsigned long long *flags) {
+  uint32_t kind = 0;
   lupine_ipc_token token = {};
+  int proxy_fd = static_cast<int>(reinterpret_cast<uintptr_t>(os_handle));
+  if (lupine_ipc_read_proxy_fd(proxy_fd, &kind, &token) < 0 ||
+      kind != expected_kind) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemExportToShareableHandle) < 0 ||
-      rpc_write(conn, &handle, sizeof(handle)) < 0 ||
-      rpc_write(conn, &handleType, sizeof(handleType)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
+      rpc_write_start_request_on(conn, rpc_op, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &token, sizeof(token)) < 0 ||
+      rpc_write(conn, &handle_type, sizeof(handle_type)) < 0 ||
+      (flags != nullptr && rpc_write(conn, flags, sizeof(*flags)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &token, sizeof(token)) < 0 ||
+      rpc_read(conn, out, sizeof(*out)) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && shareableHandle != nullptr) {
-    int proxy_fd = -1;
-    if (lupine_ipc_create_proxy_fd(LUPINE_IPC_FD_KIND_VMM_ALLOCATION, &token,
-                                   &proxy_fd) < 0) {
-      return CUDA_ERROR_UNKNOWN;
-    }
-    *reinterpret_cast<int *>(shareableHandle) = proxy_fd;
   }
   return return_value;
 }
@@ -3766,26 +3417,10 @@ cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *handle,
     return lupine_call_real_cuda_fn("cuMemImportFromShareableHandle", handle,
                                     osHandle, shHandleType);
   }
-  CUresult return_value;
-  uint32_t kind = 0;
-  lupine_ipc_token token = {};
-  int proxy_fd = static_cast<int>(reinterpret_cast<uintptr_t>(osHandle));
-  if (lupine_ipc_read_proxy_fd(proxy_fd, &kind, &token) < 0 ||
-      kind != LUPINE_IPC_FD_KIND_VMM_ALLOCATION) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemImportFromShareableHandle) < 0 ||
-      rpc_write(conn, &token, sizeof(token)) < 0 ||
-      rpc_write(conn, &shHandleType, sizeof(shHandleType)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, handle, sizeof(*handle)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+  return lupine_import_shareable_handle(
+      route, RPC_cuMemImportFromShareableHandle,
+      LUPINE_IPC_FD_KIND_VMM_ALLOCATION, handle, osHandle, shHandleType,
+      nullptr);
 }
 
 CUresult cuMemPoolExportToShareableHandle(void *handle_out, CUmemoryPool pool,
@@ -3796,29 +3431,9 @@ CUresult cuMemPoolExportToShareableHandle(void *handle_out, CUmemoryPool pool,
     return lupine_call_real_cuda_fn("cuMemPoolExportToShareableHandle",
                                     handle_out, pool, handleType, flags);
   }
-  CUresult return_value;
-  conn_t *conn = lupine_route_remote_conn(route);
-  lupine_ipc_token token = {};
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolExportToShareableHandle) < 0 ||
-      rpc_write(conn, &pool, sizeof(pool)) < 0 ||
-      rpc_write(conn, &handleType, sizeof(handleType)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &token, sizeof(token)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && handle_out != nullptr) {
-    int proxy_fd = -1;
-    if (lupine_ipc_create_proxy_fd(LUPINE_IPC_FD_KIND_MEMORY_POOL, &token,
-                                   &proxy_fd) < 0) {
-      return CUDA_ERROR_UNKNOWN;
-    }
-    *reinterpret_cast<int *>(handle_out) = proxy_fd;
-  }
-  return return_value;
+  return lupine_export_shareable_handle(
+      route, RPC_cuMemPoolExportToShareableHandle,
+      LUPINE_IPC_FD_KIND_MEMORY_POOL, handle_out, pool, handleType, flags);
 }
 
 CUresult
@@ -3826,36 +3441,14 @@ cuMemPoolImportFromShareableHandle(CUmemoryPool *pool_out, void *handle,
                                    CUmemAllocationHandleType handleType,
                                    unsigned long long flags) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value =
-        lupine_call_real_cuda_fn("cuMemPoolImportFromShareableHandle", pool_out,
-                                 handle, handleType, flags);
-    if (return_value == CUDA_SUCCESS && pool_out != nullptr) {
-      lupine_note_memory_pool_owner_route(*pool_out, route);
-    }
-    return return_value;
-  }
-  uint32_t kind = 0;
-  lupine_ipc_token token = {};
-  int proxy_fd = static_cast<int>(reinterpret_cast<uintptr_t>(handle));
-  if (lupine_ipc_read_proxy_fd(proxy_fd, &kind, &token) < 0 ||
-      kind != LUPINE_IPC_FD_KIND_MEMORY_POOL) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolImportFromShareableHandle) <
-          0 ||
-      rpc_write(conn, &token, sizeof(token)) < 0 ||
-      rpc_write(conn, &handleType, sizeof(handleType)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pool_out, sizeof(*pool_out)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
+  CUresult return_value =
+      lupine_route_is_local(route)
+          ? lupine_call_real_cuda_fn("cuMemPoolImportFromShareableHandle",
+                                     pool_out, handle, handleType, flags)
+          : lupine_import_shareable_handle(
+                route, RPC_cuMemPoolImportFromShareableHandle,
+                LUPINE_IPC_FD_KIND_MEMORY_POOL, pool_out, handle, handleType,
+                &flags);
   if (return_value == CUDA_SUCCESS && pool_out != nullptr) {
     lupine_note_memory_pool_owner_route(*pool_out, route);
   }
@@ -3874,12 +3467,7 @@ static CUresult lupine_set_remote_current_context(CUcontext ctx) {
   return lupine_set_current_context_on_route(route, ctx);
 }
 
-extern "C" void lupine_note_ctx_create(CUcontext ctx, conn_t *conn) {
-  lupine_note_device_binding_changed();
-  lupine_note_context_owner(ctx, conn);
-  lupine_lane_context_cache_store(
-      lupine_route_identity(lupine_remote_route_for_conn(conn)), ctx);
-  lupine_context_stack->push_back(lupine_current_context);
+static void lupine_publish_current_context(CUcontext ctx) {
   lupine_current_context = ctx;
   if (ctx != nullptr) {
     lupine_default_context_hint = ctx;
@@ -3891,85 +3479,65 @@ extern "C" void lupine_note_ctx_create_route(CUcontext ctx,
                                              lupine_route route) {
   lupine_note_device_binding_changed();
   lupine_note_context_owner_route(ctx, route);
-  lupine_lane_context_cache_store(lupine_route_identity(route), ctx);
-  lupine_context_stack->push_back(lupine_current_context);
-  lupine_current_context = ctx;
-  if (ctx != nullptr) {
-    lupine_default_context_hint = ctx;
-    lupine_global_default_context_hint.store(ctx, std::memory_order_relaxed);
+  lupine_lane_context_cache_update(lupine_route_identity(route), ctx,
+                                   lupine_lane_context_cache_epoch(), true);
+  if (lupine_current_context != nullptr) {
+    lupine_context_stack->push_back(lupine_current_context);
   }
+  lupine_publish_current_context(ctx);
 }
 
 extern "C" CUresult cuCtxPushCurrent_v2(CUcontext ctx) {
   if (!lupine_cuda_is_initialized()) {
     return CUDA_ERROR_NOT_INITIALIZED;
   }
-  lupine_context_stack->push_back(lupine_current_context);
+  if (ctx == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   CUresult result = lupine_set_remote_current_context(ctx);
   if (result == CUDA_SUCCESS) {
-    lupine_current_context = ctx;
-    if (ctx != nullptr) {
-      lupine_default_context_hint = ctx;
-      lupine_global_default_context_hint.store(ctx, std::memory_order_relaxed);
+    if (lupine_current_context != nullptr) {
+      lupine_context_stack->push_back(lupine_current_context);
     }
-  } else {
-    lupine_context_stack->pop_back();
+    lupine_publish_current_context(ctx);
   }
   return result;
-}
-
-#ifdef cuCtxPushCurrent
-#undef cuCtxPushCurrent
-#endif
-extern "C" CUresult cuCtxPushCurrent(CUcontext ctx) {
-  return cuCtxPushCurrent_v2(ctx);
 }
 
 extern "C" CUresult cuCtxPopCurrent_v2(CUcontext *pctx) {
   if (!lupine_cuda_is_initialized()) {
     return CUDA_ERROR_NOT_INITIALIZED;
   }
+  if (lupine_current_context == nullptr) {
+    return CUDA_ERROR_INVALID_CONTEXT;
+  }
   CUcontext popped = lupine_current_context;
-  if (pctx != nullptr) {
-    *pctx = popped;
-  }
-  CUcontext previous = nullptr;
-  if (!lupine_context_stack->empty()) {
-    previous = lupine_context_stack->back();
-    lupine_context_stack->pop_back();
-  }
+  CUcontext previous =
+      lupine_context_stack->empty() ? nullptr : lupine_context_stack->back();
   CUresult result = lupine_set_remote_current_context(previous);
   if (result == CUDA_SUCCESS) {
-    lupine_current_context = previous;
-    if (previous != nullptr) {
-      lupine_default_context_hint = previous;
-      lupine_global_default_context_hint.store(previous,
-                                               std::memory_order_relaxed);
+    if (!lupine_context_stack->empty()) {
+      lupine_context_stack->pop_back();
     }
-  } else {
-    lupine_context_stack->push_back(previous);
+    lupine_publish_current_context(previous);
+    if (pctx != nullptr) {
+      *pctx = popped;
+    }
   }
   return result;
-}
-
-#ifdef cuCtxPopCurrent
-#undef cuCtxPopCurrent
-#endif
-extern "C" CUresult cuCtxPopCurrent(CUcontext *pctx) {
-  return cuCtxPopCurrent_v2(pctx);
 }
 
 extern "C" CUresult cuCtxSetCurrent(CUcontext ctx) {
   if (!lupine_cuda_is_initialized()) {
     return CUDA_ERROR_NOT_INITIALIZED;
   }
+  if (ctx == nullptr) {
+    return lupine_current_context == nullptr ? CUDA_SUCCESS
+                                             : cuCtxPopCurrent_v2(nullptr);
+  }
   CUresult result = lupine_set_remote_current_context(ctx);
   if (result == CUDA_SUCCESS) {
-    lupine_current_context = ctx;
-    if (ctx != nullptr) {
-      lupine_default_context_hint = ctx;
-      lupine_global_default_context_hint.store(ctx, std::memory_order_relaxed);
-    }
+    lupine_publish_current_context(ctx);
   }
   return result;
 }
@@ -4006,330 +3574,19 @@ extern "C" CUresult cuCtxGetDevice(CUdevice *device) {
   CUdevice remote_device = 0;
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetDevice) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetDevice, RPC_SCOPE_NONE) <
+          0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &remote_device, sizeof(remote_device)) < 0 ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   if (return_value == CUDA_SUCCESS) {
     *device = lupine_local_device_for_remote(conn, remote_device);
     lupine_current_context_device_cache_insert(lupine_current_context, *device);
   }
   return return_value;
 }
-
-#if CUDA_VERSION >= 13000
-extern "C" CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
-  if (device == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  if (!lupine_cuda_is_initialized()) {
-    return CUDA_ERROR_NOT_INITIALIZED;
-  }
-  if (ctx == nullptr) {
-    return cuCtxGetDevice(device);
-  }
-
-  lupine_route route = lupine_route_for_context(ctx);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuCtxGetDevice_v2", device, ctx);
-  }
-  if (lupine_current_context_device_cache_lookup(ctx, device)) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUdevice remote_device = 0;
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetDevice_v2) < 0 ||
-      rpc_write(conn, &ctx, sizeof(ctx)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_device, sizeof(remote_device)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    *device = lupine_local_device_for_remote(conn, remote_device);
-    lupine_current_context_device_cache_insert(ctx, *device);
-  }
-  return return_value;
-}
-#endif
-
-extern "C" CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
-  if (device == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  if (!lupine_cuda_is_initialized()) {
-    return CUDA_ERROR_NOT_INITIALIZED;
-  }
-  lupine_route route = lupine_route_for_stream(hStream);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuStreamGetDevice", hStream, device);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUdevice remote_device = 0;
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetDevice) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &remote_device, sizeof(remote_device)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    // The ordinal the stream's own server answers with is that server's; the
-    // caller only ever sees the virtual ordinal it was handed.
-    *device = lupine_local_device_for_remote(conn, remote_device);
-  }
-  return return_value;
-}
-
-#ifdef cuStreamGetDevice_ptsz
-#undef cuStreamGetDevice_ptsz
-#endif
-extern "C" CUresult cuStreamGetDevice_ptsz(CUstream hStream, CUdevice *device) {
-  return cuStreamGetDevice(hStream, device);
-}
-
-extern "C" CUresult cuMemPoolGetAttribute(CUmemoryPool pool,
-                                          CUmemPool_attribute attr,
-                                          void *value) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  size_t value_size = 0;
-  if (!lupine_mem_pool_attribute_size(attr, &value_size)) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  lupine_route route = lupine_route_for_memory_pool(pool);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemPoolGetAttribute", pool, attr, value);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolGetAttribute) < 0 ||
-      rpc_write(conn, &pool, sizeof(pool)) < 0 ||
-      rpc_write(conn, &attr, sizeof(attr)) < 0 ||
-      rpc_write(conn, &value_size, sizeof(value_size)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, value, value_size) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-#ifdef cuMemGetAddressRange
-#undef cuMemGetAddressRange
-#endif
-extern "C" CUresult cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize,
-                                         CUdeviceptr dptr) {
-  return cuMemGetAddressRange_v2(pbase, psize, dptr);
-}
-
-#ifdef cuMemGetInfo
-#undef cuMemGetInfo
-#endif
-extern "C" CUresult cuMemGetInfo(size_t *free, size_t *total) {
-  return cuMemGetInfo_v2(free, total);
-}
-
-extern "C" CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
-                                       CUdevice dstDevice, CUstream hStream) {
-  bool managed_alias = lupine_is_managed_host_alias(devPtr);
-
-  CUdevice route_device = dstDevice;
-  lupine_route route;
-  if (dstDevice != CU_DEVICE_CPU) {
-    route = lupine_route_for_device(&route_device);
-    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-      return CUDA_ERROR_INVALID_DEVICE;
-    }
-  } else {
-    route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                               : lupine_route_for_deviceptr(devPtr);
-  }
-  if (hStream != nullptr) {
-    lupine_route stream_route = lupine_route_for_stream(hStream);
-    if (!lupine_routes_share_server(route, stream_route)) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemPrefetchAsync", devPtr, count,
-                                    route_device, hStream);
-  }
-  if (managed_alias) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPrefetchAsync) < 0 ||
-      rpc_write(conn, &devPtr, sizeof(devPtr)) < 0 ||
-      rpc_write(conn, &count, sizeof(count)) < 0 ||
-      rpc_write(conn, &route_device, sizeof(route_device)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr, size_t count,
-                                            CUdevice dstDevice,
-                                            CUstream hStream) {
-  return cuMemPrefetchAsync(devPtr, count, dstDevice, hStream);
-}
-
-extern "C" CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count,
-                                CUmem_advise advice, CUdevice device) {
-  bool managed_alias = lupine_is_managed_host_alias(devPtr);
-
-  CUdevice route_device = device;
-  lupine_route route;
-  if (device != CU_DEVICE_CPU) {
-    route = lupine_route_for_device(&route_device);
-    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-      return CUDA_ERROR_INVALID_DEVICE;
-    }
-  } else {
-    route = lupine_route_for_deviceptr(devPtr);
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemAdvise", devPtr, count, advice,
-                                    route_device);
-  }
-  // Identity-VA managed allocations are device VMM mappings on the server,
-  // not native managed allocations. The advice cannot be applied there, but
-  // it is only a performance hint, so match the prefetch shim and accept it.
-  if (managed_alias) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAdvise) < 0 ||
-      rpc_write(conn, &devPtr, sizeof(devPtr)) < 0 ||
-      rpc_write(conn, &count, sizeof(count)) < 0 ||
-      rpc_write(conn, &advice, sizeof(advice)) < 0 ||
-      rpc_write(conn, &route_device, sizeof(route_device)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-#if CUDA_VERSION >= 12020
-extern "C" CUresult cuMemPrefetchAsync_v2(CUdeviceptr devPtr, size_t count,
-                                          CUmemLocation location,
-                                          unsigned int flags,
-                                          CUstream hStream) {
-  bool managed_alias = lupine_is_managed_host_alias(devPtr);
-
-  CUmemLocation route_location = location;
-  lupine_route route;
-  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    CUdevice route_device = location.id;
-    route = lupine_route_for_device(&route_device);
-    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-      return CUDA_ERROR_INVALID_DEVICE;
-    }
-    route_location.id = route_device;
-  } else {
-    route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                               : lupine_route_for_deviceptr(devPtr);
-  }
-  if (hStream != nullptr) {
-    lupine_route stream_route = lupine_route_for_stream(hStream);
-    if (!lupine_routes_share_server(route, stream_route)) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemPrefetchAsync_v2", devPtr, count,
-                                    route_location, flags, hStream);
-  }
-  if (managed_alias) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPrefetchAsync_v2) < 0 ||
-      rpc_write(conn, &devPtr, sizeof(devPtr)) < 0 ||
-      rpc_write(conn, &count, sizeof(count)) < 0 ||
-      rpc_write(conn, &route_location, sizeof(route_location)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count,
-                                   CUmem_advise advice,
-                                   CUmemLocation location) {
-  bool managed_alias = lupine_is_managed_host_alias(devPtr);
-
-  CUmemLocation route_location = location;
-  lupine_route route;
-  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
-    CUdevice route_device = location.id;
-    route = lupine_route_for_device(&route_device);
-    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE) {
-      return CUDA_ERROR_INVALID_DEVICE;
-    }
-    route_location.id = route_device;
-  } else {
-    route = lupine_route_for_deviceptr(devPtr);
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuMemAdvise_v2", devPtr, count, advice,
-                                    route_location);
-  }
-  if (managed_alias) {
-    return CUDA_SUCCESS;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAdvise_v2) < 0 ||
-      rpc_write(conn, &devPtr, sizeof(devPtr)) < 0 ||
-      rpc_write(conn, &count, sizeof(count)) < 0 ||
-      rpc_write(conn, &advice, sizeof(advice)) < 0 ||
-      rpc_write(conn, &route_location, sizeof(route_location)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-#endif
 
 extern "C" CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes,
                                             CUmem_range_attribute *attributes,
@@ -4341,59 +3598,21 @@ extern "C" CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes,
                                     attributes, numAttributes, devPtr, count);
   }
 
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemRangeGetAttributes) < 0 ||
-      rpc_write(conn, &numAttributes, sizeof(numAttributes)) < 0 ||
-      rpc_write(conn, dataSizes, numAttributes * sizeof(dataSizes[0])) < 0 ||
-      rpc_write(conn, attributes, numAttributes * sizeof(attributes[0])) < 0 ||
-      rpc_write(conn, &devPtr, sizeof(devPtr)) < 0 ||
-      rpc_write(conn, &count, sizeof(count)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (result == CUDA_SUCCESS) {
-    for (size_t i = 0; i < numAttributes; ++i) {
-      if (rpc_read(conn, data[i], dataSizes[i]) < 0) {
-        return CUDA_ERROR_DEVICE_UNAVAILABLE;
-      }
-    }
-  }
-  return rpc_read_end(conn) < 0 ? CUDA_ERROR_DEVICE_UNAVAILABLE : result;
-}
-
-extern "C" CUresult cuCtxGetStreamPriorityRange(int *leastPriority,
-                                                int *greatestPriority) {
-  lupine_route route = lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuCtxGetStreamPriorityRange",
-                                    leastPriority, greatestPriority);
+  if (!data || !dataSizes || !attributes || !numAttributes || !count)
+    return CUDA_ERROR_INVALID_VALUE;
+  for (size_t i = 0; i < numAttributes; ++i) {
+    if (!data[i] ||
+        !lupine_mem_range_attribute_size_valid(attributes[i], dataSizes[i]))
+      return CUDA_ERROR_INVALID_VALUE;
   }
 
-  conn_t *conn = lupine_route_remote_conn(route);
-  int least = 0;
-  int greatest = 0;
-  CUresult return_value = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetStreamPriorityRange) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &least, sizeof(least)) < 0 ||
-      rpc_read(conn, &greatest, sizeof(greatest)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  for (size_t i = 0; i < numAttributes; ++i) {
+    CUresult result = cuMemRangeGetAttribute(data[i], dataSizes[i],
+                                             attributes[i], devPtr, count);
+    if (result != CUDA_SUCCESS)
+      return result;
   }
-  if (return_value == CUDA_SUCCESS) {
-    if (leastPriority != nullptr) {
-      *leastPriority = least;
-    }
-    if (greatestPriority != nullptr) {
-      *greatestPriority = greatest;
-    }
-  }
-  return return_value;
+  return CUDA_SUCCESS;
 }
 
 // The CUDA linker requires the caller's option arrays to stay valid for the
@@ -4439,13 +3658,14 @@ static int lupine_read_jit_outputs(conn_t *conn, unsigned int numOptions,
     const bool is_log = is_info_log || options[i] == CU_JIT_ERROR_LOG_BUFFER;
     size_t length = 0;
     if (rpc_read(conn, &length, sizeof(length)) < 0 ||
-        rpc_read(conn, is_log ? optionValues[i] : &optionValues[i], length) <
-            0) {
+        (length != 0 &&
+         rpc_read(conn, is_log ? optionValues[i] : &optionValues[i], length) <
+             0)) {
       return -1;
     }
     if (is_log) {
       size_t log_size = log_sizes[is_info_log ? 0 : 1];
-      if (log_size != 0) {
+      if (log_size != 0 && optionValues[i] != nullptr) {
         auto *log = static_cast<char *>(optionValues[i]);
         log[length < log_size ? length : log_size - 1] = '\0';
       }
@@ -4454,10 +3674,24 @@ static int lupine_read_jit_outputs(conn_t *conn, unsigned int numOptions,
   return 0;
 }
 
+// numOptions is taken by non-const lvalue reference because rpc_write queues
+// &numOptions without copying until rpc_write_end flushes the request.
+static int lupine_write_jit_options(conn_t *conn, unsigned int &numOptions,
+                                    const CUjit_option *options,
+                                    void *const *optionValues) {
+  return rpc_write(conn, &numOptions, sizeof(numOptions)) < 0 ||
+                 rpc_write(conn, options, numOptions * sizeof(*options)) < 0 ||
+                 rpc_write(conn, optionValues,
+                           numOptions * sizeof(*optionValues)) < 0
+             ? -1
+             : 0;
+}
+
 extern "C" CUresult cuLinkCreate_v2(unsigned int numOptions,
                                     CUjit_option *options, void **optionValues,
                                     CUlinkState *stateOut) {
-  if (stateOut == nullptr) {
+  if (stateOut == nullptr ||
+      (numOptions != 0 && (options == nullptr || optionValues == nullptr))) {
     return CUDA_ERROR_INVALID_VALUE;
   }
   lupine_route route = lupine_route_for_default();
@@ -4469,9 +3703,7 @@ extern "C" CUresult cuLinkCreate_v2(unsigned int numOptions,
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuLinkCreate_v2) < 0 ||
-      rpc_write(conn, &numOptions, sizeof(numOptions)) < 0 ||
-      rpc_write(conn, options, numOptions * sizeof(*options)) < 0 ||
-      rpc_write(conn, optionValues, numOptions * sizeof(*optionValues)) < 0 ||
+      lupine_write_jit_options(conn, numOptions, options, optionValues) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, stateOut, sizeof(*stateOut)) < 0 ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
@@ -4488,17 +3720,11 @@ extern "C" CUresult cuLinkCreate_v2(unsigned int numOptions,
   return return_value;
 }
 
-extern "C" CUresult cuLinkAddData_v2(CUlinkState state, CUjitInputType type,
-                                     void *data, size_t size, const char *name,
-                                     unsigned int numOptions,
-                                     CUjit_option *options,
-                                     void **optionValues) {
-  lupine_route route = lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuLinkAddData_v2", state, type, data, size,
-                                    name, numOptions, options, optionValues);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
+static CUresult
+lupine_remote_link_add_data(conn_t *conn, CUlinkState state,
+                            CUjitInputType type, const void *data, size_t size,
+                            const char *name, unsigned int numOptions,
+                            CUjit_option *options, void **optionValues) {
   CUresult return_value;
   size_t name_len = name == nullptr ? 0 : strlen(name) + 1;
   if (lupine_prepare_rpc(conn) < 0 ||
@@ -4509,88 +3735,58 @@ extern "C" CUresult cuLinkAddData_v2(CUlinkState state, CUjitInputType type,
       rpc_write(conn, data, size) < 0 ||
       rpc_write(conn, &name_len, sizeof(name_len)) < 0 ||
       rpc_write(conn, name, name_len) < 0 ||
-      rpc_write(conn, &numOptions, sizeof(numOptions)) < 0 ||
-      rpc_write(conn, options, numOptions * sizeof(*options)) < 0 ||
-      rpc_write(conn, optionValues, numOptions * sizeof(*optionValues)) < 0 ||
-      rpc_wait_for_response(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (lupine_read_jit_outputs(conn, numOptions, options, optionValues) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      lupine_write_jit_options(conn, numOptions, options, optionValues) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      lupine_read_jit_outputs(conn, numOptions, options, optionValues) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   return return_value;
 }
 
+extern "C" CUresult cuLinkAddData_v2(CUlinkState state, CUjitInputType type,
+                                     void *data, size_t size, const char *name,
+                                     unsigned int numOptions,
+                                     CUjit_option *options,
+                                     void **optionValues) {
+  if ((size != 0 && data == nullptr) ||
+      (numOptions != 0 && (options == nullptr || optionValues == nullptr))) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  lupine_route route = lupine_route_for_default();
+  if (lupine_route_is_local(route)) {
+    return lupine_call_real_cuda_fn("cuLinkAddData_v2", state, type, data, size,
+                                    name, numOptions, options, optionValues);
+  }
+  return lupine_remote_link_add_data(lupine_route_remote_conn(route), state,
+                                     type, data, size, name, numOptions,
+                                     options, optionValues);
+}
+
 extern "C" CUresult cuLinkAddFile_v2(CUlinkState state, CUjitInputType type,
                                      const char *path, unsigned int numOptions,
                                      CUjit_option *options,
                                      void **optionValues) {
+  if (path == nullptr ||
+      (numOptions != 0 && (options == nullptr || optionValues == nullptr))) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   lupine_route route = lupine_route_for_default();
   if (lupine_route_is_local(route)) {
     return lupine_call_real_cuda_fn("cuLinkAddFile_v2", state, type, path,
                                     numOptions, options, optionValues);
   }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  size_t path_len = path == nullptr ? 0 : strlen(path) + 1;
   void *file_mapping = MAP_FAILED;
-  const void *file_payload = nullptr;
   size_t mapped_file_size = 0;
-  uint64_t file_size = 0;
-  uint8_t has_file_data = 0;
-  int file_fd = open(path, O_RDONLY | O_BINARY);
-  if (file_fd < 0) {
-    return CUDA_ERROR_FILE_NOT_FOUND;
+  CUresult return_value =
+      lupine_mmap_readonly_file(path, &file_mapping, &mapped_file_size);
+  if (return_value != CUDA_SUCCESS) {
+    return return_value;
   }
-  // FILE_NOT_FOUND is reserved for open() failing.
-  lupine_file_stat st = {};
-  if (fstat(file_fd, &st) < 0) {
-    close(file_fd);
-    return CUDA_ERROR_OUT_OF_MEMORY;
-  }
-  if (st.st_size <= 0) {
-    close(file_fd);
-    return CUDA_ERROR_INVALID_IMAGE;
-  }
-  mapped_file_size = static_cast<size_t>(st.st_size);
-  file_mapping =
-      mmap(nullptr, mapped_file_size, PROT_READ, MAP_PRIVATE, file_fd, 0);
-  close(file_fd);
-  if (file_mapping == MAP_FAILED) {
-    return CUDA_ERROR_OUT_OF_MEMORY;
-  }
-  file_payload = file_mapping;
-  file_size = mapped_file_size;
-  has_file_data = 1;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLinkAddFile_v2) < 0 ||
-      rpc_write(conn, &state, sizeof(state)) < 0 ||
-      rpc_write(conn, &type, sizeof(type)) < 0 ||
-      rpc_write(conn, &path_len, sizeof(path_len)) < 0 ||
-      rpc_write(conn, path, path_len) < 0 ||
-      rpc_write(conn, &has_file_data, sizeof(has_file_data)) < 0 ||
-      rpc_write(conn, &file_size, sizeof(file_size)) < 0 ||
-      rpc_write(conn, file_payload, mapped_file_size) < 0 ||
-      rpc_write(conn, &numOptions, sizeof(numOptions)) < 0 ||
-      rpc_write(conn, options, numOptions * sizeof(*options)) < 0 ||
-      rpc_write(conn, optionValues, numOptions * sizeof(*optionValues)) < 0 ||
-      rpc_wait_for_response(conn) < 0) {
-    munmap(file_mapping, mapped_file_size);
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (lupine_read_jit_outputs(conn, numOptions, options, optionValues) < 0) {
-    munmap(file_mapping, mapped_file_size);
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    munmap(file_mapping, mapped_file_size);
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
+  return_value = lupine_remote_link_add_data(
+      lupine_route_remote_conn(route), state, type, file_mapping,
+      mapped_file_size, path, numOptions, options, optionValues);
   munmap(file_mapping, mapped_file_size);
   return return_value;
 }
@@ -4658,153 +3854,28 @@ extern "C" CUresult cuLinkDestroy(CUlinkState state) {
       rpc_write(conn, &state, sizeof(state)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   std::lock_guard<std::mutex> lock(lupine_jit_client_mutex());
   lupine_jit_client_states().erase(state);
   return return_value;
 }
 
-#ifdef cuLinkCreate
-#undef cuLinkCreate
-#endif
-extern "C" CUresult cuLinkCreate(unsigned int numOptions, CUjit_option *options,
-                                 void **optionValues, CUlinkState *stateOut) {
-  return cuLinkCreate_v2(numOptions, options, optionValues, stateOut);
-}
-
-#ifdef cuLinkAddData
-#undef cuLinkAddData
-#endif
-extern "C" CUresult cuLinkAddData(CUlinkState state, CUjitInputType type,
-                                  void *data, size_t size, const char *name,
-                                  unsigned int numOptions,
-                                  CUjit_option *options, void **optionValues) {
-  return cuLinkAddData_v2(state, type, data, size, name, numOptions, options,
-                          optionValues);
-}
-
-#ifdef cuLinkAddFile
-#undef cuLinkAddFile
-#endif
-extern "C" CUresult cuLinkAddFile(CUlinkState state, CUjitInputType type,
-                                  const char *path, unsigned int numOptions,
-                                  CUjit_option *options, void **optionValues) {
-  return cuLinkAddFile_v2(state, type, path, numOptions, options, optionValues);
-}
-
-extern "C" int lupine_forward_remote_stdout(conn_t *conn) {
-  return lupine_read_captured_stdout(conn);
-}
-
-extern "C" int lupine_read_deferred_dtoh_copies(conn_t *conn) {
-  uint32_t copy_count = 0;
-  if (rpc_read_buffer(conn, &copy_count, sizeof(copy_count)) < 0) {
-    return -1;
-  }
-  for (uint32_t i = 0; i < copy_count; ++i) {
-    if (lupine_read_deferred_rows(conn) < 0) {
-      return -1;
-    }
-  }
-  lupine_event_stale_semaphore_add(-static_cast<int64_t>(copy_count));
-  return 0;
-}
-
-extern "C" CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent,
-                                      unsigned int Flags) {
-  lupine_route route = hStream == nullptr ? lupine_route_for_default()
-                                          : lupine_route_for_stream(hStream);
-  lupine_route event_route = lupine_route_for_event(hEvent);
-  if (hEvent != nullptr && !lupine_routes_share_server(route, event_route)) {
-    return cuEventSynchronize(hEvent);
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuStreamWaitEvent", hStream, hEvent,
-                                    Flags);
-  }
+void lupine_event_recorded(lupine_route route, CUevent event, CUstream stream) {
+  // A captured record does not run, so nothing would be pushed for it.
+  uint64_t record = lupine_event_invalidate_completion(
+      &lupine_events, event,
+      lupine_active_stream_captures.load(std::memory_order_relaxed) == 0);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuStreamWaitEvent,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
-      rpc_write(conn, &Flags, sizeof(Flags)) < 0 || rpc_write_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
-}
-
-#ifdef cuStreamWaitEvent_ptsz
-#undef cuStreamWaitEvent_ptsz
-#endif
-extern "C" CUresult cuStreamWaitEvent_ptsz(CUstream hStream, CUevent hEvent,
-                                           unsigned int Flags) {
-  return cuStreamWaitEvent(hStream, hEvent, Flags);
-}
-
-extern "C" CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuEventRecord", hEvent, hStream);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuEventRecord, &async_sequence) <
+  if (record == 0 || lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, LUPINE_RPC_lupineEventNotify, stream) <
           0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+      rpc_write(conn, &event, sizeof(event)) < 0 ||
+      rpc_write(conn, &stream, sizeof(stream)) < 0 ||
+      rpc_write(conn, &record, sizeof(record)) < 0) {
+    return;
   }
-  // Invalidate after enqueue so an overlapping query cannot retain old state.
-  lupine_event_invalidate_completion(hEvent);
-  return CUDA_SUCCESS;
-}
-
-#ifdef cuEventRecord_ptsz
-#undef cuEventRecord_ptsz
-#endif
-extern "C" CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream) {
-  return cuEventRecord(hEvent, hStream);
-}
-
-extern "C" CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream,
-                                           unsigned int flags) {
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuEventRecordWithFlags", hEvent, hStream,
-                                    flags);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuEventRecordWithFlags,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 || rpc_write_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  lupine_event_invalidate_completion(hEvent);
-  return CUDA_SUCCESS;
-}
-
-#ifdef cuEventRecordWithFlags_ptsz
-#undef cuEventRecordWithFlags_ptsz
-#endif
-extern "C" CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent,
-                                                CUstream hStream,
-                                                unsigned int flags) {
-  return cuEventRecordWithFlags(hEvent, hStream, flags);
+  (void)rpc_write_end(conn);
 }
 
 extern "C" CUresult cuEventQuery(CUevent hEvent) {
@@ -4822,27 +3893,50 @@ extern "C" CUresult cuEventQuery(CUevent hEvent) {
       lupine_event_lifecycle_mutex());
   CUevent events[kLupineEventQueryBatch + 1] = {hEvent};
   uint64_t records[kLupineEventQueryBatch + 1];
+  uint64_t tickets[kLupineEventQueryBatch + 1];
   CUresult results[kLupineEventQueryBatch + 1];
-  if (!lupine_event_query_needed(hEvent, &records[0])) {
-    return lupine_sync_mapped_device_to_host();
+  bool not_ready = false;
+  if (!lupine_event_query_needed(&lupine_events, hEvent, &records[0],
+                                 &not_ready)) {
+    return not_ready ? CUDA_ERROR_NOT_READY : lupine_refresh_mapped_host();
   }
+  lupine_event_watch(&lupine_events, hEvent);
   // Other pending events on this server ride along to warm the cache.
-  uint32_t count =
-      lupine_event_collect_query_batch(hEvent, conn, events + 1, records + 1);
+  uint32_t count = lupine_event_collect_query_batch(
+      &lupine_events, hEvent, conn, lupine_rpc_conn_for_event, events + 1,
+      records + 1);
+  // A query checks the events' records instead of waiting for them: a record
+  // another thread sent that has not been submitted answers not ready. Each
+  // event that rides along carries its own record's ticket, so one still
+  // being submitted does not make the others not ready.
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuEventQuery) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuEventQuery,
+                                 reinterpret_cast<uintptr_t>(hEvent),
+                                 RPC_REQUEST_SOFT) < 0) {
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
+  for (uint32_t i = 1; i <= count; ++i) {
+    tickets[i] = rpc_request_pending_ticket(
+        conn, reinterpret_cast<uintptr_t>(events[i]));
+  }
+  if (rpc_write(conn, &hEvent, sizeof(hEvent)) < 0 ||
       rpc_write(conn, &count, sizeof(count)) < 0 ||
       rpc_write(conn, events + 1, count * sizeof(*events)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
+      rpc_write(conn, tickets + 1, count * sizeof(*tickets)) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, results, (count + 1) * sizeof(*results)) < 0 ||
       rpc_read_end(conn) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
-  lupine_event_cache_completions(events, records, results, count + 1);
-  return results[0] == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
-                                    : results[0];
+  lupine_event_cache_completions(&lupine_events, events, records, results,
+                                 count + 1);
+  // A tracked record's completion covers only the records before it, and
+  // caching it noted that; an untracked event's could cover any.
+  if (results[0] != CUDA_SUCCESS) {
+    return results[0];
+  }
+  return records[0] != 0 ? lupine_refresh_mapped_host()
+                         : lupine_sync_mapped_device_to_host();
 }
 
 extern "C" CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags,
@@ -4870,13 +3964,12 @@ extern "C" CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags,
       rpc_write(conn, &flags, sizeof(flags)) < 0 ||
       rpc_write(conn, &dev, sizeof(dev)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pctx, sizeof(CUcontext)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read(conn, pctx, sizeof(*pctx)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   if (return_value == CUDA_SUCCESS) {
-    lupine_note_ctx_create(*pctx, conn);
+    lupine_note_ctx_create_route(*pctx, route);
   }
   return return_value;
 }
@@ -4894,70 +3987,6 @@ extern "C" CUresult cuCtxCreate_v4(CUcontext *pctx,
   return cuCtxCreate_v2(pctx, flags, dev);
 }
 #endif
-
-static CUresult lupine_occupancy_max_potential_block_size(
-    int *minGridSize, int *blockSize, CUfunction func,
-    CUoccupancyB2DSize blockSizeToDynamicSMemSize, size_t dynamicSMemSize,
-    int blockSizeLimit, unsigned int flags, bool with_flags) {
-  if (minGridSize == nullptr || blockSize == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  if (blockSizeToDynamicSMemSize != nullptr) {
-    return CUDA_ERROR_NOT_SUPPORTED;
-  }
-
-  CUfunction translated = lupine_translate_private_function(func);
-  lupine_route route = lupine_route_for_function(translated);
-  const char *symbol = with_flags ? "cuOccupancyMaxPotentialBlockSizeWithFlags"
-                                  : "cuOccupancyMaxPotentialBlockSize";
-  if (lupine_route_is_local(route)) {
-    if (with_flags) {
-      return lupine_call_real_cuda_fn(symbol, minGridSize, blockSize,
-                                      translated, blockSizeToDynamicSMemSize,
-                                      dynamicSMemSize, blockSizeLimit, flags);
-    }
-    return lupine_call_real_cuda_fn(symbol, minGridSize, blockSize, translated,
-                                    blockSizeToDynamicSMemSize, dynamicSMemSize,
-                                    blockSizeLimit);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  int op = with_flags ? RPC_cuOccupancyMaxPotentialBlockSizeWithFlags
-                      : RPC_cuOccupancyMaxPotentialBlockSize;
-  if (lupine_prepare_rpc(conn) < 0 || rpc_write_start_request(conn, op) < 0 ||
-      rpc_write(conn, &translated, sizeof(translated)) < 0 ||
-      rpc_write(conn, &dynamicSMemSize, sizeof(dynamicSMemSize)) < 0 ||
-      rpc_write(conn, &blockSizeLimit, sizeof(blockSizeLimit)) < 0 ||
-      (with_flags && rpc_write(conn, &flags, sizeof(flags)) < 0) ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, minGridSize, sizeof(int)) < 0 ||
-      rpc_read(conn, blockSize, sizeof(int)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult
-cuOccupancyMaxPotentialBlockSize(int *minGridSize, int *blockSize,
-                                 CUfunction func,
-                                 CUoccupancyB2DSize blockSizeToDynamicSMemSize,
-                                 size_t dynamicSMemSize, int blockSizeLimit) {
-  return lupine_occupancy_max_potential_block_size(
-      minGridSize, blockSize, func, blockSizeToDynamicSMemSize, dynamicSMemSize,
-      blockSizeLimit, 0, false);
-}
-
-extern "C" CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(
-    int *minGridSize, int *blockSize, CUfunction func,
-    CUoccupancyB2DSize blockSizeToDynamicSMemSize, size_t dynamicSMemSize,
-    int blockSizeLimit, unsigned int flags) {
-  return lupine_occupancy_max_potential_block_size(
-      minGridSize, blockSize, func, blockSizeToDynamicSMemSize, dynamicSMemSize,
-      blockSizeLimit, flags, true);
-}
 
 // Bounded prefix scan, so a binary image cannot walk off the caller's buffer.
 static bool lupine_image_looks_like_text(const char *image) {
@@ -4978,9 +4007,11 @@ static bool lupine_image_looks_like_text(const char *image) {
   return true;
 }
 
-static bool lupine_pack_module_image(const void *image, uint32_t *kind,
-                                     std::vector<unsigned char> *bytes) {
-  if (image == nullptr || kind == nullptr || bytes == nullptr) {
+static bool lupine_locate_module_image(const void *image, uint32_t *kind,
+                                       const unsigned char **data,
+                                       size_t *size) {
+  if (image == nullptr || kind == nullptr || data == nullptr ||
+      size == nullptr) {
     return false;
   }
 
@@ -5002,36 +4033,25 @@ static bool lupine_pack_module_image(const void *image, uint32_t *kind,
     if (std::memcmp(elf, ELFMAG, SELFMAG) == 0 && elf[EI_CLASS] == ELFCLASS64) {
       const auto *ehdr = reinterpret_cast<const Elf64_Ehdr *>(image);
       size_t image_size = sizeof(Elf64_Ehdr);
+      auto bump = [&](size_t end) { image_size = std::max(image_size, end); };
       if (ehdr->e_phoff != 0 && ehdr->e_phentsize == sizeof(Elf64_Phdr)) {
-        image_size =
-            std::max(image_size, static_cast<size_t>(ehdr->e_phoff) +
-                                     static_cast<size_t>(ehdr->e_phnum) *
-                                         sizeof(Elf64_Phdr));
+        bump(ehdr->e_phoff + ehdr->e_phnum * sizeof(Elf64_Phdr));
         const auto *phdrs =
             reinterpret_cast<const Elf64_Phdr *>(elf + ehdr->e_phoff);
-        for (int i = 0; i < ehdr->e_phnum; ++i) {
-          image_size =
-              std::max(image_size, static_cast<size_t>(phdrs[i].p_offset) +
-                                       static_cast<size_t>(phdrs[i].p_filesz));
-        }
+        for (int i = 0; i < ehdr->e_phnum; ++i)
+          bump(phdrs[i].p_offset + phdrs[i].p_filesz);
       }
       if (ehdr->e_shoff != 0 && ehdr->e_shentsize == sizeof(Elf64_Shdr)) {
-        image_size =
-            std::max(image_size, static_cast<size_t>(ehdr->e_shoff) +
-                                     static_cast<size_t>(ehdr->e_shnum) *
-                                         sizeof(Elf64_Shdr));
+        bump(ehdr->e_shoff + ehdr->e_shnum * sizeof(Elf64_Shdr));
         const auto *shdrs =
             reinterpret_cast<const Elf64_Shdr *>(elf + ehdr->e_shoff);
-        for (int i = 0; i < ehdr->e_shnum; ++i) {
-          if (shdrs[i].sh_type != SHT_NOBITS) {
-            image_size =
-                std::max(image_size, static_cast<size_t>(shdrs[i].sh_offset) +
-                                         static_cast<size_t>(shdrs[i].sh_size));
-          }
-        }
+        for (int i = 0; i < ehdr->e_shnum; ++i)
+          if (shdrs[i].sh_type != SHT_NOBITS)
+            bump(shdrs[i].sh_offset + shdrs[i].sh_size);
       }
       *kind = LUPINE_MODULE_IMAGE_FATBIN_RAW;
-      bytes->assign(elf, elf + image_size);
+      *data = elf;
+      *size = image_size;
       return true;
     }
 
@@ -5042,15 +4062,13 @@ static bool lupine_pack_module_image(const void *image, uint32_t *kind,
       return false;
     }
     *kind = LUPINE_MODULE_IMAGE_FATBIN_RAW;
-    bytes->assign(reinterpret_cast<const unsigned char *>(ptx),
-                  reinterpret_cast<const unsigned char *>(ptx) +
-                      std::strlen(ptx) + 1);
+    *data = reinterpret_cast<const unsigned char *>(ptx);
+    *size = std::strlen(ptx) + 1;
     return true;
   }
-  size_t image_size = static_cast<size_t>(header->header_size) +
-                      static_cast<size_t>(header->files_size);
-  const auto *raw = static_cast<const unsigned char *>(fatbin);
-  bytes->assign(raw, raw + image_size);
+  *data = static_cast<const unsigned char *>(fatbin);
+  *size = static_cast<size_t>(header->header_size) +
+          static_cast<size_t>(header->files_size);
   return true;
 }
 
@@ -5131,41 +4149,51 @@ static bool lupine_current_device_compute_capability(unsigned *cc) {
   return true;
 }
 
-extern "C" CUresult cuModuleLoadData(CUmodule *module, const void *image) {
-  if (module == nullptr || image == nullptr) {
+static CUresult lupine_module_load_data_impl(CUmodule *module,
+                                             const void *image, bool with_jit,
+                                             unsigned int numOptions,
+                                             CUjit_option *options,
+                                             void **optionValues) {
+  if (module == nullptr || image == nullptr ||
+      (with_jit && numOptions != 0 &&
+       (options == nullptr || optionValues == nullptr))) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-
   uint32_t kind = 0;
-  std::vector<unsigned char> image_bytes;
-  if (!lupine_pack_module_image(image, &kind, &image_bytes)) {
+  const unsigned char *image_data = nullptr;
+  size_t image_size = 0;
+  if (!lupine_locate_module_image(image, &kind, &image_data, &image_size)) {
     return CUDA_ERROR_INVALID_IMAGE;
   }
-
   lupine_route route = lupine_route_for_current_context();
   if (lupine_route_is_local(route)) {
     CUresult result =
-        lupine_call_real_cuda_fn("cuModuleLoadData", module, image);
+        with_jit ? lupine_call_real_cuda_fn("cuModuleLoadDataEx", module, image,
+                                            numOptions, options, optionValues)
+                 : lupine_call_real_cuda_fn("cuModuleLoadData", module, image);
     if (result == CUDA_SUCCESS) {
       lupine_note_module_owner_route(*module, route);
     }
     return result;
   }
   unsigned device_cc = 0;
-  if (lupine_current_device_compute_capability(&device_cc) &&
-      !lupine_fatbin_may_serve_device(image_bytes.data(), image_bytes.size(),
-                                      device_cc)) {
+  if (!with_jit && lupine_current_device_compute_capability(&device_cc) &&
+      !lupine_fatbin_may_serve_device(image_data, image_size, device_cc)) {
     return CUDA_ERROR_NO_BINARY_FOR_GPU;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   CUresult return_value;
-  size_t image_size = image_bytes.size();
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleLoadData) < 0 ||
+      rpc_write_start_request(conn, with_jit ? RPC_cuModuleLoadDataEx
+                                             : RPC_cuModuleLoadData) < 0 ||
       rpc_write(conn, &kind, sizeof(kind)) < 0 ||
       rpc_write(conn, &image_size, sizeof(image_size)) < 0 ||
-      rpc_write(conn, image_bytes.data(), image_size) < 0 ||
+      rpc_write(conn, image_data, image_size) < 0 ||
+      (with_jit &&
+       lupine_write_jit_options(conn, numOptions, options, optionValues) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
+      (with_jit &&
+       lupine_read_jit_outputs(conn, numOptions, options, optionValues) < 0) ||
       rpc_read(conn, module, sizeof(CUmodule)) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       lupine_read_module_functions(conn, *module, route) < 0 ||
@@ -5173,9 +4201,14 @@ extern "C" CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   if (return_value == CUDA_SUCCESS) {
-    lupine_note_module_owner(*module, conn);
+    lupine_note_module_owner_route(*module, route);
   }
   return return_value;
+}
+
+extern "C" CUresult cuModuleLoadData(CUmodule *module, const void *image) {
+  return lupine_module_load_data_impl(module, image, false, 0, nullptr,
+                                      nullptr);
 }
 
 // A fat binary container is one of the image shapes cuModuleLoadData already
@@ -5190,48 +4223,8 @@ extern "C" CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
                                        unsigned int numOptions,
                                        CUjit_option *options,
                                        void **optionValues) {
-  if (module == nullptr || image == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  uint32_t kind = 0;
-  std::vector<unsigned char> image_bytes;
-  if (!lupine_pack_module_image(image, &kind, &image_bytes)) {
-    return CUDA_ERROR_INVALID_IMAGE;
-  }
-
-  lupine_route route = lupine_route_for_current_context();
-  if (lupine_route_is_local(route)) {
-    CUresult result = lupine_call_real_cuda_fn(
-        "cuModuleLoadDataEx", module, image, numOptions, options, optionValues);
-    if (result == CUDA_SUCCESS) {
-      lupine_note_module_owner_route(*module, route);
-    }
-    return result;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  size_t image_size = image_bytes.size();
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleLoadDataEx) < 0 ||
-      rpc_write(conn, &kind, sizeof(kind)) < 0 ||
-      rpc_write(conn, &image_size, sizeof(image_size)) < 0 ||
-      rpc_write(conn, image_bytes.data(), image_size) < 0 ||
-      rpc_write(conn, &numOptions, sizeof(numOptions)) < 0 ||
-      rpc_write(conn, options, numOptions * sizeof(*options)) < 0 ||
-      rpc_write(conn, optionValues, numOptions * sizeof(*optionValues)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_jit_outputs(conn, numOptions, options, optionValues) < 0 ||
-      rpc_read(conn, module, sizeof(CUmodule)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      lupine_read_module_functions(conn, *module, route) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_module_owner(*module, conn);
-  }
-  return return_value;
+  return lupine_module_load_data_impl(module, image, true, numOptions, options,
+                                      optionValues);
 }
 
 // Field-for-field inverse of lupine_write_library. Populate the caches as
@@ -5240,13 +4233,17 @@ extern "C" CUresult cuModuleLoadDataEx(CUmodule *module, const void *image,
 static int lupine_read_library(conn_t *conn, CUlibrary library) {
   CUresult result = CUDA_ERROR_UNKNOWN;
   CUdevice device = -1;
+  CUcontext context = nullptr;
+  CUmodule module = nullptr;
   uint32_t count = 0;
   if (rpc_read(conn, &result, sizeof(result)) < 0 ||
       rpc_read(conn, &device, sizeof(device)) < 0 ||
+      rpc_read(conn, &module, sizeof(module)) < 0 ||
       rpc_read(conn, &count, sizeof(count)) < 0 || count > 1024 * 1024) {
     return -1;
   }
-  lupine_library_enumeration enumeration{result, {}};
+  (void)cuCtxGetCurrent(&context);
+  lupine_library_enumeration enumeration{result, {}, context, module};
   if (result != CUDA_SUCCESS) {
     if (count != 0) {
       return -1;
@@ -5257,69 +4254,40 @@ static int lupine_read_library(conn_t *conn, CUlibrary library) {
   }
   enumeration.kernels.reserve(count);
   lupine_route route = lupine_remote_route_for_conn(conn);
-  CUcontext context = nullptr;
-  (void)cuCtxGetCurrent(&context);
+  int route_id = lupine_route_identity(route);
   for (uint32_t i = 0; i < count; ++i) {
-    uint32_t name_length = 0;
-    if (rpc_read(conn, &name_length, sizeof(name_length)) < 0 ||
-        name_length == 0 || name_length > 64 * 1024) {
-      return -1;
-    }
-    std::string name(name_length, '\0');
     CUkernel kernel = nullptr;
     CUfunction function = nullptr;
+    std::string name;
+    std::shared_ptr<const lupine_param_layout> layout;
     uint32_t param_count = 0;
-    if (rpc_read(conn, name.data(), name_length) < 0 || name.back() != '\0' ||
-        rpc_read(conn, &kernel, sizeof(kernel)) < 0 || kernel == nullptr ||
-        rpc_read(conn, &function, sizeof(function)) < 0 ||
-        rpc_read(conn, &param_count, sizeof(param_count)) < 0 ||
-        param_count > 64 * 1024) {
+    if (lupine_read_callable_wire_record(conn, route_id, &kernel, &function,
+                                         &name, &layout, &param_count) < 0 ||
+        lupine_read_attributes(conn, lupine_kernel_attribute_key{
+                                         route_id, kernel, 0, device}) < 0) {
       return -1;
     }
     enumeration.kernels.push_back(kernel);
-    name.resize(name_length - 1);
-    for (uint32_t index = 0; index < param_count; ++index) {
-      lupine_param_info_value param = {};
-      if (rpc_read(conn, &param.offset, sizeof(param.offset)) < 0 ||
-          rpc_read(conn, &param.size, sizeof(param.size)) < 0) {
-        return -1;
-      }
-      lupine_param_info_cache().insert_or_assign(
-          lupine_param_info_key{reinterpret_cast<uintptr_t>(kernel), index,
-                                true},
-          param);
-      if (function != nullptr) {
-        lupine_param_info_cache().insert_or_assign(
-            lupine_param_info_key{reinterpret_cast<uintptr_t>(function), index,
-                                  false},
-            param);
-      }
-    }
-    if (lupine_read_function_attributes(conn, route, function) < 0 ||
-        lupine_read_kernel_attributes(conn, route, kernel, device) < 0) {
-      return -1;
-    }
+    const bool params_known = param_count != LUPINE_PARAM_COUNT_UNKNOWN;
     if (function != nullptr && device >= 0) {
-      lupine_function_attribute_cache().insert_or_assign(
-          lupine_function_attribute_key{lupine_route_identity(route), function,
+      lupine_attribute_set(
+          lupine_function_attribute_key{route_id, function,
                                         LUPINE_FUNC_ATTRIBUTE_DEVICE},
           device);
     }
-    lupine_param_layout_count_cache().insert_or_assign(
-        lupine_param_layout_key{reinterpret_cast<uintptr_t>(kernel), true},
-        param_count);
+    if (params_known) {
+      lupine_cache_param_layout(reinterpret_cast<uintptr_t>(kernel), true,
+                                layout);
+    }
     if (function != nullptr) {
       lupine_note_function_owner_route(function, route);
-      lupine_param_layout_count_cache().insert_or_assign(
-          lupine_param_layout_key{reinterpret_cast<uintptr_t>(function), false},
-          param_count);
-      lupine_kernel_function_cache().insert_or_assign(
-          lupine_kernel_function_key{lupine_route_identity(route), context,
-                                     kernel},
-          function);
+      if (params_known) {
+        lupine_cache_param_layout(reinterpret_cast<uintptr_t>(function), false,
+                                  layout);
+      }
+      lupine_cache_kernel_function(route_id, context, kernel, function);
     }
-    lupine_library_kernel_names().insert_or_assign(
-        lupine_library_kernel_name_key{library, name}, kernel);
+    lupine_library_kernel_names().insert(library, name, kernel);
     lupine_note_function_owner_route(reinterpret_cast<CUfunction>(kernel),
                                      route);
     lupine_cache_library_kernel(kernel, library, std::move(name), route);
@@ -5404,6 +4372,16 @@ static bool lupine_library_reference_decode(const std::string &record,
 // Locating a fatbin among the objects mapped into this process, in either
 // direction: from its address to the containing object's build-id and file
 // offset, or from a profiled build-id and offset back to its bytes.
+static const unsigned char *lupine_validated_fatbin(const unsigned char *data,
+                                                    uint64_t size) {
+  const auto *header = reinterpret_cast<const lupine_fatbin_header *>(data);
+  return data != nullptr && header->magic == LUPINE_FATBIN_MAGIC &&
+                 header->header_size <= size &&
+                 header->files_size == size - header->header_size
+             ? data
+             : nullptr;
+}
+
 #if defined(__linux__)
 struct lupine_fatbin_locator {
   lupine_library_reference *ref;
@@ -5477,14 +4455,8 @@ static bool lupine_locate_fatbin(const void *data,
 static const unsigned char *
 lupine_mapped_fatbin(lupine_library_reference *ref) {
   lupine_fatbin_locator locator{ref, nullptr};
-  if (dl_iterate_phdr(lupine_locate_fatbin_in_object, &locator) == 0) {
-    return nullptr;
-  }
-  const auto *header =
-      reinterpret_cast<const lupine_fatbin_header *>(locator.data);
-  return header->magic == LUPINE_FATBIN_MAGIC &&
-                 header->header_size + header->files_size == ref->size
-             ? locator.data
+  return dl_iterate_phdr(lupine_locate_fatbin_in_object, &locator) != 0
+             ? lupine_validated_fatbin(locator.data, ref->size)
              : nullptr;
 }
 #elif defined(__APPLE__)
@@ -5498,17 +4470,9 @@ static bool lupine_locate_fatbin(const void *data,
 
 static const unsigned char *
 lupine_mapped_fatbin(lupine_library_reference *ref) {
-  const auto *data =
-      lupine_macos_profile::image(nullptr, ref->size, ref->id, ref->offset);
-  if (data == nullptr) {
-    return nullptr;
-  }
-  const auto *header = reinterpret_cast<const lupine_fatbin_header *>(data);
-  return header->magic == LUPINE_FATBIN_MAGIC &&
-                 header->header_size <= ref->size &&
-                 header->files_size == ref->size - header->header_size
-             ? data
-             : nullptr;
+  return lupine_validated_fatbin(
+      lupine_macos_profile::image(nullptr, ref->size, ref->id, ref->offset),
+      ref->size);
 }
 #else
 static bool lupine_locate_fatbin(const void *, lupine_library_reference *) {
@@ -5520,23 +4484,31 @@ static const unsigned char *lupine_mapped_fatbin(lupine_library_reference *) {
 }
 #endif
 
-// Both the length and filtered bytes belong to the RPC's caller, not to the
-// serializer. rpc_write borrows their storage through response completion.
+// Both the length and filtered header belong to the RPC's caller, not to the
+// serializer. rpc_write borrows their storage and the caller's image spans
+// through response completion.
 struct lupine_library_wire_image {
   const unsigned char *original;
   uint64_t size;
-  std::vector<unsigned char> filtered;
+  lupine_filtered_fatbin filtered;
 };
+static_assert(sizeof(uint64_t) == sizeof(size_t));
 
 static lupine_library_wire_image
 lupine_prepare_library_image(conn_t *conn, const lupine_library_reference &ref,
                              const unsigned char *image, bool filter = true) {
   lupine_library_wire_image wire{image, ref.size, {}};
-  std::vector<unsigned> devices;
-  if (filter && lupine_server_compute_capabilities().find(conn, devices)) {
-    wire.filtered = lupine_filter_fatbin(image, ref.size, devices);
-    if (!wire.filtered.empty()) {
-      wire.size = wire.filtered.size();
+  std::shared_ptr<const std::vector<unsigned>> devices;
+  if (filter) {
+    if (auto *s = lupine_conn_slot(conn)) {
+      std::lock_guard<std::mutex> lock(lupine_conn_cache_mutex());
+      devices = s->capabilities;
+    }
+  }
+  if (devices != nullptr) {
+    wire.filtered = lupine_filter_fatbin_spans(image, ref.size, *devices);
+    if (wire.filtered.valid) {
+      wire.size = wire.filtered.size;
     }
   }
   return wire;
@@ -5545,13 +4517,27 @@ lupine_prepare_library_image(conn_t *conn, const lupine_library_reference &ref,
 static int lupine_write_library_image(conn_t *conn,
                                       const lupine_library_reference &ref,
                                       const lupine_library_wire_image &image) {
-  const auto *bytes =
-      image.filtered.empty() ? image.original : image.filtered.data();
-  return rpc_write(conn, &ref.kind, sizeof(ref.kind)) < 0 ||
-                 rpc_write(conn, &image.size, sizeof(image.size)) < 0 ||
-                 rpc_write(conn, bytes, image.size) < 0
-             ? -1
-             : 0;
+  if (rpc_write(conn, &ref.kind, sizeof(ref.kind)) < 0 ||
+      rpc_write(conn, &image.size, sizeof(image.size)) < 0) {
+    return -1;
+  }
+  if (!image.filtered.valid) {
+    return rpc_write(conn, image.original, static_cast<size_t>(image.size)) < 0
+               ? -1
+               : 0;
+  }
+  if (rpc_write(conn, &image.filtered.header, sizeof(image.filtered.header)) <
+      0) {
+    return -1;
+  }
+  const lupine_fatbin_span *spans = image.filtered.spans();
+  for (size_t i = 0; i < image.filtered.span_count; ++i) {
+    if (rpc_write(conn, image.original + spans[i].offset,
+                  static_cast<size_t>(spans[i].size)) < 0) {
+      return -1;
+    }
+  }
+  return 0;
 }
 
 static int lupine_write_library_options(conn_t *conn,
@@ -5573,13 +4559,16 @@ static int lupine_read_library_load_response(
   return 0;
 }
 
-// One batch per process, for the route of the first remote load: the images
-// the previous run of this command line loaded, re-read from this process's
-// own mapping of their objects and requested in one round trip. Entries are
-// handed out once, so every handle cudart receives is distinct and
-// cuLibraryUnload keeps its native meaning.
+// The images the previous run of this command line loaded, for the route of
+// its first profiled load, re-read from this process's own mapping of their
+// objects. The first load of a profiled image not sent yet requests, in one
+// round trip, every such image whose object is mapped by then, so an object
+// mapped later, as cuDNN's engines are, brings its own images in with its
+// first load. Entries are handed out once, so every handle cudart receives is
+// distinct and cuLibraryUnload keeps its native meaning.
 struct lupine_library_batch_entry {
   lupine_library_reference ref;
+  // Set once sent.
   const unsigned char *image = nullptr;
   CUlibrary library = nullptr;
   CUresult result = CUDA_ERROR_UNKNOWN;
@@ -5587,9 +4576,7 @@ struct lupine_library_batch_entry {
 
 struct lupine_library_batch_state {
   std::mutex mutex;
-  std::condition_variable finished_cv;
-  bool started = false;
-  bool finished = true;
+  bool read = false;
   int route_id = -2;
   std::vector<lupine_library_batch_entry> entries;
   std::filesystem::path profile;
@@ -5597,8 +4584,7 @@ struct lupine_library_batch_state {
 };
 
 static lupine_library_batch_state &lupine_library_batch() {
-  static auto *state = new lupine_library_batch_state();
-  return *state;
+  return lupine_leaked<lupine_library_batch_state>([] {});
 }
 
 // Profiles are keyed by LUPINE_LIBRARY_PROFILE or the full command line, so
@@ -5650,14 +4636,15 @@ static void lupine_write_file_atomically(const std::filesystem::path &path,
   std::filesystem::remove(temp, ec);
 }
 
-// Runs on its own lane with the app's context current: the server loads under
-// it, and lupine_read_library keys its caches by the reading thread's context.
-static void lupine_library_batch_main(conn_t *conn, CUcontext context) {
-  auto &state = lupine_library_batch();
-  lupine_current_context = context;
+// The server loads under the caller's current context, and lupine_read_library
+// keys its caches by it. Called with the batch state's mutex held.
+static void lupine_library_batch_load(conn_t *conn,
+                                      lupine_library_batch_state &state) {
+  CUcontext context = lupine_current_context;
   std::vector<lupine_library_batch_entry *> sent;
   for (auto &entry : state.entries) {
-    if ((entry.image = lupine_mapped_fatbin(&entry.ref)) != nullptr) {
+    if (entry.image == nullptr &&
+        (entry.image = lupine_mapped_fatbin(&entry.ref)) != nullptr) {
       sent.push_back(&entry);
     }
   }
@@ -5694,56 +4681,46 @@ static void lupine_library_batch_main(conn_t *conn, CUcontext context) {
   LUPINE_TRACE_LOG("LUPINE library batch: "
                    << state.entries.size() << " profiled, " << count
                    << " sent, " << loaded << " loaded, ok=" << ok);
-  std::lock_guard<std::mutex> lock(state.mutex);
-  state.finished = true;
-  state.finished_cv.notify_all();
-}
-
-static void lupine_library_batch_start(lupine_route route) {
-  auto &state = lupine_library_batch();
-  std::lock_guard<std::mutex> lock(state.mutex);
-  if (state.started) {
-    return;
-  }
-  state.started = true;
-  state.route_id = lupine_route_identity(route);
-  state.profile = lupine_library_profile_path();
-  std::ifstream in(state.profile, std::ios::binary);
-  std::string data((std::istreambuf_iterator<char>(in)),
-                   std::istreambuf_iterator<char>());
-  for (size_t at = 0; at + 4 <= data.size() && state.entries.size() < 4096;) {
-    uint32_t size = 0;
-    std::memcpy(&size, &data[at], sizeof(size));
-    at += sizeof(size);
-    lupine_library_batch_entry entry;
-    if (size > data.size() - at ||
-        !lupine_library_reference_decode(data.substr(at, size), &entry.ref)) {
-      break;
-    }
-    at += size;
-    state.entries.push_back(std::move(entry));
-  }
-  if (!state.entries.empty()) {
-    state.finished = false;
-    std::thread(lupine_library_batch_main, lupine_route_remote_conn(route),
-                lupine_current_context)
-        .detach();
-  }
 }
 
 static bool lupine_library_batch_claim(lupine_route route,
                                        const lupine_library_reference &ref,
                                        CUlibrary *library) {
   auto &state = lupine_library_batch();
-  std::unique_lock<std::mutex> lock(state.mutex);
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (!state.read) {
+    state.read = true;
+    state.route_id = lupine_route_identity(route);
+    state.profile = lupine_library_profile_path();
+    std::ifstream in(state.profile, std::ios::binary);
+    std::string data((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    for (size_t at = 0; at + 4 <= data.size() && state.entries.size() < 4096;) {
+      uint32_t size = 0;
+      std::memcpy(&size, &data[at], sizeof(size));
+      at += sizeof(size);
+      lupine_library_batch_entry entry;
+      if (size > data.size() - at ||
+          !lupine_library_reference_decode(data.substr(at, size), &entry.ref)) {
+        break;
+      }
+      at += size;
+      state.entries.push_back(std::move(entry));
+    }
+  }
   if (lupine_route_identity(route) != state.route_id) {
     return false;
   }
-  state.finished_cv.wait(lock, [&] { return state.finished; });
   auto it = std::find_if(
       state.entries.begin(), state.entries.end(),
       [&](const auto &entry) { return entry.ref.record == ref.record; });
-  if (it == state.entries.end() || it->result != CUDA_SUCCESS) {
+  if (it == state.entries.end()) {
+    return false;
+  }
+  if (it->image == nullptr) {
+    lupine_library_batch_load(lupine_route_remote_conn(route), state);
+  }
+  if (it->result != CUDA_SUCCESS) {
     return false;
   }
   *library = it->library;
@@ -5779,8 +4756,9 @@ cuLibraryLoadData(CUlibrary *library, const void *code,
   }
 
   uint32_t kind = 0;
-  std::vector<unsigned char> image_bytes;
-  if (!lupine_pack_module_image(code, &kind, &image_bytes)) {
+  const unsigned char *image_data = nullptr;
+  size_t image_size = 0;
+  if (!lupine_locate_module_image(code, &kind, &image_data, &image_size)) {
     const auto *wrapper = reinterpret_cast<const lupine_fatbin_wrapper *>(code);
     LUPINE_TRACE_LOG("LUPINE cuLibraryLoadData could not pack image"
                      << " magic=0x" << std::hex << wrapper->magic
@@ -5795,7 +4773,7 @@ cuLibraryLoadData(CUlibrary *library, const void *code,
         numJitOptions, libraryOptions, libraryOptionValues, numLibraryOptions);
     if (result == CUDA_SUCCESS) {
       lupine_note_library_owner_route(*library, route);
-      lupine_record_library_image(*library, route, kind, std::move(image_bytes),
+      lupine_record_library_image(*library, route, kind, image_data, image_size,
                                   code);
     }
     return result;
@@ -5806,46 +4784,38 @@ cuLibraryLoadData(CUlibrary *library, const void *code,
   conn_t *conn = lupine_route_remote_conn(route);
   lupine_library_reference ref;
   ref.kind = kind;
-  ref.size = image_bytes.size();
-  const void *fatbin =
-      kind == LUPINE_MODULE_IMAGE_FATBIN_RAW
-          ? code
-          : reinterpret_cast<const lupine_fatbin_wrapper *>(code)->data;
+  ref.size = image_size;
   bool profiled =
       numJitOptions == 0 && ref.size >= sizeof(lupine_fatbin_header) &&
-      reinterpret_cast<const lupine_fatbin_header *>(fatbin)->magic ==
+      reinterpret_cast<const lupine_fatbin_header *>(image_data)->magic ==
           LUPINE_FATBIN_MAGIC &&
-      lupine_locate_fatbin(fatbin, &ref);
+      lupine_locate_fatbin(image_data, &ref);
   lupine_library_reference_record(&ref, libraryOptions, libraryOptionValues,
                                   numLibraryOptions);
-  lupine_library_batch_start(route);
   CUresult return_value = CUDA_SUCCESS;
   const bool claimed =
       profiled && lupine_library_batch_claim(route, ref, library);
   // JIT options can request a target other than a server device, so preserve
   // those images verbatim. Profiles and cross-route replays retain originals.
-  auto wire = lupine_prepare_library_image(conn, ref, image_bytes.data(),
+  auto wire = lupine_prepare_library_image(conn, ref, image_data,
                                            !claimed && numJitOptions == 0);
-  if (!claimed &&
-      (lupine_prepare_rpc(conn) < 0 ||
-       rpc_write_start_request(conn, RPC_cuLibraryLoadData) < 0 ||
-       lupine_write_library_image(conn, ref, wire) < 0 ||
-       rpc_write(conn, &numJitOptions, sizeof(numJitOptions)) < 0 ||
-       rpc_write(conn, jitOptions, numJitOptions * sizeof(*jitOptions)) < 0 ||
-       rpc_write(conn, jitOptionsValues,
-                 numJitOptions * sizeof(*jitOptionsValues)) < 0 ||
-       lupine_write_library_options(conn, ref) < 0 ||
-       rpc_wait_for_response(conn) < 0 ||
-       lupine_read_library_load_response(conn, numJitOptions, jitOptions,
-                                         jitOptionsValues, library,
-                                         &return_value) < 0 ||
-       rpc_read_end(conn) < 0)) {
+  if (!claimed && (lupine_prepare_rpc(conn) < 0 ||
+                   rpc_write_start_request(conn, RPC_cuLibraryLoadData) < 0 ||
+                   lupine_write_library_image(conn, ref, wire) < 0 ||
+                   lupine_write_jit_options(conn, numJitOptions, jitOptions,
+                                            jitOptionsValues) < 0 ||
+                   lupine_write_library_options(conn, ref) < 0 ||
+                   rpc_wait_for_response(conn) < 0 ||
+                   lupine_read_library_load_response(
+                       conn, numJitOptions, jitOptions, jitOptionsValues,
+                       library, &return_value) < 0 ||
+                   rpc_read_end(conn) < 0)) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   if (return_value == CUDA_SUCCESS) {
-    lupine_note_library_owner(*library, conn);
-    lupine_record_library_image(*library, lupine_remote_route_for_conn(conn),
-                                kind, std::move(image_bytes), code);
+    lupine_note_library_owner_route(*library, route);
+    lupine_record_library_image(*library, route, kind, image_data, image_size,
+                                code);
     if (profiled) {
       lupine_library_profile_record(route, ref);
     }
@@ -5853,7 +4823,8 @@ cuLibraryLoadData(CUlibrary *library, const void *code,
   return return_value;
 }
 
-// The file is read on the client and loaded as an image, like cuModuleLoad.
+// The file is mapped read-only on the client and loaded as an image, like
+// cuModuleLoad.
 extern "C" CUresult cuLibraryLoadFromFile(
     CUlibrary *library, const char *fileName, CUjit_option *jitOptions,
     void **jitOptionsValues, unsigned int numJitOptions,
@@ -5862,28 +4833,66 @@ extern "C" CUresult cuLibraryLoadFromFile(
   if (library == nullptr || fileName == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  std::ifstream file(fileName, std::ios::binary);
-  if (!file) {
-    return CUDA_ERROR_FILE_NOT_FOUND;
+  void *mapping = MAP_FAILED;
+  size_t mapped_size = 0;
+  CUresult result = lupine_mmap_readonly_file(fileName, &mapping, &mapped_size);
+  if (result != CUDA_SUCCESS) {
+    return result;
   }
-  // The string's terminator ends a PTX image.
-  std::string code((std::istreambuf_iterator<char>(file)),
-                   std::istreambuf_iterator<char>());
-  if (code.empty()) {
-    return CUDA_ERROR_INVALID_IMAGE;
+  const auto *bytes = static_cast<const unsigned char *>(mapping);
+  const bool is_binary =
+      (mapped_size >= sizeof(lupine_fatbin_header) &&
+       reinterpret_cast<const lupine_fatbin_header *>(bytes)->magic ==
+           LUPINE_FATBIN_MAGIC) ||
+      (mapped_size >= SELFMAG && std::memcmp(bytes, ELFMAG, SELFMAG) == 0);
+  static const size_t page_size = []() -> size_t {
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<size_t>(p) : 4096;
+  }();
+#ifdef _WIN32
+  const bool needs_nul = !is_binary && bytes[mapped_size - 1] != '\0';
+#else
+  const bool needs_nul = !is_binary && (mapped_size % page_size == 0) &&
+                         bytes[mapped_size - 1] != '\0';
+#endif
+  std::unique_ptr<char[]> nul_copy;
+  const void *code = mapping;
+  if (needs_nul) {
+    nul_copy.reset(new (std::nothrow) char[mapped_size + 1]);
+    if (!nul_copy) {
+      munmap(mapping, mapped_size);
+      return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    std::memcpy(nul_copy.get(), mapping, mapped_size);
+    nul_copy[mapped_size] = '\0';
+    code = nul_copy.get();
   }
-  CUresult result = cuLibraryLoadData(
-      library, code.data(), jitOptions, jitOptionsValues, numJitOptions,
-      libraryOptions, libraryOptionValues, numLibraryOptions);
+  result = cuLibraryLoadData(library, code, jitOptions, jitOptionsValues,
+                             numJitOptions, libraryOptions, libraryOptionValues,
+                             numLibraryOptions);
   if (result == CUDA_SUCCESS) {
-    // code dies with this call; route replays load the recorded image.
+    // mapping dies with this call; route replays load the recorded image.
     std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
     auto it = lupine_library_images().find(*library);
     if (it != lupine_library_images().end()) {
       it->second.code = it->second.image.data();
     }
   }
+  munmap(mapping, mapped_size);
   return result;
+}
+
+template <typename Fn>
+static CUresult lupine_with_library_enumeration(CUlibrary library, Fn &&fn) {
+  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+  auto it = lupine_library_enumerations().find(library);
+  if (it == lupine_library_enumerations().end()) {
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
+  if (it->second.result == CUDA_SUCCESS) {
+    fn(it->second.kernels);
+  }
+  return it->second.result;
 }
 
 extern "C" CUresult cuLibraryGetKernelCount(unsigned int *count,
@@ -5891,19 +4900,12 @@ extern "C" CUresult cuLibraryGetKernelCount(unsigned int *count,
   if (count == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  lupine_route route = lupine_route_for_library(library);
-  if (lupine_route_is_local(route)) {
+  if (lupine_route_is_local(lupine_route_for_library(library))) {
     return lupine_call_real_cuda_fn("cuLibraryGetKernelCount", count, library);
   }
-  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-  auto it = lupine_library_enumerations().find(library);
-  if (it == lupine_library_enumerations().end()) {
-    return CUDA_ERROR_INVALID_HANDLE;
-  }
-  if (it->second.result == CUDA_SUCCESS) {
-    *count = static_cast<unsigned int>(it->second.kernels.size());
-  }
-  return it->second.result;
+  return lupine_with_library_enumeration(library, [&](const auto &kernels) {
+    *count = static_cast<unsigned int>(kernels.size());
+  });
 }
 
 extern "C" CUresult cuLibraryEnumerateKernels(CUkernel *kernels,
@@ -5912,113 +4914,94 @@ extern "C" CUresult cuLibraryEnumerateKernels(CUkernel *kernels,
   if (kernels == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  lupine_route route = lupine_route_for_library(library);
-  if (lupine_route_is_local(route)) {
+  if (lupine_route_is_local(lupine_route_for_library(library))) {
     return lupine_call_real_cuda_fn("cuLibraryEnumerateKernels", kernels,
                                     numKernels, library);
   }
-  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-  auto it = lupine_library_enumerations().find(library);
-  if (it == lupine_library_enumerations().end()) {
-    return CUDA_ERROR_INVALID_HANDLE;
-  }
-  if (it->second.result == CUDA_SUCCESS) {
-    std::copy_n(it->second.kernels.begin(),
-                std::min<size_t>(numKernels, it->second.kernels.size()),
-                kernels);
-  }
-  return it->second.result;
+  return lupine_with_library_enumeration(library, [&](const auto &src) {
+    std::copy_n(src.begin(), std::min<size_t>(numKernels, src.size()), kernels);
+  });
 }
 
-static CUresult lupine_read_func_param_sizes(CUfunction function,
-                                             std::vector<size_t> *sizes,
-                                             std::vector<size_t> *offsets) {
-  sizes->clear();
-  if (offsets != nullptr) {
-    offsets->clear();
+template <typename Handle,
+          CUresult (*Query)(Handle, size_t, size_t *, size_t *), bool IsKernel>
+static CUresult lupine_get_param_layout(
+    Handle handle, std::shared_ptr<const lupine_param_layout> *out = nullptr) {
+  lupine_param_layout_key key{reinterpret_cast<uintptr_t>(handle), IsKernel};
+  std::shared_ptr<const lupine_param_layout> cached;
+  if (lupine_param_layout_cache().find(key, cached) && cached != nullptr) {
+    if (out != nullptr) {
+      *out = std::move(cached);
+    }
+    return CUDA_SUCCESS;
   }
+
+  auto built = std::make_shared<lupine_param_layout>();
   for (uint32_t i = 0;; ++i) {
-    size_t offset;
-    size_t size;
-    CUresult result = cuFuncGetParamInfo(function, i, &offset, &size);
+    size_t offset = 0;
+    size_t size = 0;
+    CUresult result = Query(handle, i, &offset, &size);
     if (result == CUDA_ERROR_INVALID_VALUE) {
-      lupine_param_layout_count_cache().insert_or_assign(
-          lupine_param_layout_key{reinterpret_cast<uintptr_t>(function), false},
-          sizes->size());
+      std::shared_ptr<const lupine_param_layout> layout = std::move(built);
+      lupine_param_layout_cache().insert_or_assign(key, layout);
+      if (out != nullptr) {
+        *out = std::move(layout);
+      }
       return CUDA_SUCCESS;
     }
     if (result != CUDA_SUCCESS) {
       return result;
     }
-    sizes->push_back(size);
-    if (offsets != nullptr) {
-      offsets->push_back(offset);
-    }
+    built->offsets.push_back(offset);
+    built->sizes.push_back(size);
   }
 }
 
-static CUresult lupine_read_kernel_param_sizes(CUkernel kernel,
-                                               std::vector<size_t> *sizes,
-                                               std::vector<size_t> *offsets) {
-  sizes->clear();
-  if (offsets != nullptr) {
-    offsets->clear();
-  }
-  for (uint32_t i = 0;; ++i) {
-    size_t offset;
-    size_t size;
-    CUresult result = cuKernelGetParamInfo(kernel, i, &offset, &size);
-    if (result == CUDA_ERROR_INVALID_VALUE) {
-      lupine_param_layout_count_cache().insert_or_assign(
-          lupine_param_layout_key{reinterpret_cast<uintptr_t>(kernel), true},
-          sizes->size());
-      return CUDA_SUCCESS;
-    }
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-    sizes->push_back(size);
-    if (offsets != nullptr) {
-      offsets->push_back(offset);
-    }
-  }
+static CUresult lupine_get_func_param_layout(
+    CUfunction function,
+    std::shared_ptr<const lupine_param_layout> *out = nullptr) {
+  return lupine_get_param_layout<CUfunction, cuFuncGetParamInfo, false>(
+      function, out);
+}
+
+static CUresult lupine_get_kernel_param_layout(
+    CUkernel kernel,
+    std::shared_ptr<const lupine_param_layout> *out = nullptr) {
+  return lupine_get_param_layout<CUkernel, cuKernelGetParamInfo, true>(kernel,
+                                                                       out);
 }
 
 template <typename Params>
-static CUresult lupine_kernel_node_param_sizes(const Params &params,
-                                               std::vector<size_t> *sizes) {
+static CUresult lupine_kernel_node_param_layout(
+    const Params &params, std::shared_ptr<const lupine_param_layout> *out) {
   if (params.extra != nullptr) {
     return CUDA_ERROR_NOT_SUPPORTED;
   }
   if (params.func != nullptr) {
-    return lupine_read_func_param_sizes(params.func, sizes, nullptr);
+    return lupine_get_func_param_layout(params.func, out);
   }
 #if CUDA_VERSION >= 12000
   if (params.kern != nullptr) {
-    return lupine_read_kernel_param_sizes(params.kern, sizes, nullptr);
+    return lupine_get_kernel_param_layout(params.kern, out);
   }
 #endif
   return CUDA_ERROR_INVALID_HANDLE;
 }
 
-// Wire: each parameter is a (size, CUDA_SUCCESS) record followed by its bytes;
-// a (0, CUDA_ERROR_INVALID_VALUE) record ends the list.
-static int lupine_write_kernel_node_params(conn_t *conn, void *const *params,
-                                           const std::vector<size_t> &sizes) {
-  static const CUresult param_result = CUDA_SUCCESS;
-  static const size_t end_size = 0;
-  static const CUresult end_result = CUDA_ERROR_INVALID_VALUE;
+static int lupine_write_kernel_params(conn_t *conn, void *const *params,
+                                      const std::vector<size_t> &sizes,
+                                      uint32_t *param_count) {
+  *param_count = static_cast<uint32_t>(sizes.size());
+  if (rpc_write(conn, param_count, sizeof(*param_count)) < 0 ||
+      rpc_write(conn, sizes.data(), sizes.size() * sizeof(*sizes.data())) < 0) {
+    return -1;
+  }
   for (size_t i = 0; i < sizes.size(); ++i) {
-    if (rpc_write(conn, &sizes[i], sizeof(sizes[i])) < 0 ||
-        rpc_write(conn, &param_result, sizeof(param_result)) < 0 ||
-        rpc_write(conn, params[i], sizes[i]) < 0) {
+    if (rpc_write(conn, params[i], sizes[i]) < 0) {
       return -1;
     }
   }
-  return rpc_write(conn, &end_size, sizeof(end_size)) < 0 ||
-                 rpc_write(conn, &end_result, sizeof(end_result)) < 0
-             ? -1
-             : 0;
+  return 0;
 }
 
 // The parameter-buffer launch form packs the arguments into one blob, but the
@@ -6046,166 +5029,180 @@ lupine_params_from_param_buffer(void **extra,
 static CUresult
 lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
                              const std::vector<size_t> &sizes,
-                             std::vector<CUdeviceptr> *managed) {
-  bool portable = false;
+                             std::vector<CUdeviceptr> *managed = nullptr) {
+  if (!sizes.empty() && kernel_params == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   for (size_t i = 0; i < sizes.size(); ++i) {
-    if (sizes[i] == sizeof(CUdeviceptr)) {
-      CUdeviceptr value;
-      memcpy(&value, kernel_params[i], sizeof(value));
-      if (lupine_prepare_mapped_host_pointer(value, &portable)) {
-        managed->push_back(value);
+    if (kernel_params[i] == nullptr) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  uintptr_t min_addr = 0;
+  uintptr_t max_addr = 0;
+  if (!lupine_tracked_host_bounds(&min_addr, &max_addr)) {
+    return CUDA_SUCCESS;
+  }
+  bool portable = false;
+  uintptr_t candidates[128];
+  size_t candidate_count = 0;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    // Pointers also travel inside by-value structs (spans, iterators, tensor
+    // descriptors), at pointer-aligned offsets within the parameter's bytes.
+    const auto *bytes = static_cast<const unsigned char *>(kernel_params[i]);
+    for (size_t offset = 0; offset + sizeof(CUdeviceptr) <= sizes[i];
+         offset += alignof(CUdeviceptr)) {
+      CUdeviceptr value = 0;
+      memcpy(&value, bytes + offset, sizeof(value));
+      uintptr_t addr = static_cast<uintptr_t>(value);
+      if (addr != 0 && addr >= min_addr && addr < max_addr) {
+        candidates[candidate_count++] = addr;
+        if (candidate_count == std::size(candidates)) {
+          lupine_prepare_mapped_host_pointers(candidates, candidate_count,
+                                              &portable, managed);
+          candidate_count = 0;
+        }
       }
     }
+  }
+  if (candidate_count != 0) {
+    lupine_prepare_mapped_host_pointers(candidates, candidate_count, &portable,
+                                        managed);
   }
   return lupine_prepare_portable_host_allocations(route, portable);
 }
 
-static std::vector<rpc_write_cursor>
-lupine_kernel_param_cursors(void *const *kernel_params,
-                            const std::vector<size_t> &sizes) {
-  std::vector<rpc_write_cursor> cursors;
-  cursors.reserve(sizes.size());
-  for (size_t i = 0; i < sizes.size(); ++i) {
-    cursors.push_back(rpc_write_cursor(kernel_params[i], sizes[i]));
-  }
-  return cursors;
-}
-
 static CUresult lupine_warm_func_param_info(CUfunction function) {
-  for (size_t i = 0;; ++i) {
-    size_t offset = 0;
-    size_t size = 0;
-    CUresult result = cuFuncGetParamInfo(function, i, &offset, &size);
-    if (result == CUDA_ERROR_INVALID_VALUE) {
-      lupine_param_layout_count_cache().insert_or_assign(
-          lupine_param_layout_key{reinterpret_cast<uintptr_t>(function), false},
-          i);
-      return CUDA_SUCCESS;
-    }
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-  }
+  return lupine_get_func_param_layout(function, nullptr);
 }
 
 static CUresult lupine_warm_kernel_param_info(CUkernel kernel) {
-  for (size_t i = 0;; ++i) {
-    size_t offset = 0;
-    size_t size = 0;
-    CUresult result = cuKernelGetParamInfo(kernel, i, &offset, &size);
-    if (result == CUDA_ERROR_INVALID_VALUE) {
-      lupine_param_layout_count_cache().insert_or_assign(
-          lupine_param_layout_key{reinterpret_cast<uintptr_t>(kernel), true},
-          i);
-      return CUDA_SUCCESS;
-    }
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-  }
+  return lupine_get_kernel_param_layout(kernel, nullptr);
 }
 
 extern "C" void lupine_invalidate_function_caches() {
+#if CUDA_VERSION >= 12000
+  {
+    std::lock_guard<std::mutex> lock(lupine_tensor_map_mutex);
+    lupine_tensor_maps.clear();
+    ++lupine_tensor_map_generation;
+  }
+#endif
   lupine_module_function_names().clear();
   lupine_param_info_cache().clear();
-  lupine_param_layout_count_cache().clear();
+  lupine_param_layout_cache().clear();
   lupine_kernel_function_cache().clear();
+  {
+    std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+    for (auto &entry : lupine_library_enumerations()) {
+      entry.second.module = nullptr;
+    }
+  }
   lupine_occupancy_cache().clear();
-  lupine_kernel_attribute_cache().clear();
-  lupine_function_attribute_cache().clear();
+  get_cache<lupine_attribute_cache::kernel>().clear();
+  get_cache<lupine_attribute_cache::kernel_set>().clear();
+  get_cache<lupine_attribute_cache::function>().clear();
+  get_cache<lupine_attribute_cache::function_set>().clear();
 }
 
 static CUresult lupine_resolve_launch_function_for_route(
     CUfunction requested_function, lupine_route route,
-    CUfunction *route_function, CUfunction *launch_function) {
+    CUfunction *launch_function, lupine_route *function_route,
+    bool *is_kernel) {
+  CUfunction resolved = nullptr;
   CUresult result = lupine_resolve_library_kernel_for_route(
-      requested_function, route, route_function);
+      requested_function, route, &resolved, is_kernel);
   if (result != CUDA_SUCCESS) {
     return result;
   }
-  *route_function = lupine_translate_private_function(*route_function);
-  if (!lupine_routes_share_server(lupine_route_for_function(*route_function),
-                                  route)) {
+  resolved = lupine_translate_private_function(resolved);
+  lupine_route resolved_route = lupine_route_for_function(resolved);
+  if (!lupine_routes_share_server(resolved_route, route)) {
     return CUDA_ERROR_INVALID_HANDLE;
   }
-  *launch_function = *route_function;
+  *launch_function = resolved;
+  *function_route = resolved_route;
   return CUDA_SUCCESS;
 }
 
-extern "C" CUresult
-cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
-               unsigned int gridDimZ, unsigned int blockDimX,
-               unsigned int blockDimY, unsigned int blockDimZ,
-               unsigned int sharedMemBytes, CUstream hStream,
-               void **kernelParams, void **extra) {
-  CUfunction requested_function = f;
-  bool kernel_handle = lupine_is_library_kernel(requested_function);
-  lupine_route launch_route = hStream != nullptr
-                                  ? lupine_route_for_stream(hStream)
-                                  : lupine_route_for_default();
-  CUfunction route_function;
-  CUresult status = lupine_resolve_launch_function_for_route(
-      requested_function, launch_route, &route_function, &f);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
-  lupine_route route = lupine_route_for_function(f);
-  LUPINE_TRACE_LOG("LUPINE cuLaunchKernel f="
-                   << f << " stream=" << hStream
-                   << " launch_route=" << lupine_route_identity(launch_route)
-                   << " function_route=" << lupine_route_identity(route)
-                   << " grid=(" << gridDimX << "," << gridDimY << ","
-                   << gridDimZ << ") block=(" << blockDimX << "," << blockDimY
-                   << "," << blockDimZ << ")");
-  std::vector<size_t> param_sizes;
-  std::vector<size_t> param_offsets;
-  std::vector<size_t> *offsets = extra != nullptr ? &param_offsets : nullptr;
-  status = kernel_handle
-               ? lupine_read_kernel_param_sizes(reinterpret_cast<CUkernel>(f),
-                                                &param_sizes, offsets)
-               : lupine_read_func_param_sizes(f, &param_sizes, offsets);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
+struct lupine_prepared_launch {
+  lupine_route launch_route{};
+  lupine_route route{};
+  std::shared_ptr<const lupine_param_layout> param_layout;
   std::vector<void *> buffer_params;
-  if (extra != nullptr) {
-    kernelParams =
-        lupine_params_from_param_buffer(extra, param_offsets, &buffer_params);
-  }
-
-  for (size_t i = 0; i < param_sizes.size(); ++i) {
-    if (kernelParams == nullptr) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-    if (kernelParams[i] == nullptr) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-  }
-
-  uint32_t param_count = static_cast<uint32_t>(param_sizes.size());
   std::vector<CUdeviceptr> managed;
-  status =
-      lupine_prepare_kernel_params(route, kernelParams, param_sizes, &managed);
+  uint32_t param_count = 0;
+};
+
+static CUresult lupine_prepare_kernel_launch(CUfunction *f, CUstream hStream,
+                                             void ***kernelParams, void **extra,
+                                             lupine_prepared_launch *prepared) {
+  CUfunction requested_function = *f;
+  prepared->launch_route = hStream != nullptr ? lupine_route_for_stream(hStream)
+                                              : lupine_route_for_default();
+  bool kernel_handle = false;
+  CUresult status = lupine_resolve_launch_function_for_route(
+      requested_function, prepared->launch_route, f, &prepared->route,
+      &kernel_handle);
   if (status != CUDA_SUCCESS) {
     return status;
   }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn(
-        "cuLaunchKernel", f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
-        blockDimZ, sharedMemBytes, hStream, kernelParams, nullptr);
+
+  status = kernel_handle
+               ? lupine_get_kernel_param_layout(reinterpret_cast<CUkernel>(*f),
+                                                &prepared->param_layout)
+               : lupine_get_func_param_layout(*f, &prepared->param_layout);
+  if (status != CUDA_SUCCESS) {
+    return status;
   }
-  std::vector<rpc_write_cursor> rpc_params =
-      lupine_kernel_param_cursors(kernelParams, param_sizes);
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+
+  if (extra != nullptr) {
+    prepared->buffer_params.clear();
+    *kernelParams = lupine_params_from_param_buffer(
+        extra, prepared->param_layout->offsets, &prepared->buffer_params);
   }
-  uint64_t async_sequence = 0;
-  if (rpc_write_start_async_request(conn, RPC_cuLaunchKernel, &async_sequence) <
-          0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+  prepared->managed.clear();
+  return lupine_prepare_kernel_params(prepared->route, *kernelParams,
+                                      prepared->param_layout->sizes,
+                                      &prepared->managed);
+}
+
+static CUresult lupine_launch_grid_kernel(
+    CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+    unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+    void **kernelParams, void **extra, bool cooperative) {
+  thread_local lupine_prepared_launch prepared;
+  CUresult status = lupine_prepare_kernel_launch(&f, hStream, &kernelParams,
+                                                 extra, &prepared);
+  if (status != CUDA_SUCCESS) {
+    return status;
+  }
+  if (!cooperative) {
+    LUPINE_TRACE_LOG(
+        "LUPINE cuLaunchKernel f="
+        << f << " stream=" << hStream
+        << " launch_route=" << lupine_route_identity(prepared.launch_route)
+        << " function_route=" << lupine_route_identity(prepared.route)
+        << " grid=(" << gridDimX << "," << gridDimY << "," << gridDimZ
+        << ") block=(" << blockDimX << "," << blockDimY << "," << blockDimZ
+        << ")");
+  }
+  if (lupine_route_is_local(prepared.route)) {
+    return cooperative
+               ? lupine_call_real_cuda_fn("cuLaunchCooperativeKernel", f,
+                                          gridDimX, gridDimY, gridDimZ,
+                                          blockDimX, blockDimY, blockDimZ,
+                                          sharedMemBytes, hStream, kernelParams)
+               : lupine_call_real_cuda_fn("cuLaunchKernel", f, gridDimX,
+                                          gridDimY, gridDimZ, blockDimX,
+                                          blockDimY, blockDimZ, sharedMemBytes,
+                                          hStream, kernelParams, nullptr);
+  }
+  conn_t *conn = lupine_route_remote_conn(prepared.route);
+  int rpc_id = cooperative ? RPC_cuLaunchCooperativeKernel : RPC_cuLaunchKernel;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, rpc_id, hStream) < 0 ||
       rpc_write(conn, &f, sizeof(f)) < 0 ||
       rpc_write(conn, &gridDimX, sizeof(gridDimX)) < 0 ||
       rpc_write(conn, &gridDimY, sizeof(gridDimY)) < 0 ||
@@ -6215,101 +5212,57 @@ cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
       rpc_write(conn, &blockDimZ, sizeof(blockDimZ)) < 0 ||
       rpc_write(conn, &sharedMemBytes, sizeof(sharedMemBytes)) < 0 ||
       rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &param_count, sizeof(param_count)) < 0 ||
-      rpc_write(conn, param_sizes.data(),
-                param_sizes.size() * sizeof(*param_sizes.data())) < 0 ||
-      rpc_write_cursors(conn, rpc_params.data(), rpc_params.size()) < 0 ||
-      rpc_write_end(conn) < 0) {
+      lupine_write_kernel_params(conn, kernelParams,
+                                 prepared.param_layout->sizes,
+                                 &prepared.param_count) < 0 ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  for (CUdeviceptr pointer : managed) {
+  for (CUdeviceptr pointer : prepared.managed)
     lupine_invalidate_launched_managed(pointer, hStream);
-  }
   return CUDA_SUCCESS;
+}
+
+extern "C" CUresult
+cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+               unsigned int gridDimZ, unsigned int blockDimX,
+               unsigned int blockDimY, unsigned int blockDimZ,
+               unsigned int sharedMemBytes, CUstream hStream,
+               void **kernelParams, void **extra) {
+  return lupine_launch_grid_kernel(f, gridDimX, gridDimY, gridDimZ, blockDimX,
+                                   blockDimY, blockDimZ, sharedMemBytes,
+                                   hStream, kernelParams, extra, false);
 }
 
 extern "C" CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
                                      void **kernelParams, void **extra) {
-  if (config == nullptr) {
+  if (config == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
-  }
 #if CUDA_VERSION < 11080
   return CUDA_ERROR_NOT_SUPPORTED;
 #else
-  CUfunction requested_function = f;
-  bool kernel_handle = lupine_is_library_kernel(requested_function);
-  lupine_route launch_route = config->hStream != nullptr
-                                  ? lupine_route_for_stream(config->hStream)
-                                  : lupine_route_for_default();
-  CUfunction route_function;
-  CUresult status = lupine_resolve_launch_function_for_route(
-      requested_function, launch_route, &route_function, &f);
-  if (status != CUDA_SUCCESS) {
+  thread_local lupine_prepared_launch prepared;
+  CUresult status = lupine_prepare_kernel_launch(
+      &f, config->hStream, &kernelParams, extra, &prepared);
+  if (status != CUDA_SUCCESS)
     return status;
-  }
-
-  lupine_route route = lupine_route_for_function(f);
-  std::vector<size_t> param_sizes;
-  std::vector<size_t> param_offsets;
-  std::vector<size_t> *offsets = extra != nullptr ? &param_offsets : nullptr;
-  status = kernel_handle
-               ? lupine_read_kernel_param_sizes(reinterpret_cast<CUkernel>(f),
-                                                &param_sizes, offsets)
-               : lupine_read_func_param_sizes(f, &param_sizes, offsets);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
-  std::vector<void *> buffer_params;
-  if (extra != nullptr) {
-    kernelParams =
-        lupine_params_from_param_buffer(extra, param_offsets, &buffer_params);
-  }
-
-  for (size_t i = 0; i < param_sizes.size(); ++i) {
-    if (kernelParams == nullptr) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-    if (kernelParams[i] == nullptr) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-  }
-
-  uint32_t param_count = static_cast<uint32_t>(param_sizes.size());
-  std::vector<CUdeviceptr> managed;
-  status =
-      lupine_prepare_kernel_params(route, kernelParams, param_sizes, &managed);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-  if (lupine_route_is_local(route)) {
+  if (lupine_route_is_local(prepared.route))
     return lupine_call_real_cuda_fn<CUDA_ERROR_NOT_SUPPORTED>(
         "cuLaunchKernelEx", config, f, kernelParams, nullptr);
-  }
-  std::vector<rpc_write_cursor> rpc_params =
-      lupine_kernel_param_cursors(kernelParams, param_sizes);
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  uint64_t async_sequence = 0;
-  if (rpc_write_start_async_request(conn, RPC_cuLaunchKernelEx,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+  conn_t *conn = lupine_route_remote_conn(prepared.route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuLaunchKernelEx, config->hStream) <
+          0 ||
       rpc_write(conn, config, sizeof(*config)) < 0 ||
       rpc_write(conn, config->attrs,
                 config->numAttrs * sizeof(*config->attrs)) < 0 ||
       rpc_write(conn, &f, sizeof(f)) < 0 ||
-      rpc_write(conn, &param_count, sizeof(param_count)) < 0 ||
-      rpc_write(conn, param_sizes.data(),
-                param_sizes.size() * sizeof(*param_sizes.data())) < 0 ||
-      rpc_write_cursors(conn, rpc_params.data(), rpc_params.size()) < 0 ||
-      rpc_write_end(conn) < 0) {
+      lupine_write_kernel_params(conn, kernelParams,
+                                 prepared.param_layout->sizes,
+                                 &prepared.param_count) < 0 ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  for (CUdeviceptr pointer : managed) {
+  for (CUdeviceptr pointer : prepared.managed)
     lupine_invalidate_launched_managed(pointer, config->hStream);
-  }
   return CUDA_SUCCESS;
 #endif
 }
@@ -6320,186 +5273,9 @@ cuLaunchCooperativeKernel(CUfunction f, unsigned int gridDimX,
                           unsigned int blockDimX, unsigned int blockDimY,
                           unsigned int blockDimZ, unsigned int sharedMemBytes,
                           CUstream hStream, void **kernelParams) {
-  bool kernel_handle = lupine_is_library_kernel(f);
-  f = lupine_translate_private_function(f);
-
-  lupine_route route = lupine_route_for_function(f);
-  std::vector<size_t> param_sizes;
-  CUresult status = kernel_handle
-                        ? lupine_read_kernel_param_sizes(
-                              reinterpret_cast<CUkernel>(f), &param_sizes)
-                        : lupine_read_func_param_sizes(f, &param_sizes);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
-  for (size_t i = 0; i < param_sizes.size(); ++i) {
-    if (kernelParams == nullptr || kernelParams[i] == nullptr) {
-      return CUDA_ERROR_INVALID_VALUE;
-    }
-  }
-
-  uint32_t param_count = static_cast<uint32_t>(param_sizes.size());
-  std::vector<CUdeviceptr> managed;
-  status =
-      lupine_prepare_kernel_params(route, kernelParams, param_sizes, &managed);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn(
-        "cuLaunchCooperativeKernel", f, gridDimX, gridDimY, gridDimZ, blockDimX,
-        blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams);
-  }
-  std::vector<rpc_write_cursor> rpc_params =
-      lupine_kernel_param_cursors(kernelParams, param_sizes);
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  uint64_t async_sequence = 0;
-  if (rpc_write_start_async_request(conn, RPC_cuLaunchCooperativeKernel,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
-      rpc_write(conn, &f, sizeof(f)) < 0 ||
-      rpc_write(conn, &gridDimX, sizeof(gridDimX)) < 0 ||
-      rpc_write(conn, &gridDimY, sizeof(gridDimY)) < 0 ||
-      rpc_write(conn, &gridDimZ, sizeof(gridDimZ)) < 0 ||
-      rpc_write(conn, &blockDimX, sizeof(blockDimX)) < 0 ||
-      rpc_write(conn, &blockDimY, sizeof(blockDimY)) < 0 ||
-      rpc_write(conn, &blockDimZ, sizeof(blockDimZ)) < 0 ||
-      rpc_write(conn, &sharedMemBytes, sizeof(sharedMemBytes)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &param_count, sizeof(param_count)) < 0 ||
-      rpc_write(conn, param_sizes.data(),
-                param_sizes.size() * sizeof(*param_sizes.data())) < 0 ||
-      rpc_write_cursors(conn, rpc_params.data(), rpc_params.size()) < 0 ||
-      rpc_write_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  for (CUdeviceptr pointer : managed) {
-    lupine_invalidate_launched_managed(pointer, hStream);
-  }
-  return CUDA_SUCCESS;
-}
-
-#ifdef cuLaunchCooperativeKernel_ptsz
-#undef cuLaunchCooperativeKernel_ptsz
-#endif
-extern "C" CUresult cuLaunchCooperativeKernel_ptsz(
-    CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
-    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
-    unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
-    void **kernelParams) {
-  return cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX,
+  return lupine_launch_grid_kernel(f, gridDimX, gridDimY, gridDimZ, blockDimX,
                                    blockDimY, blockDimZ, sharedMemBytes,
-                                   hStream, kernelParams);
-}
-
-extern "C" CUresult lupine_cuFuncGetAttribute_safe(int *pi,
-                                                   CUfunction_attribute attrib,
-                                                   CUfunction hfunc) {
-  if (pi == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUfunction translated = lupine_translate_private_function(hfunc);
-  if (translated != hfunc) {
-    LUPINE_TRACE_LOG("LUPINE translated cuFuncGetAttribute attr="
-                     << attrib << " client=" << hfunc
-                     << " server=" << translated);
-    return cuFuncGetAttribute(pi, attrib, translated);
-  }
-  return cuFuncGetAttribute(pi, attrib, hfunc);
-}
-
-extern "C" CUresult lupine_cuOccupancyMaxActiveBlocksPerMultiprocessor_safe(
-    int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize) {
-  if (numBlocks == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUfunction translated = lupine_translate_private_function(func);
-  if (translated != func) {
-    LUPINE_TRACE_LOG("LUPINE translated "
-                     "cuOccupancyMaxActiveBlocksPerMultiprocessor"
-                     << " client=" << func << " server=" << translated
-                     << " blockSize=" << blockSize
-                     << " dynamicSMemSize=" << dynamicSMemSize);
-    return cuOccupancyMaxActiveBlocksPerMultiprocessor(
-        numBlocks, translated, blockSize, dynamicSMemSize);
-  }
-  return cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks, func, blockSize,
-                                                     dynamicSMemSize);
-}
-
-extern "C" CUresult
-lupine_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_safe(
-    int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize,
-    unsigned int flags) {
-  if (numBlocks == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUfunction translated = lupine_translate_private_function(func);
-  if (translated != func) {
-    LUPINE_TRACE_LOG("LUPINE translated "
-                     "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags"
-                     << " client=" << func << " server=" << translated
-                     << " blockSize=" << blockSize << " dynamicSMemSize="
-                     << dynamicSMemSize << " flags=" << flags);
-    return cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-        numBlocks, translated, blockSize, dynamicSMemSize, flags);
-  }
-  return cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-      numBlocks, func, blockSize, dynamicSMemSize, flags);
-}
-
-static CUresult lupine_graph_mem_attribute_rpc(CUdevice device,
-                                               CUgraphMem_attribute attr,
-                                               cuuint64_t *value, bool set) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  conn_t *conn = lupine_rpc_conn_for_device(&device);
-  CUresult result = CUDA_ERROR_UNKNOWN;
-  int op =
-      set ? RPC_cuDeviceSetGraphMemAttribute : RPC_cuDeviceGetGraphMemAttribute;
-  if (lupine_prepare_rpc(conn) < 0 || rpc_write_start_request(conn, op) < 0 ||
-      rpc_write(conn, &device, sizeof(device)) < 0 ||
-      rpc_write(conn, &attr, sizeof(attr)) < 0 ||
-      (set && rpc_write(conn, value, sizeof(*value)) < 0) ||
-      rpc_wait_for_response(conn) < 0 ||
-      (!set && rpc_read(conn, value, sizeof(*value)) < 0) ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
-}
-
-extern "C" CUresult cuDeviceGetGraphMemAttribute(CUdevice device,
-                                                 CUgraphMem_attribute attr,
-                                                 void *value) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  cuuint64_t remote_value = 0;
-  CUresult result =
-      lupine_graph_mem_attribute_rpc(device, attr, &remote_value, false);
-  if (result == CUDA_SUCCESS) {
-    memcpy(value, &remote_value, sizeof(remote_value));
-  }
-  return result;
-}
-
-extern "C" CUresult cuDeviceSetGraphMemAttribute(CUdevice device,
-                                                 CUgraphMem_attribute attr,
-                                                 void *value) {
-  if (value == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  cuuint64_t remote_value = 0;
-  memcpy(&remote_value, value, sizeof(remote_value));
-  return lupine_graph_mem_attribute_rpc(device, attr, &remote_value, true);
+                                   hStream, kernelParams, nullptr, true);
 }
 
 static CUresult
@@ -6514,8 +5290,12 @@ lupine_validate_graph_dependencies(const CUgraphNode *dependencies,
 // Returned graph parameter arrays belong to their node, independent of the
 // caller's output struct. Repeated queries reuse storage until parameters
 // change.
+struct lupine_deep_cache_slot {
+  size_t slot = 0;
+  std::vector<unsigned char> bytes;
+};
 static std::mutex g_deep_cache_mutex;
-static std::map<CUgraphNode, std::vector<std::vector<unsigned char>>>
+static std::unordered_map<CUgraphNode, std::vector<lupine_deep_cache_slot>>
     g_deep_cache;
 // Release paths acquire the handle-association mutex and this mutex together;
 // no path acquires them separately in the opposite order.
@@ -6559,109 +5339,166 @@ extern "C" const char *lupine_retain_returned_string(const void *handle,
   return stored;
 }
 
-extern "C" void lupine_release_module_retained_strings(CUmodule module) {
-  std::unordered_set<CUfunction> unloaded;
-  lupine_cache_erase_if(lupine_module_function_names(),
-                        [&](const auto &key, CUfunction function) {
-                          if (key.module == module) {
-                            unloaded.insert(function);
-                          }
-                          return key.module == module;
-                        });
-  std::scoped_lock lock(lupine_library_kernel_mutex(), g_retained_string_mutex);
-  lupine_release_retained_strings_locked(
-      reinterpret_cast<const void *>(module));
-  auto &functions = lupine_module_functions();
-  for (auto function = functions.begin(); function != functions.end();) {
-    if (function->second.module != module) {
-      ++function;
+template <typename Map, typename Pred, typename OnErase>
+static void lupine_erase_retained_entries_locked(Map &map, Pred &&pred,
+                                                 OnErase &&on_erase) {
+  for (auto it = map.begin(); it != map.end();) {
+    if (!pred(*it)) {
+      ++it;
       continue;
     }
-    unloaded.insert(function->first);
+    on_erase(*it);
     lupine_release_retained_strings_locked(
-        reinterpret_cast<const void *>(function->first));
-    function = functions.erase(function);
+        reinterpret_cast<const void *>(it->first));
+    it = map.erase(it);
   }
-  lupine_library_modules().erase(module);
-  auto is_unloaded = [&](CUfunction function) {
-    return unloaded.count(function) != 0;
+}
+
+static void lupine_erase_unloaded_callable_caches(
+    const std::unordered_set<CUfunction> &unloaded_functions,
+    const std::unordered_set<CUkernel> *unloaded_kernels,
+    bool erase_function_set) {
+  if (unloaded_functions.empty() &&
+      (!unloaded_kernels || unloaded_kernels->empty()))
+    return;
+  auto has_fn = [&](CUfunction fn) {
+    return unloaded_functions.count(fn) != 0;
   };
-  lupine_cache_erase_if(lupine_param_info_cache(), [&](const auto &key,
-                                                       const auto &) {
-    return !key.kernel && is_unloaded(reinterpret_cast<CUfunction>(key.handle));
+  auto has_kern = [&](CUkernel k) {
+    return unloaded_kernels && unloaded_kernels->count(k) != 0;
+  };
+  lupine_param_info_cache().erase_if([&](const auto &key, const auto &) {
+    return key.kernel ? has_kern(reinterpret_cast<CUkernel>(key.handle))
+                      : has_fn(reinterpret_cast<CUfunction>(key.handle));
   });
-  lupine_cache_erase_if(lupine_param_layout_count_cache(), [&](const auto &key,
-                                                               const auto &) {
-    return !key.kernel && is_unloaded(reinterpret_cast<CUfunction>(key.handle));
+  lupine_param_layout_cache().modify([&](auto &m) {
+    for (CUfunction fn : unloaded_functions)
+      m.erase(lupine_param_layout_key{reinterpret_cast<uintptr_t>(fn), false});
+    if (unloaded_kernels)
+      for (CUkernel kern : *unloaded_kernels)
+        m.erase(
+            lupine_param_layout_key{reinterpret_cast<uintptr_t>(kern), true});
   });
-  lupine_cache_erase_if(
-      lupine_function_attribute_cache(),
-      [&](const auto &key, const auto &) { return is_unloaded(key.function); });
-  lupine_cache_erase_if(
-      lupine_occupancy_cache(),
-      [&](const auto &key, const auto &) { return is_unloaded(key.function); });
+  if (unloaded_kernels && !unloaded_kernels->empty()) {
+    lupine_kernel_function_cache().erase_if(
+        [&](const auto &key, const auto &) { return has_kern(key.kernel); });
+    get_cache<lupine_attribute_cache::kernel>().erase_if(
+        [&](const auto &key, const auto &) { return has_kern(key.kernel); });
+    get_cache<lupine_attribute_cache::kernel_set>().erase_if(
+        [&](const auto &key, const auto &) { return has_kern(key.kernel); });
+  }
+  if (!unloaded_functions.empty())
+    get_cache<lupine_attribute_cache::function>().erase_if(
+        [&](const auto &key, const auto &) { return has_fn(key.function); });
+  if (erase_function_set && !unloaded_functions.empty())
+    get_cache<lupine_attribute_cache::function_set>().erase_if(
+        [&](const auto &key, const auto &) { return has_fn(key.function); });
+  lupine_occupancy_cache().erase_if([&](const auto &key, const auto &) {
+    return has_fn(key.function) ||
+           has_kern(reinterpret_cast<CUkernel>(key.function));
+  });
+}
+
+extern "C" void lupine_release_module_retained_strings(CUmodule module) {
+  std::unordered_set<CUfunction> unloaded;
+  {
+    std::scoped_lock lock(lupine_library_kernel_mutex(),
+                          g_retained_string_mutex);
+    lupine_release_retained_strings_locked(
+        reinterpret_cast<const void *>(module));
+    lupine_module_function_names().erase_handle(module);
+    lupine_erase_retained_entries_locked(
+        lupine_module_functions(),
+        [&](const auto &e) { return e.second.module == module; },
+        [&](const auto &e) { unloaded.insert(e.first); });
+    lupine_library_modules().erase(module);
+  }
+  lupine_erase_unloaded_callable_caches(unloaded, nullptr, true);
 }
 
 extern "C" void lupine_release_library_retained_strings(CUlibrary library) {
-  std::scoped_lock lock(lupine_library_kernel_mutex(), g_retained_string_mutex);
-  lupine_library_images().erase(library);
-  lupine_library_enumerations().erase(library);
-  lupine_release_retained_strings_locked(
-      reinterpret_cast<const void *>(library));
-  auto &kernels = lupine_library_kernels();
-  for (auto kernel = kernels.begin(); kernel != kernels.end();) {
-    if (kernel->second.library != library) {
-      ++kernel;
-      continue;
-    }
+  // The library's functions are freed and their handles may be reused.
+  get_cache<lupine_attribute_cache::function_set>().clear();
+  std::unordered_set<CUkernel> unloaded_kernels;
+  std::unordered_set<CUfunction> unloaded_functions;
+  {
+    std::scoped_lock lock(lupine_library_kernel_mutex(),
+                          g_retained_string_mutex);
+    lupine_library_images().erase(library);
+    lupine_library_enumerations().erase(library);
+    lupine_library_kernel_names().erase_handle(library);
     lupine_release_retained_strings_locked(
-        reinterpret_cast<const void *>(kernel->first));
-    kernel = kernels.erase(kernel);
-  }
-  auto &module_functions = lupine_module_functions();
-  for (auto function = module_functions.begin();
-       function != module_functions.end();) {
-    auto module = lupine_library_modules().find(function->second.module);
-    if (module == lupine_library_modules().end() || module->second != library) {
-      ++function;
-      continue;
+        reinterpret_cast<const void *>(library));
+    auto &kernels = lupine_library_kernels();
+    lupine_erase_retained_entries_locked(
+        kernels, [&](const auto &e) { return e.second.library == library; },
+        [&](const auto &e) {
+          unloaded_kernels.insert(e.first);
+          for (const auto &route_entry : e.second.kernels_by_route)
+            unloaded_kernels.insert(route_entry.second);
+        });
+    lupine_library_kernel_count.store(kernels.size(),
+                                      std::memory_order_release);
+    lupine_erase_retained_entries_locked(
+        lupine_module_functions(),
+        [&](const auto &e) {
+          auto mod = lupine_library_modules().find(e.second.module);
+          return mod != lupine_library_modules().end() &&
+                 mod->second.library == library;
+        },
+        [&](const auto &e) { unloaded_functions.insert(e.first); });
+    lupine_erase_retained_entries_locked(
+        lupine_library_functions(),
+        [&](const auto &e) { return e.second == library; },
+        [&](const auto &e) { unloaded_functions.insert(e.first); });
+    auto &func_kernels = lupine_function_kernels();
+    for (auto it = func_kernels.begin(); it != func_kernels.end();) {
+      if (unloaded_functions.count(it->first) == 0 &&
+          unloaded_kernels.count(it->second) == 0) {
+        ++it;
+        continue;
+      }
+      unloaded_functions.insert(it->first);
+      it = func_kernels.erase(it);
     }
-    lupine_release_retained_strings_locked(
-        reinterpret_cast<const void *>(function->first));
-    function = module_functions.erase(function);
+    lupine_erase_retained_entries_locked(
+        lupine_library_modules(),
+        [&](const auto &e) { return e.second.library == library; },
+        [](const auto &e) {
+          lupine_module_function_names().erase_handle(e.first);
+        });
   }
-  auto &functions = lupine_library_functions();
-  for (auto function = functions.begin(); function != functions.end();) {
-    if (function->second != library) {
-      ++function;
-      continue;
+  lupine_erase_unloaded_callable_caches(unloaded_functions, &unloaded_kernels,
+                                        false);
+}
+
+static void *lupine_deep_node_cache_get_locked(CUgraphNode node, size_t slot,
+                                               size_t bytes) {
+  auto &slots = g_deep_cache[node];
+  for (auto &entry : slots) {
+    if (entry.slot == slot) {
+      // Repeated queries must reuse storage, including queries into different
+      // output structs. Resizing is safe when a setter changed the parameters.
+      entry.bytes.resize(bytes);
+      return entry.bytes.data();
     }
-    lupine_release_retained_strings_locked(
-        reinterpret_cast<const void *>(function->first));
-    function = functions.erase(function);
   }
-  auto &modules = lupine_library_modules();
-  for (auto module = modules.begin(); module != modules.end();) {
-    if (module->second != library) {
-      ++module;
-      continue;
-    }
-    lupine_release_retained_strings_locked(
-        reinterpret_cast<const void *>(module->first));
-    module = modules.erase(module);
-  }
+  lupine_deep_cache_slot added;
+  added.slot = slot;
+  added.bytes.resize(bytes);
+  void *ptr = added.bytes.data();
+  slots.push_back(std::move(added));
+  return ptr;
 }
 
 extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot,
                                             size_t bytes) {
   std::lock_guard<std::mutex> guard(g_deep_cache_mutex);
-  auto &arrays = g_deep_cache[node];
-  if (arrays.size() <= slot)
-    arrays.resize(slot + 1);
-  // Repeated queries must reuse storage, including queries into different
-  // output structs. Resizing is safe when a setter changed the parameters.
-  arrays[slot].resize(bytes);
-  return arrays[slot].data();
+  try {
+    return lupine_deep_node_cache_get_locked(node, slot, bytes);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
 }
 
 extern "C" void lupine_deep_node_cache_reset(CUgraphNode node) {
@@ -6705,42 +5542,10 @@ static CUresult lupine_queue_graph_dependencies(conn_t *conn,
   return CUDA_SUCCESS;
 }
 
-static CUfunction lupine_client_function_for_remote(CUfunction remote) {
-  if (remote == nullptr) {
-    return nullptr;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-    for (const auto &entry : lupine_library_kernels()) {
-      CUfunction candidate = reinterpret_cast<CUfunction>(entry.first);
-      if (candidate == remote) {
-        continue;
-      }
-      for (const auto &route_entry : entry.second.kernels_by_route) {
-        if (reinterpret_cast<CUfunction>(route_entry.second) == remote) {
-          return candidate;
-        }
-      }
-    }
-  }
-  {
-    std::lock_guard<std::mutex> lock(lupine_private_node_mutex());
-    for (const auto &entry : lupine_private_node_map()) {
-      if (entry.first == remote) {
-        continue;
-      }
-      if (entry.second == remote) {
-        return entry.first;
-      }
-    }
-  }
-  return remote;
-}
-
 static CUkernel lupine_client_kernel_for_remote(CUkernel remote) {
-  if (remote == nullptr) {
-    return nullptr;
+  if (remote == nullptr ||
+      lupine_library_kernel_count.load(std::memory_order_acquire) == 0) {
+    return remote;
   }
   std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
   for (const auto &entry : lupine_library_kernels()) {
@@ -6749,6 +5554,26 @@ static CUkernel lupine_client_kernel_for_remote(CUkernel remote) {
     }
     for (const auto &route_entry : entry.second.kernels_by_route) {
       if (route_entry.second == remote) {
+        return entry.first;
+      }
+    }
+  }
+  return remote;
+}
+
+static CUfunction lupine_client_function_for_remote(CUfunction remote) {
+  if (remote == nullptr) {
+    return nullptr;
+  }
+  CUkernel mapped =
+      lupine_client_kernel_for_remote(reinterpret_cast<CUkernel>(remote));
+  if (reinterpret_cast<CUfunction>(mapped) != remote) {
+    return reinterpret_cast<CUfunction>(mapped);
+  }
+  if (lupine_private_node_count.load(std::memory_order_acquire) != 0) {
+    std::lock_guard<std::mutex> lock(lupine_private_node_mutex());
+    for (const auto &entry : lupine_private_node_map()) {
+      if (entry.first != remote && entry.second == remote) {
         return entry.first;
       }
     }
@@ -6770,26 +5595,31 @@ cuGraphKernelNodeGetParams_v2(CUgraphNode hNode,
   }
 
   conn_t *conn = lupine_route_remote_conn(route);
-  auto kernel_params =
-      std::make_shared<lupine_graph_kernel_node_params_storage>();
   CUresult return_value = CUDA_ERROR_DEVICE_UNAVAILABLE;
   CUresult param_info_result = CUDA_SUCCESS;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphKernelNodeGetParams_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphKernelNodeGetParams_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read_buffer(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read(conn, nodeParams, sizeof(*nodeParams)) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   nodeParams->kernelParams = nullptr;
   nodeParams->extra = nullptr;
+
+  static thread_local std::vector<unsigned char> staging_data;
+  staging_data.clear();
+  lupine_inline_vec<size_t, 64> offsets;
+  size_t data_bytes = 0;
   if (return_value == CUDA_SUCCESS) {
+    constexpr size_t kAlign = alignof(std::max_align_t);
     for (;;) {
       size_t param_size = 0;
       CUresult param_result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-      if (rpc_read_buffer(conn, &param_size, sizeof(param_size)) < 0 ||
-          rpc_read_buffer(conn, &param_result, sizeof(param_result)) < 0) {
+      if (rpc_read(conn, &param_size, sizeof(param_size)) < 0 ||
+          rpc_read(conn, &param_result, sizeof(param_result)) < 0) {
         return CUDA_ERROR_DEVICE_UNAVAILABLE;
       }
       if (param_result != CUDA_SUCCESS) {
@@ -6798,15 +5628,25 @@ cuGraphKernelNodeGetParams_v2(CUgraphNode hNode,
                                 : param_result;
         break;
       }
-      kernel_params->params = static_cast<void **>(std::realloc(
-          kernel_params->params,
-          (kernel_params->count + 1) * sizeof(*kernel_params->params)));
-      kernel_params->params[kernel_params->count] = std::malloc(param_size);
-      if (rpc_read(conn, kernel_params->params[kernel_params->count],
-                   param_size) < 0) {
+      size_t aligned_offset = (data_bytes + kAlign - 1) & ~(kAlign - 1);
+      size_t alloc_size = std::max<size_t>(param_size, 1);
+      if (aligned_offset > SIZE_MAX - alloc_size) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      }
+      data_bytes = aligned_offset + alloc_size;
+      try {
+        staging_data.resize(data_bytes);
+      } catch (const std::bad_alloc &) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      }
+      if (param_size != 0 &&
+          rpc_read(conn, staging_data.data() + aligned_offset, param_size) <
+              0) {
         return CUDA_ERROR_DEVICE_UNAVAILABLE;
       }
-      ++kernel_params->count;
+      if (!offsets.push(aligned_offset)) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+      }
     }
   }
   if (rpc_read_end(conn) < 0) {
@@ -6828,10 +5668,65 @@ cuGraphKernelNodeGetParams_v2(CUgraphNode hNode,
   }
 #endif
 
-  std::lock_guard<std::mutex> lock(lupine_graph_kernel_node_params_mutex());
-  auto &slot = lupine_graph_kernel_node_params_cache()[hNode];
-  slot = std::move(kernel_params);
-  nodeParams->kernelParams = slot->params;
+  static constexpr size_t kDeepSlotPtrs = 0x1000;
+  static constexpr size_t kDeepSlotData = 0x1001;
+  void **params_out = nullptr;
+  if (offsets.count != 0) {
+    std::lock_guard<std::mutex> guard(g_deep_cache_mutex);
+    try {
+      params_out = static_cast<void **>(lupine_deep_node_cache_get_locked(
+          hNode, kDeepSlotPtrs, offsets.count * sizeof(void *)));
+      auto *base = static_cast<unsigned char *>(
+          lupine_deep_node_cache_get_locked(hNode, kDeepSlotData, data_bytes));
+      std::memcpy(base, staging_data.data(), data_bytes);
+      for (size_t i = 0; i < offsets.count; ++i) {
+        params_out[i] = base + offsets.data()[i];
+      }
+    } catch (const std::bad_alloc &) {
+      return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
+  nodeParams->kernelParams = params_out;
+  return return_value;
+}
+
+template <typename KernelNodeParams>
+static CUresult lupine_prepare_kernel_node_params(
+    lupine_route route, const KernelNodeParams &node_params,
+    std::shared_ptr<const lupine_param_layout> *param_layout) {
+  CUresult result = lupine_kernel_node_param_layout(node_params, param_layout);
+  if (result == CUDA_SUCCESS) {
+    result = lupine_prepare_kernel_params(route, node_params.kernelParams,
+                                          (*param_layout)->sizes);
+  }
+  return result;
+}
+
+static CUresult lupine_graph_kernel_node_set_params(
+    lupine_route route, CUgraphExec hGraphExec, CUgraphNode hNode,
+    const CUDA_KERNEL_NODE_PARAMS *nodeParams, bool exec_node) {
+  std::shared_ptr<const lupine_param_layout> param_layout;
+  CUresult return_value =
+      lupine_prepare_kernel_node_params(route, *nodeParams, &param_layout);
+  if (return_value != CUDA_SUCCESS) {
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint32_t param_count = 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request(
+          conn, exec_node ? RPC_cuGraphExecKernelNodeSetParams_v2
+                          : RPC_cuGraphKernelNodeSetParams_v2) < 0 ||
+      (exec_node && rpc_write(conn, &hGraphExec, sizeof(hGraphExec)) < 0) ||
+      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
+      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
+      lupine_write_kernel_params(conn, nodeParams->kernelParams,
+                                 param_layout->sizes, &param_count) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+      rpc_read_end(conn) < 0) {
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
   return return_value;
 }
 
@@ -6847,121 +5742,67 @@ cuGraphKernelNodeSetParams_v2(CUgraphNode hNode,
     return lupine_call_real_cuda_fn("cuGraphKernelNodeSetParams_v2", hNode,
                                     nodeParams);
   }
+  return lupine_graph_kernel_node_set_params(route, nullptr, hNode, nodeParams,
+                                             false);
+}
 
-  std::vector<size_t> param_sizes;
-  CUresult return_value =
-      lupine_kernel_node_param_sizes(*nodeParams, &param_sizes);
-  if (return_value != CUDA_SUCCESS) {
-    return return_value;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphKernelNodeSetParams_v2) < 0 ||
-      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      lupine_write_kernel_node_params(conn, nodeParams->kernelParams,
-                                      param_sizes) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+static CUresult lupine_finish_graph_add_node(conn_t *conn, lupine_route route,
+                                             CUgraphNode *phGraphNode) {
+  CUresult res = CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
+      rpc_read(conn, &res, sizeof(res)) < 0 || rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-#ifdef cuGraphKernelNodeGetParams
-#undef cuGraphKernelNodeGetParams
-#endif
-extern "C" CUresult
-cuGraphKernelNodeGetParams(CUgraphNode hNode,
-                           CUDA_KERNEL_NODE_PARAMS *nodeParams) {
-  return cuGraphKernelNodeGetParams_v2(hNode, nodeParams);
-}
-
-#ifdef cuGraphKernelNodeSetParams
-#undef cuGraphKernelNodeSetParams
-#endif
-extern "C" CUresult
-cuGraphKernelNodeSetParams(CUgraphNode hNode,
-                           const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
-  return cuGraphKernelNodeSetParams_v2(hNode, nodeParams);
+  if (res == CUDA_SUCCESS)
+    lupine_note_graph_node_owner_route(*phGraphNode, route);
+  return res;
 }
 
 extern "C" CUresult
 cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
                         const CUgraphNode *dependencies, size_t numDependencies,
                         const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
-  if (phGraphNode == nullptr || nodeParams == nullptr) {
+  if (!phGraphNode || !nodeParams)
     return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUresult status =
-      lupine_validate_graph_dependencies(dependencies, numDependencies);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
+  if (CUresult s =
+          lupine_validate_graph_dependencies(dependencies, numDependencies))
+    return s;
   lupine_route route = lupine_route_for_graph(hGraph);
-  CUresult local_result = CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (lupine_route_is_local(route)) {
-    local_result =
+    CUresult r =
         lupine_call_real_cuda_fn("cuGraphAddKernelNode_v2", phGraphNode, hGraph,
                                  dependencies, numDependencies, nodeParams);
-    if (local_result == CUDA_SUCCESS) {
+    if (r == CUDA_SUCCESS)
       lupine_note_graph_node_owner_route(*phGraphNode, route);
-    }
-    return local_result;
+    return r;
   }
-
-  std::vector<size_t> param_sizes;
-  CUresult return_value =
-      lupine_kernel_node_param_sizes(*nodeParams, &param_sizes);
-  if (return_value != CUDA_SUCCESS) {
-    return return_value;
-  }
+  std::shared_ptr<const lupine_param_layout> param_layout;
+  if (CUresult r =
+          lupine_prepare_kernel_node_params(route, *nodeParams, &param_layout))
+    return r;
   conn_t *conn = lupine_route_remote_conn(route);
+  uint32_t param_count = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuGraphAddKernelNode_v2) < 0 ||
       rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
       lupine_queue_graph_dependencies(conn, dependencies, &numDependencies) !=
           CUDA_SUCCESS ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      lupine_write_kernel_node_params(conn, nodeParams->kernelParams,
-                                      param_sizes) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      lupine_write_kernel_params(conn, nodeParams->kernelParams,
+                                 param_layout->sizes, &param_count) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_graph_node_owner_route(*phGraphNode, route);
-  }
-  return return_value;
-}
-
-#ifdef cuGraphAddKernelNode
-#undef cuGraphAddKernelNode
-#endif
-extern "C" CUresult
-cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph,
-                     const CUgraphNode *dependencies, size_t numDependencies,
-                     const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
-  return cuGraphAddKernelNode_v2(phGraphNode, hGraph, dependencies,
-                                 numDependencies, nodeParams);
+  return lupine_finish_graph_add_node(conn, route, phGraphNode);
 }
 
 extern "C" CUresult
 cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                      const CUgraphNode *dependencies, size_t numDependencies,
                      const CUDA_MEMCPY3D *copyParams, CUcontext ctx) {
-  if (phGraphNode == nullptr || copyParams == nullptr) {
+  if (!phGraphNode || !copyParams)
     return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUresult status =
-      lupine_validate_graph_dependencies(dependencies, numDependencies);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
+  if (CUresult s =
+          lupine_validate_graph_dependencies(dependencies, numDependencies))
+    return s;
 
   // A host source travels as its copied rows alone.
   size_t host_src_bytes = 0;
@@ -6972,25 +5813,21 @@ cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
   if (copyParams->srcMemoryType == CU_MEMORYTYPE_HOST) {
     host_src_bytes =
         copyParams->WidthInBytes * copyParams->Height * copyParams->Depth;
-    if (host_src_bytes != 0 && copyParams->srcHost == nullptr) {
+    if (host_src_bytes != 0 && copyParams->srcHost == nullptr)
       return CUDA_ERROR_INVALID_VALUE;
-    }
   }
 
   lupine_route route = lupine_route_for_graph(hGraph);
-  CUresult local_result = CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (lupine_route_is_local(route)) {
-    local_result = lupine_call_real_cuda_fn("cuGraphAddMemcpyNode", phGraphNode,
-                                            hGraph, dependencies,
-                                            numDependencies, copyParams, ctx);
-    if (local_result == CUDA_SUCCESS) {
+    CUresult r = lupine_call_real_cuda_fn("cuGraphAddMemcpyNode", phGraphNode,
+                                          hGraph, dependencies, numDependencies,
+                                          copyParams, ctx);
+    if (r == CUDA_SUCCESS)
       lupine_note_graph_node_owner_route(*phGraphNode, route);
-    }
-    return local_result;
+    return r;
   }
 
   conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuGraphAddMemcpyNode) < 0 ||
       rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
@@ -7002,17 +5839,9 @@ cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
       (host_src_bytes != 0 &&
        rpc_write_pitched(conn, src_rows, copyParams->WidthInBytes,
                          copyParams->Height, copyParams->srcPitch,
-                         copyParams->Depth, src_slice) < 0) ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+                         copyParams->Depth, src_slice) < 0))
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_graph_node_owner_route(*phGraphNode, route);
-  }
-  return return_value;
+  return lupine_finish_graph_add_node(conn, route, phGraphNode);
 }
 
 extern "C" CUresult
@@ -7027,158 +5856,8 @@ cuGraphExecKernelNodeSetParams_v2(CUgraphExec hGraphExec, CUgraphNode hNode,
     return lupine_call_real_cuda_fn("cuGraphExecKernelNodeSetParams_v2",
                                     hGraphExec, hNode, nodeParams);
   }
-
-  std::vector<size_t> param_sizes;
-  CUresult return_value =
-      lupine_kernel_node_param_sizes(*nodeParams, &param_sizes);
-  if (return_value != CUDA_SUCCESS) {
-    return return_value;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecKernelNodeSetParams_v2) <
-          0 ||
-      rpc_write(conn, &hGraphExec, sizeof(hGraphExec)) < 0 ||
-      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      lupine_write_kernel_node_params(conn, nodeParams->kernelParams,
-                                      param_sizes) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-#ifdef cuGraphExecKernelNodeSetParams
-#undef cuGraphExecKernelNodeSetParams
-#endif
-extern "C" CUresult
-cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
-                               const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
-  return cuGraphExecKernelNodeSetParams_v2(hGraphExec, hNode, nodeParams);
-}
-
-extern "C" CUresult
-cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph,
-                     const CUgraphNode *dependencies, size_t numDependencies,
-                     const CUDA_MEMSET_NODE_PARAMS *memsetParams,
-                     CUcontext ctx) {
-  if (phGraphNode == nullptr || memsetParams == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUresult status =
-      lupine_validate_graph_dependencies(dependencies, numDependencies);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-
-  lupine_route route = lupine_route_for_graph(hGraph);
-  CUresult local_result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    local_result = lupine_call_real_cuda_fn("cuGraphAddMemsetNode", phGraphNode,
-                                            hGraph, dependencies,
-                                            numDependencies, memsetParams, ctx);
-    if (local_result == CUDA_SUCCESS) {
-      lupine_note_graph_node_owner_route(*phGraphNode, route);
-    }
-    return local_result;
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddMemsetNode) < 0 ||
-      rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
-      lupine_queue_graph_dependencies(conn, dependencies, &numDependencies) !=
-          CUDA_SUCCESS ||
-      rpc_write(conn, memsetParams, sizeof(*memsetParams)) < 0 ||
-      rpc_write(conn, &ctx, sizeof(ctx)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_graph_node_owner_route(*phGraphNode, route);
-  }
-  return return_value;
-}
-
-extern "C" CUresult
-cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph,
-                   const CUgraphNode *dependencies, size_t numDependencies,
-                   const CUDA_HOST_NODE_PARAMS *nodeParams) {
-  if (phGraphNode == nullptr || nodeParams == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  CUresult status =
-      lupine_validate_graph_dependencies(dependencies, numDependencies);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-  lupine_route route = lupine_route_for_graph(hGraph);
-  CUresult local_result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    local_result =
-        lupine_call_real_cuda_fn("cuGraphAddHostNode", phGraphNode, hGraph,
-                                 dependencies, numDependencies, nodeParams);
-    if (local_result == CUDA_SUCCESS) {
-      lupine_note_graph_node_owner_route(*phGraphNode, route);
-    }
-    return local_result;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddHostNode) < 0 ||
-      rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
-      lupine_queue_graph_dependencies(conn, dependencies, &numDependencies) !=
-          CUDA_SUCCESS ||
-      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS) {
-    lupine_note_graph_node_owner_route(*phGraphNode, route);
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuGraphConditionalHandleCreate(
-    CUgraphConditionalHandle *pHandle_out, CUgraph hGraph, CUcontext ctx,
-    unsigned int defaultLaunchValue, unsigned int flags) {
-  if (pHandle_out == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = hGraph != nullptr ? lupine_route_for_graph(hGraph)
-                                         : lupine_route_for_context(ctx);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuGraphConditionalHandleCreate",
-                                    pHandle_out, hGraph, ctx,
-                                    defaultLaunchValue, flags);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_cuGraphConditionalHandleCreate) <
-          0 ||
-      rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
-      rpc_write(conn, &ctx, sizeof(ctx)) < 0 ||
-      rpc_write(conn, &defaultLaunchValue, sizeof(defaultLaunchValue)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle_out, sizeof(*pHandle_out)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+  return lupine_graph_kernel_node_set_params(route, hGraphExec, hNode,
+                                             nodeParams, true);
 }
 
 extern "C" CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
@@ -7261,45 +5940,54 @@ extern "C" CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
   }
 
   bool kernel = nodeParams->type == CU_GRAPH_NODE_TYPE_KERNEL;
-  std::vector<size_t> param_sizes;
-  CUresult return_value =
-      kernel ? lupine_kernel_node_param_sizes(nodeParams->kernel, &param_sizes)
-             : CUDA_SUCCESS;
+  std::shared_ptr<const lupine_param_layout> param_layout;
+  CUresult return_value = kernel ? lupine_prepare_kernel_node_params(
+                                       route, nodeParams->kernel, &param_layout)
+                                 : CUDA_SUCCESS;
   if (return_value != CUDA_SUCCESS) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   unsigned int child_count = kernel ? 0 : nodeParams->conditional.size;
-  std::vector<CUgraph> child_graphs(child_count);
+  uint32_t param_count = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuGraphAddNode_v2) < 0 ||
       rpc_write(conn, &hGraph, sizeof(hGraph)) < 0 ||
       lupine_queue_graph_dependencies(conn, dependencies, &numDependencies) !=
           CUDA_SUCCESS ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      (kernel && lupine_write_kernel_node_params(
-                     conn, nodeParams->kernel.kernelParams, param_sizes) < 0) ||
+      (kernel &&
+       lupine_write_kernel_params(conn, nodeParams->kernel.kernelParams,
+                                  param_layout->sizes, &param_count) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, phGraphNode, sizeof(*phGraphNode)) < 0 ||
-      (child_count != 0 && rpc_read(conn, child_graphs.data(),
-                                    child_count * sizeof(CUgraph)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
+  CUgraph *client_graphs = nullptr;
   if (return_value == CUDA_SUCCESS && child_count != 0) {
-    auto *client_graphs =
-        static_cast<CUgraph *>(malloc(child_count * sizeof(CUgraph)));
+    client_graphs = static_cast<CUgraph *>(lupine_deep_node_cache_get(
+        *phGraphNode, 0x1002, child_count * sizeof(CUgraph)));
     if (client_graphs == nullptr) {
+      (void)rpc_read_end(conn);
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    memcpy(client_graphs, child_graphs.data(), child_count * sizeof(CUgraph));
+    if (rpc_read(conn, client_graphs, child_count * sizeof(CUgraph)) < 0) {
+      lupine_deep_node_cache_reset(*phGraphNode);
+      return CUDA_ERROR_DEVICE_UNAVAILABLE;
+    }
     nodeParams->conditional.phGraph_out = client_graphs;
+  }
+  if (rpc_read_end(conn) < 0) {
+    if (client_graphs != nullptr) {
+      lupine_deep_node_cache_reset(*phGraphNode);
+    }
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   if (return_value == CUDA_SUCCESS) {
     lupine_note_graph_node_owner_route(*phGraphNode, route);
-    for (CUgraph child_graph : child_graphs) {
-      lupine_note_graph_owner_route(child_graph, route);
+    for (unsigned int i = 0; i < child_count; ++i) {
+      lupine_note_graph_owner_route(client_graphs[i], route);
     }
   }
   return return_value;
@@ -7357,81 +6045,25 @@ extern "C" CUresult cuGraphNodeGetDependentNodes(CUgraphNode hNode,
                                          numDependentNodes);
 }
 
-extern "C" CUresult
-cuGraphHostNodeGetParams(CUgraphNode hNode, CUDA_HOST_NODE_PARAMS *nodeParams) {
-  if (nodeParams == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_graph_node(hNode);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuGraphHostNodeGetParams", hNode,
-                                    nodeParams);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  CUDA_HOST_NODE_PARAMS params{};
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphHostNodeGetParams) < 0 ||
-      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &params, sizeof(params)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  *nodeParams = params;
-  return return_value;
+#ifdef cuGraphAddDependencies
+#undef cuGraphAddDependencies
+#endif
+#ifdef cuGraphRemoveDependencies
+#undef cuGraphRemoveDependencies
+#endif
+extern "C" CUresult cuGraphAddDependencies(CUgraph hGraph,
+                                           const CUgraphNode *from,
+                                           const CUgraphNode *to,
+                                           size_t numDependencies) {
+  return cuGraphAddDependencies_v2(hGraph, from, to, nullptr, numDependencies);
 }
 
-extern "C" CUresult
-cuGraphHostNodeSetParams(CUgraphNode hNode,
-                         const CUDA_HOST_NODE_PARAMS *nodeParams) {
-  if (nodeParams == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_graph_node(hNode);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuGraphHostNodeSetParams", hNode,
-                                    nodeParams);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphHostNodeSetParams) < 0 ||
-      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult
-cuGraphExecHostNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
-                             const CUDA_HOST_NODE_PARAMS *nodeParams) {
-  if (nodeParams == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = lupine_route_for_graph_exec(hGraphExec);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuGraphExecHostNodeSetParams", hGraphExec,
-                                    hNode, nodeParams);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecHostNodeSetParams) < 0 ||
-      rpc_write(conn, &hGraphExec, sizeof(hGraphExec)) < 0 ||
-      rpc_write(conn, &hNode, sizeof(hNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
+extern "C" CUresult cuGraphRemoveDependencies(CUgraph hGraph,
+                                              const CUgraphNode *from,
+                                              const CUgraphNode *to,
+                                              size_t numDependencies) {
+  return cuGraphRemoveDependencies_v2(hGraph, from, to, nullptr,
+                                      numDependencies);
 }
 
 #ifdef cuGraphInstantiate
@@ -7442,62 +6074,8 @@ extern "C" CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph,
   return cuGraphInstantiateWithFlags(phGraphExec, hGraph, flags);
 }
 
-extern "C" CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn,
-                                     void *userData) {
-  if (fn == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = hStream == nullptr ? lupine_route_for_current_context()
-                                          : lupine_route_for_stream(hStream);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuLaunchHostFunc", hStream, fn, userData);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLaunchHostFunc) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &fn, sizeof(fn)) < 0 ||
-      rpc_write(conn, &userData, sizeof(userData)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuStreamAddCallback(CUstream hStream,
-                                        CUstreamCallback callback,
-                                        void *userData, unsigned int flags) {
-  if (callback == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  lupine_route route = hStream == nullptr ? lupine_route_for_current_context()
-                                          : lupine_route_for_stream(hStream);
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuStreamAddCallback", hStream, callback,
-                                    userData, flags);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamAddCallback) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write(conn, &callback, sizeof(callback)) < 0 ||
-      rpc_write(conn, &userData, sizeof(userData)) < 0 ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
 static pending_log_callbacks &lupine_pending_logs() {
-  static auto *callbacks = new pending_log_callbacks;
-  return *callbacks;
+  return lupine_leaked<pending_log_callbacks>([] {});
 }
 
 static void lupine_complete_pending_log_callbacks(conn_t *conn,
@@ -7511,8 +6089,7 @@ static void lupine_discard_pending_log_callbacks(conn_t *conn) {
 
 #if CUDA_VERSION >= 12090
 static std::mutex &lupine_logs_callback_mutex() {
-  static auto *mutex = new std::mutex();
-  return *mutex;
+  return lupine_leaked<std::mutex>([] {});
 }
 
 struct lupine_logs_callback_route {
@@ -7522,9 +6099,9 @@ struct lupine_logs_callback_route {
 
 static std::unordered_map<CUlogsCallbackHandle, lupine_logs_callback_route> &
 lupine_logs_callback_routes() {
-  static auto *routes = new std::unordered_map<CUlogsCallbackHandle,
-                                               lupine_logs_callback_route>();
-  return *routes;
+  return lupine_leaked<
+      std::unordered_map<CUlogsCallbackHandle, lupine_logs_callback_route>>(
+      [] {});
 }
 
 extern "C" CUresult cuLogsRegisterCallback(CUlogsCallback callbackFunc,
@@ -7596,9 +6173,8 @@ extern "C" CUresult cuLogsUnregisterCallback(CUlogsCallbackHandle callback) {
         rpc_write(conn, &server_callback, sizeof(server_callback)) < 0 ||
         rpc_wait_for_response(conn) < 0 ||
         rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-        rpc_read_end(conn) < 0) {
+        rpc_read_end(conn) < 0)
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
   }
 
   if (return_value == CUDA_SUCCESS) {
@@ -7643,11 +6219,9 @@ struct lupine_stream_capture_entry {
 };
 static std::atomic<uint64_t> lupine_stream_capture_epoch{0};
 
-static libcuckoo::cuckoohash_map<CUstream, lupine_stream_capture_entry> &
-lupine_stream_capture_cache() {
-  static auto *cache =
-      new libcuckoo::cuckoohash_map<CUstream, lupine_stream_capture_entry>();
-  return *cache;
+static auto &lupine_stream_capture_cache() {
+  return lupine_leaked<lupine_conc_map<CUstream, lupine_stream_capture_entry>>(
+      [] {});
 }
 
 static CUresult lupine_cuStreamGetCaptureInfo(
@@ -7726,7 +6300,8 @@ static CUresult lupine_cuStreamGetCaptureInfo(
   conn_t *conn = lupine_route_remote_conn(route);
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, LUPINE_RPC_cuStreamGetCaptureInfo_v3) < 0 ||
+      lupine_rpc_start_on_stream(conn, LUPINE_RPC_cuStreamGetCaptureInfo_v3,
+                                 stream) < 0 ||
       rpc_write(conn, &stream, sizeof(stream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &status, sizeof(status)) < 0 ||
@@ -7841,11 +6416,9 @@ cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode) {
   }
   for (int i = 0; i < rpc_size(); ++i) {
     conn_t *conn = rpc_client_get_connection(i);
-    uint64_t async_sequence = 0;
     if (lupine_prepare_rpc(conn) < 0 ||
-        rpc_write_start_async_request(
-            conn, RPC_cuThreadExchangeStreamCaptureMode, &async_sequence) < 0 ||
-        rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+        rpc_write_start_request(conn, RPC_cuThreadExchangeStreamCaptureMode) <
+            0 ||
         rpc_write(conn, &requested, sizeof(requested)) < 0 ||
         rpc_write_end(conn) < 0) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7854,11 +6427,8 @@ cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode) {
   return CUDA_SUCCESS;
 }
 
-extern "C" CUresult cuStreamIsCapturing(CUstream hStream,
-                                        CUstreamCaptureStatus *captureStatus) {
-  if (captureStatus == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
+bool lupine_try_cached_stream_is_capturing(
+    CUstream hStream, CUstreamCaptureStatus *captureStatus) {
   // Libraries poll capture state on the launch path. While this client has no
   // capture outstanding, a stream it knows cannot be capturing, and a stream
   // seen capturing stays so until a capture ends, so answer both without a
@@ -7866,114 +6436,15 @@ extern "C" CUresult cuStreamIsCapturing(CUstream hStream,
   if (lupine_active_stream_captures.load() == 0 &&
       lupine_stream_handle_is_known(hStream)) {
     *captureStatus = CU_STREAM_CAPTURE_STATUS_NONE;
-    return CUDA_SUCCESS;
+    return true;
   }
   lupine_stream_capture_entry cached;
   if (lupine_stream_capture_cache().find(hStream, cached) &&
       cached.epoch == lupine_stream_capture_epoch.load()) {
     *captureStatus = CU_STREAM_CAPTURE_STATUS_ACTIVE;
-    return CUDA_SUCCESS;
+    return true;
   }
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuStreamIsCapturing", hStream,
-                                    captureStatus);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamIsCapturing) < 0 ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, captureStatus, sizeof(CUstreamCaptureStatus)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, captureStatus, sizeof(CUstreamCaptureStatus)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
-extern "C" CUresult cuStreamBeginCapture_v2(CUstream hStream,
-                                            CUstreamCaptureMode mode) {
-  lupine_materialize_host_allocations();
-  lupine_capture_begin_guard capture_guard;
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return capture_guard.complete(
-        lupine_call_real_cuda_fn("cuStreamBeginCapture_v2", hStream, mode));
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamBeginCapture_v2) < 0 ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, &mode, sizeof(CUstreamCaptureMode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return capture_guard.complete(CUDA_ERROR_DEVICE_UNAVAILABLE);
-  }
-  return capture_guard.complete(return_value);
-}
-
-extern "C" CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value =
-        lupine_call_real_cuda_fn("cuStreamEndCapture", hStream, phGraph);
-    if (return_value == CUDA_SUCCESS && phGraph != nullptr) {
-      lupine_note_graph_owner_route(*phGraph, route);
-    }
-    return lupine_complete_stream_end_capture(return_value);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUgraph *phGraph_null_check;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamEndCapture) < 0 ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, &phGraph, sizeof(CUgraph *)) < 0 ||
-      (phGraph != nullptr && rpc_write(conn, phGraph, sizeof(CUgraph)) < 0) ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &phGraph_null_check, sizeof(CUgraph *)) < 0 ||
-      (phGraph_null_check && rpc_read(conn, phGraph, sizeof(CUgraph)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && phGraph != nullptr) {
-    lupine_note_graph_owner_route(*phGraph, route);
-  }
-  return lupine_complete_stream_end_capture(return_value);
-}
-
-#ifdef cuStreamBeginCapture
-#undef cuStreamBeginCapture
-#endif
-extern "C" CUresult cuStreamBeginCapture(CUstream hStream,
-                                         CUstreamCaptureMode mode) {
-  return cuStreamBeginCapture_v2(hStream, mode);
-}
-
-#ifdef cuStreamEndCapture_ptsz
-#undef cuStreamEndCapture_ptsz
-#endif
-extern "C" CUresult cuStreamEndCapture_ptsz(CUstream hStream,
-                                            CUgraph *phGraph) {
-  return cuStreamEndCapture(hStream, phGraph);
-}
-
-#ifdef cuStreamIsCapturing_ptsz
-#undef cuStreamIsCapturing_ptsz
-#endif
-extern "C" CUresult
-cuStreamIsCapturing_ptsz(CUstream hStream,
-                         CUstreamCaptureStatus *captureStatus) {
-  return cuStreamIsCapturing(hStream, captureStatus);
+  return false;
 }
 
 extern "C" CUresult cuStreamGetCaptureInfo_v3(
@@ -8019,6 +6490,7 @@ cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph,
   if (status != CUDA_SUCCESS) {
     return status;
   }
+  lupine_materialize_host_allocations();
   lupine_capture_begin_guard capture_guard;
   lupine_route route =
       hGraph != nullptr ? lupine_route_for_graph(hGraph)
@@ -8048,55 +6520,9 @@ cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph,
   return capture_guard.complete(return_value);
 }
 
-extern "C" CUresult cuStreamUpdateCaptureDependencies_v2(
-    CUstream hStream, CUgraphNode *dependencies,
-    const CUgraphEdgeData *dependencyData, size_t numDependencies,
-    unsigned int flags) {
-  if (dependencyData != nullptr) {
-    return CUDA_ERROR_NOT_SUPPORTED;
-  }
-  CUresult status =
-      lupine_validate_graph_dependencies(dependencies, numDependencies);
-  if (status != CUDA_SUCCESS) {
-    return status;
-  }
-  lupine_route route = hStream != nullptr ? lupine_route_for_stream(hStream)
-                                          : lupine_route_for_default();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuStreamUpdateCaptureDependencies_v2",
-                                    hStream, dependencies, dependencyData,
-                                    numDependencies, flags);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamUpdateCaptureDependencies_v2) <
-          0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      lupine_queue_graph_dependencies(conn, dependencies, &numDependencies) !=
-          CUDA_SUCCESS ||
-      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return return_value;
-}
-
 #ifdef cuStreamUpdateCaptureDependencies
 #undef cuStreamUpdateCaptureDependencies
 #endif
-#if CUDA_VERSION >= 13000
-extern "C" CUresult
-cuStreamUpdateCaptureDependencies(CUstream hStream, CUgraphNode *dependencies,
-                                  const CUgraphEdgeData *dependencyData,
-                                  size_t numDependencies, unsigned int flags) {
-  return cuStreamUpdateCaptureDependencies_v2(
-      hStream, dependencies, dependencyData, numDependencies, flags);
-}
-#else
 extern "C" CUresult cuStreamUpdateCaptureDependencies(CUstream hStream,
                                                       CUgraphNode *dependencies,
                                                       size_t numDependencies,
@@ -8104,36 +6530,32 @@ extern "C" CUresult cuStreamUpdateCaptureDependencies(CUstream hStream,
   return cuStreamUpdateCaptureDependencies_v2(hStream, dependencies, nullptr,
                                               numDependencies, flags);
 }
-#endif
 
-#if CUDA_VERSION >= 13000
-extern "C" CUresult cuStreamUpdateCaptureDependencies_ptsz(
-    CUstream hStream, CUgraphNode *dependencies,
-    const CUgraphEdgeData *dependencyData, size_t numDependencies,
-    unsigned int flags) {
-  return cuStreamUpdateCaptureDependencies_v2(
-      hStream, dependencies, dependencyData, numDependencies, flags);
-}
-#else
 extern "C" CUresult cuStreamUpdateCaptureDependencies_ptsz(
     CUstream hStream, CUgraphNode *dependencies, size_t numDependencies,
     unsigned int flags) {
   return cuStreamUpdateCaptureDependencies_v2(hStream, dependencies, nullptr,
                                               numDependencies, flags);
 }
-#endif
 
-static bool lupine_uuid_equals(const CUuuid *uuid, const unsigned char *bytes) {
-  return uuid != nullptr && memcmp(uuid->bytes, bytes, 16) == 0;
+static CUresult lupine_cudart_load_cubin_ext(CUmodule *module,
+                                             const void *fatbin, void *arg3,
+                                             void *arg4, unsigned int arg5,
+                                             const char *tag) {
+  if (arg3 != nullptr || arg4 != nullptr || arg5 != 0) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  CUresult result = cuModuleLoadData(module, fatbin);
+  LUPINE_TRACE_LOG("LUPINE cudart "
+                   << tag << " result=" << static_cast<int>(result)
+                   << " module=" << (module == nullptr ? nullptr : *module));
+  return result;
 }
 
 extern "C" CUresult lupine_cudart_get_module_from_cubin(CUmodule *module,
                                                         const void *fatbin) {
-  CUresult result = cuModuleLoadData(module, fatbin);
-  LUPINE_TRACE_LOG("LUPINE cudart get_module_from_cubin result="
-                   << static_cast<int>(result)
-                   << " module=" << (module == nullptr ? nullptr : *module));
-  return result;
+  return lupine_cudart_load_cubin_ext(module, fatbin, nullptr, nullptr, 0,
+                                      "get_module_from_cubin");
 }
 
 extern "C" CUresult lupine_cudart_get_primary_context(CUcontext *ctx,
@@ -8149,23 +6571,14 @@ extern "C" CUresult
 lupine_cudart_get_module_from_cubin_ext1(CUmodule *module, const void *fatbin,
                                          void *arg3, void *arg4,
                                          unsigned int arg5) {
-  if (arg3 != nullptr || arg4 != nullptr || arg5 != 0) {
-    return CUDA_ERROR_NOT_SUPPORTED;
-  }
-  CUresult result = cuModuleLoadData(module, fatbin);
-  LUPINE_TRACE_LOG("LUPINE cudart get_module_from_cubin_ext1 result="
-                   << static_cast<int>(result)
-                   << " module=" << (module == nullptr ? nullptr : *module));
-  return result;
+  return lupine_cudart_load_cubin_ext(module, fatbin, arg3, arg4, arg5,
+                                      "get_module_from_cubin_ext1");
 }
 
 extern "C" void lupine_cudart_noop_size_arg(size_t) {}
-
-extern "C" uintptr_t lupine_dark_return_zero() { return 0; }
-
-extern "C" uintptr_t lupine_dark_return_zero_1(const void *) { return 0; }
-
-extern "C" uintptr_t lupine_dark_return_zero_2(const void *, const void *) {
+extern "C" uintptr_t lupine_stub_return_zero() { return 0; }
+extern "C" uintptr_t lupine_stub_return_zero_1(const void *) { return 0; }
+extern "C" uintptr_t lupine_stub_return_zero_2(const void *, const void *) {
   return 0;
 }
 
@@ -8173,30 +6586,15 @@ extern "C" CUresult
 lupine_cudart_get_module_from_cubin_ext2(const void *fatbin, CUmodule *module,
                                          void *arg3, void *arg4,
                                          unsigned int arg5) {
-  if (arg3 != nullptr || arg4 != nullptr || arg5 != 0) {
-    return CUDA_ERROR_NOT_SUPPORTED;
-  }
-  CUresult result = cuModuleLoadData(module, fatbin);
-  LUPINE_TRACE_LOG("LUPINE cudart get_module_from_cubin_ext2 result="
-                   << static_cast<int>(result)
-                   << " module=" << (module == nullptr ? nullptr : *module));
-  return result;
+  return lupine_cudart_load_cubin_ext(module, fatbin, arg3, arg4, arg5,
+                                      "get_module_from_cubin_ext2");
 }
 
 extern "C" CUresult lupine_cudart_load_compilers() { return CUDA_SUCCESS; }
 
-extern "C" void lupine_dark_get_unknown_buffer1(void **ptr, size_t *size) {
-  static unsigned char buffer[1024] = {};
-  if (ptr != nullptr) {
-    *ptr = buffer;
-  }
-  if (size != nullptr) {
-    *size = sizeof(buffer);
-  }
-}
-
-extern "C" void lupine_dark_get_unknown_buffer2(void **ptr, size_t *size) {
-  static unsigned char buffer[14] = {};
+template <size_t N>
+static void lupine_stub_static_buffer(void **ptr, size_t *size) {
+  static unsigned char buffer[N] = {};
   if (ptr != nullptr) {
     *ptr = buffer;
   }
@@ -8213,24 +6611,16 @@ struct lupine_context_storage_value {
   lupine_context_storage_dtor_t dtor;
 };
 
-using lupine_context_storage_key = std::pair<CUcontext, void *>;
-
-struct lupine_context_storage_key_hash {
-  size_t operator()(const lupine_context_storage_key &value) const {
-    return std::hash<CUcontext>{}(value.first) ^
-           (std::hash<void *>{}(value.second) << 1);
-  }
+struct lupine_ctx_storage_t {
+  std::atomic<size_t> count{0};
+  std::mutex mu;
+  std::unordered_map<CUcontext,
+                     std::unordered_map<void *, lupine_context_storage_value>>
+      map;
 };
 
-static libcuckoo::cuckoohash_map<lupine_context_storage_key,
-                                 lupine_context_storage_value,
-                                 lupine_context_storage_key_hash> &
-lupine_context_storage() {
-  static auto *storage =
-      new libcuckoo::cuckoohash_map<lupine_context_storage_key,
-                                    lupine_context_storage_value,
-                                    lupine_context_storage_key_hash>();
-  return *storage;
+static auto &lupine_context_storage() {
+  return lupine_leaked<lupine_ctx_storage_t>([] {});
 }
 
 // A destroyed context takes its context-local storage with it, and the server
@@ -8239,25 +6629,21 @@ lupine_context_storage() {
 // the lookup misses, so an entry that outlives its context is the difference
 // between a reset device coming back and staying broken.
 static void lupine_forget_context_local_storage(CUcontext ctx) {
-  if (ctx == nullptr) {
+  auto &cs = lupine_context_storage();
+  if (ctx == nullptr || cs.count.load(std::memory_order_acquire) == 0)
     return;
-  }
-  auto &storage = lupine_context_storage();
-  auto locked = storage.lock_table();
-  for (auto entry = locked.begin(); entry != locked.end();) {
-    entry = entry->first.first == ctx ? locked.erase(entry) : std::next(entry);
-  }
+  std::lock_guard<std::mutex> lock(cs.mu);
+  if (cs.map.erase(ctx) != 0)
+    cs.count.store(cs.map.size(), std::memory_order_release);
 }
 
 static CUresult lupine_normalize_context(CUcontext *ctx) {
-  if (ctx == nullptr) {
+  if (ctx == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
-  }
   // (CUcontext)-1 also means the calling thread's current context.
   if (*ctx != nullptr &&
-      *ctx != reinterpret_cast<CUcontext>(~static_cast<uintptr_t>(0))) {
+      *ctx != reinterpret_cast<CUcontext>(~static_cast<uintptr_t>(0)))
     return CUDA_SUCCESS;
-  }
   *ctx = nullptr;
   return cuCtxGetCurrent(ctx);
 }
@@ -8273,16 +6659,17 @@ extern "C" CUresult
 lupine_context_local_storage_put(CUcontext ctx, void *key, void *value,
                                  lupine_context_storage_dtor_t dtor) {
   CUresult result = lupine_normalize_context(&ctx);
-  if (result != CUDA_SUCCESS) {
+  if (result != CUDA_SUCCESS)
     return result;
-  }
   result = lupine_activate_context_local_storage_context(ctx);
-  if (result != CUDA_SUCCESS) {
+  if (result != CUDA_SUCCESS)
     return result;
+  {
+    auto &cs = lupine_context_storage();
+    std::lock_guard<std::mutex> lock(cs.mu);
+    cs.map[ctx][key] = lupine_context_storage_value{value, dtor};
+    cs.count.store(cs.map.size(), std::memory_order_release);
   }
-
-  lupine_context_storage().insert_or_assign(
-      std::make_pair(ctx, key), lupine_context_storage_value{value, dtor});
   LUPINE_TRACE_LOG("LUPINE context storage put ctx=" << ctx << " key=" << key
                                                      << " value=" << value);
   return CUDA_SUCCESS;
@@ -8291,12 +6678,18 @@ lupine_context_local_storage_put(CUcontext ctx, void *key, void *value,
 extern "C" CUresult lupine_context_local_storage_delete(CUcontext ctx,
                                                         void *key) {
   CUresult result = lupine_normalize_context(&ctx);
-  if (result != CUDA_SUCCESS) {
+  if (result != CUDA_SUCCESS)
     return result;
-  }
-
-  if (!lupine_context_storage().erase(lupine_context_storage_key{ctx, key})) {
-    return CUDA_ERROR_INVALID_HANDLE;
+  {
+    auto &cs = lupine_context_storage();
+    std::lock_guard<std::mutex> lock(cs.mu);
+    auto it = cs.map.find(ctx);
+    if (it == cs.map.end() || it->second.erase(key) == 0)
+      return CUDA_ERROR_INVALID_HANDLE;
+    if (it->second.empty()) {
+      cs.map.erase(it);
+      cs.count.store(cs.map.size(), std::memory_order_release);
+    }
   }
   // The private context-local-storage destructor ABI is not stable enough to
   // invoke here; some CUDA libraries call explicit delete during their own
@@ -8308,22 +6701,25 @@ extern "C" CUresult lupine_context_local_storage_delete(CUcontext ctx,
 
 extern "C" CUresult lupine_context_local_storage_get(void **value,
                                                      CUcontext ctx, void *key) {
-  if (value == nullptr) {
+  if (value == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
-  }
   CUresult result = lupine_normalize_context(&ctx);
-  if (result != CUDA_SUCCESS) {
+  if (result != CUDA_SUCCESS)
     return result;
+  bool found = false;
+  if (auto &cs = lupine_context_storage();
+      cs.count.load(std::memory_order_acquire) != 0) {
+    std::lock_guard<std::mutex> lock(cs.mu);
+    if (auto ctx_it = cs.map.find(ctx); ctx_it != cs.map.end())
+      if (auto key_it = ctx_it->second.find(key);
+          key_it != ctx_it->second.end())
+        *value = key_it->second.value, found = true;
   }
-
-  lupine_context_storage_value stored;
-  if (!lupine_context_storage().find(lupine_context_storage_key{ctx, key},
-                                     stored)) {
+  if (!found) {
     LUPINE_TRACE_LOG(
         "LUPINE context storage get missing key ctx=" << ctx << " key=" << key);
     return CUDA_ERROR_INVALID_HANDLE;
   }
-  *value = stored.value;
   LUPINE_TRACE_LOG("LUPINE context storage get ctx=" << ctx << " key=" << key
                                                      << " value=" << *value);
   return lupine_activate_context_local_storage_context(ctx);
@@ -8483,30 +6879,18 @@ static CUresult lupine_get_device_hash_info(
   devices->reserve(count);
   for (int ordinal = 0; ordinal < count; ++ordinal) {
     CUdevice device = 0;
-    status = cuDeviceGet(&device, ordinal);
-    if (status != CUDA_SUCCESS) {
-      return status;
-    }
-
     lupine_integrity_device_hash_info info = {};
-    status = cuDeviceGetUuid_v2(&info.guid, device);
-    if (status != CUDA_SUCCESS) {
-      return status;
-    }
-    status = cuDeviceGetAttribute(&info.pci_domain,
-                                  CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, device);
-    if (status != CUDA_SUCCESS) {
-      return status;
-    }
-    status = cuDeviceGetAttribute(&info.pci_bus, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,
-                                  device);
-    if (status != CUDA_SUCCESS) {
-      return status;
-    }
-    status = cuDeviceGetAttribute(&info.pci_device,
-                                  CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, device);
-    if (status != CUDA_SUCCESS) {
-      return status;
+    for (CUresult s :
+         {cuDeviceGet(&device, ordinal), cuDeviceGetUuid_v2(&info.guid, device),
+          cuDeviceGetAttribute(&info.pci_domain,
+                               CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, device),
+          cuDeviceGetAttribute(&info.pci_bus, CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,
+                               device),
+          cuDeviceGetAttribute(&info.pci_device,
+                               CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, device)}) {
+      if (s != CUDA_SUCCESS) {
+        return s;
+      }
     }
     devices->push_back(info);
   }
@@ -8640,183 +7024,109 @@ static const void *lupine_get_cudart_export_table() {
   return table;
 }
 
-template <size_t N>
-static const void *lupine_table_start(const void *(&table)[N]) {
-  return table;
-}
-
-static const void *lupine_get_tools_tls_table() {
-  static const void *table[4] = {
-      reinterpret_cast<const void *>(sizeof(table)),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_1),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_1)};
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_tools_runtime_callback_hooks_table() {
-  static const void *table[7] = {
-      reinterpret_cast<const void *>(sizeof(table)),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_2),
-      reinterpret_cast<const void *>(&lupine_dark_get_unknown_buffer1),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_2),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_2),
-      reinterpret_cast<const void *>(&lupine_dark_return_zero_2),
-      reinterpret_cast<const void *>(&lupine_dark_get_unknown_buffer2),
-  };
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_context_local_storage_table() {
-  static const void *table[4] = {
-      reinterpret_cast<const void *>(&lupine_context_local_storage_put),
-      reinterpret_cast<const void *>(&lupine_context_local_storage_delete),
-      reinterpret_cast<const void *>(&lupine_context_local_storage_get),
-      nullptr,
-  };
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_ctx_create_bypass_table() {
-  static const void *table[2] = {
-      reinterpret_cast<const void *>(sizeof(table)),
-      reinterpret_cast<const void *>(&lupine_ctx_create_bypass)};
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_heap_access_table() {
-  static const void *table[3] = {
-      reinterpret_cast<const void *>(sizeof(table)),
-      reinterpret_cast<const void *>(&lupine_heap_alloc),
-      reinterpret_cast<const void *>(&lupine_heap_free),
-  };
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_device_extended_rt_table() {
-  static const void *table[26] = {};
-  static std::once_flag once;
-  std::call_once(once, [] {
-    const_cast<void **>(table)[0] = reinterpret_cast<void *>(sizeof(table));
-    const_cast<void **>(table)[5] =
-        reinterpret_cast<void *>(&lupine_device_get_attribute_ext);
-    const_cast<void **>(table)[13] =
-        reinterpret_cast<void *>(&lupine_device_get_something);
-  });
-  return lupine_table_start(table);
-}
-
 static const void *lupine_get_integrity_check_table() {
   static const void *table[3] = {
       reinterpret_cast<const void *>(sizeof(table)),
       reinterpret_cast<const void *>(&lupine_integrity_check),
       nullptr,
   };
-  return lupine_table_start(table);
-}
-
-static const void *lupine_get_context_checks_table() {
-  static const void *table[17] = {};
-  static std::once_flag once;
-  std::call_once(once, [] {
-    table[0] = reinterpret_cast<const void *>(sizeof(table));
-    table[1] =
-        reinterpret_cast<const void *>(&lupine_context_check_unsupported);
-    table[2] = reinterpret_cast<const void *>(&lupine_context_check);
-    table[3] = reinterpret_cast<const void *>(&lupine_context_check_fn3);
-  });
-  return lupine_table_start(table);
+  return table;
 }
 
 extern "C" CUresult cuGetExportTable(const void **ppExportTable,
                                      const CUuuid *pExportTableId) {
-  static constexpr unsigned char CUDART_INTERFACE_UUID[16] = {
-      0x6b, 0xd5, 0xfb, 0x6c, 0x5b, 0xf4, 0xe7, 0x4a,
-      0x89, 0x87, 0xd9, 0x39, 0x12, 0xfd, 0x9d, 0xf9};
-  static constexpr unsigned char TOOLS_TLS_UUID[16] = {
-      0x42, 0xd8, 0x5a, 0x81, 0x23, 0xf6, 0xcb, 0x47,
-      0x82, 0x98, 0xf6, 0xe7, 0x8a, 0x3a, 0xec, 0xdc};
-  static constexpr unsigned char TOOLS_RUNTIME_CALLBACK_HOOKS_UUID[16] = {
-      0xa0, 0x94, 0x79, 0x8c, 0x2e, 0x74, 0x2e, 0x74,
-      0x93, 0xf2, 0x08, 0x00, 0x20, 0x0c, 0x0a, 0x66};
-  static constexpr unsigned char CONTEXT_LOCAL_STORAGE_UUID[16] = {
-      0xc6, 0x93, 0x33, 0x6e, 0x11, 0x21, 0xdf, 0x11,
-      0xa8, 0xc3, 0x68, 0xf3, 0x55, 0xd8, 0x95, 0x93};
-  static constexpr unsigned char CTX_CREATE_BYPASS_UUID[16] = {
-      0x0c, 0xa5, 0x0b, 0x8c, 0x10, 0x04, 0x92, 0x9a,
-      0x89, 0xa7, 0xd0, 0xdf, 0x10, 0xe7, 0x72, 0x86};
-  static constexpr unsigned char HEAP_ACCESS_UUID[16] = {
-      0x19, 0x5b, 0xcb, 0xf4, 0xd6, 0x7d, 0x02, 0x4a,
-      0xac, 0xc5, 0x1d, 0x29, 0xce, 0xa6, 0x31, 0xae};
-  static constexpr unsigned char DEVICE_EXTENDED_RT_UUID[16] = {
-      0xb1, 0x05, 0x41, 0xe1, 0xf7, 0xc7, 0xc7, 0x4a,
-      0x9f, 0x64, 0xf2, 0x23, 0xbe, 0x99, 0xf1, 0xe2};
-  static constexpr unsigned char INTEGRITY_CHECK_UUID[16] = {
-      0xd4, 0x08, 0x20, 0x55, 0xbd, 0xe6, 0x70, 0x4b,
-      0x8d, 0x34, 0xba, 0x12, 0x3c, 0x66, 0xe1, 0xf2};
-  static constexpr unsigned char CONTEXT_CHECKS_UUID[16] = {
-      0x26, 0x3e, 0x88, 0x60, 0x7c, 0xd2, 0x61, 0x43,
-      0x92, 0xf6, 0xbb, 0xd5, 0x00, 0x6d, 0xfa, 0x7e};
+  auto fp = [](auto *f) { return reinterpret_cast<const void *>(f); };
+  auto sz = [](size_t n) { return reinterpret_cast<const void *>(n); };
+  static const void *kToolsTls[4] = {
+      sz(sizeof(kToolsTls)), fp(&lupine_stub_return_zero),
+      fp(&lupine_stub_return_zero_1), fp(&lupine_stub_return_zero_1)};
+  static const void *kToolsCbHooks[7] = {sz(sizeof(kToolsCbHooks)),
+                                         fp(&lupine_stub_return_zero_2),
+                                         fp(&lupine_stub_static_buffer<1024>),
+                                         fp(&lupine_stub_return_zero_2),
+                                         fp(&lupine_stub_return_zero_2),
+                                         fp(&lupine_stub_return_zero_2),
+                                         fp(&lupine_stub_static_buffer<14>)};
+  static const void *kCtxStorage[4] = {fp(&lupine_context_local_storage_put),
+                                       fp(&lupine_context_local_storage_delete),
+                                       fp(&lupine_context_local_storage_get),
+                                       nullptr};
+  static const void *kCtxBypass[2] = {sz(sizeof(kCtxBypass)),
+                                      fp(&lupine_ctx_create_bypass)};
+  static const void *kHeapAccess[3] = {
+      sz(sizeof(kHeapAccess)), fp(&lupine_heap_alloc), fp(&lupine_heap_free)};
+  static const auto kDevExtRt = [&] {
+    std::array<const void *, 26> t{sz(sizeof(t))};
+    t[5] = fp(&lupine_device_get_attribute_ext);
+    t[13] = fp(&lupine_device_get_something);
+    return t;
+  }();
+  static const auto kCtxChecks = [&] {
+    std::array<const void *, 17> t{
+        sz(sizeof(t)), fp(&lupine_context_check_unsupported),
+        fp(&lupine_context_check), fp(&lupine_context_check_fn3)};
+    return t;
+  }();
+  struct export_entry {
+    unsigned char uuid[16];
+    const void *table;
+  };
+  const export_entry kKnownTables[] = {
+      {{0x6b, 0xd5, 0xfb, 0x6c, 0x5b, 0xf4, 0xe7, 0x4a, 0x89, 0x87, 0xd9, 0x39,
+        0x12, 0xfd, 0x9d, 0xf9},
+       lupine_get_cudart_export_table()},
+      {{0x42, 0xd8, 0x5a, 0x81, 0x23, 0xf6, 0xcb, 0x47, 0x82, 0x98, 0xf6, 0xe7,
+        0x8a, 0x3a, 0xec, 0xdc},
+       kToolsTls},
+      {{0xa0, 0x94, 0x79, 0x8c, 0x2e, 0x74, 0x2e, 0x74, 0x93, 0xf2, 0x08, 0x00,
+        0x20, 0x0c, 0x0a, 0x66},
+       kToolsCbHooks},
+      {{0xc6, 0x93, 0x33, 0x6e, 0x11, 0x21, 0xdf, 0x11, 0xa8, 0xc3, 0x68, 0xf3,
+        0x55, 0xd8, 0x95, 0x93},
+       kCtxStorage},
+      {{0x0c, 0xa5, 0x0b, 0x8c, 0x10, 0x04, 0x92, 0x9a, 0x89, 0xa7, 0xd0, 0xdf,
+        0x10, 0xe7, 0x72, 0x86},
+       kCtxBypass},
+      {{0x19, 0x5b, 0xcb, 0xf4, 0xd6, 0x7d, 0x02, 0x4a, 0xac, 0xc5, 0x1d, 0x29,
+        0xce, 0xa6, 0x31, 0xae},
+       kHeapAccess},
+      {{0xb1, 0x05, 0x41, 0xe1, 0xf7, 0xc7, 0xc7, 0x4a, 0x9f, 0x64, 0xf2, 0x23,
+        0xbe, 0x99, 0xf1, 0xe2},
+       kDevExtRt.data()},
+      {{0xd4, 0x08, 0x20, 0x55, 0xbd, 0xe6, 0x70, 0x4b, 0x8d, 0x34, 0xba, 0x12,
+        0x3c, 0x66, 0xe1, 0xf2},
+       lupine_get_integrity_check_table()},
+      {{0x26, 0x3e, 0x88, 0x60, 0x7c, 0xd2, 0x61, 0x43, 0x92, 0xf6, 0xbb, 0xd5,
+        0x00, 0x6d, 0xfa, 0x7e},
+       kCtxChecks.data()},
+  };
 
   if (pExportTableId != nullptr) {
     LUPINE_TRACE_LOG("LUPINE cuGetExportTable requested UUID: "
                      << lupine_uuid_hex(pExportTableId));
   }
-
   if (ppExportTable != nullptr) {
     *ppExportTable = nullptr;
   }
   if (ppExportTable == nullptr || pExportTableId == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  if (lupine_uuid_equals(pExportTableId, CUDART_INTERFACE_UUID)) {
-    *ppExportTable = lupine_get_cudart_export_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, TOOLS_TLS_UUID)) {
-    *ppExportTable = lupine_get_tools_tls_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, TOOLS_RUNTIME_CALLBACK_HOOKS_UUID)) {
-    *ppExportTable = lupine_get_tools_runtime_callback_hooks_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, CONTEXT_LOCAL_STORAGE_UUID)) {
-    *ppExportTable = lupine_get_context_local_storage_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, CTX_CREATE_BYPASS_UUID)) {
-    *ppExportTable = lupine_get_ctx_create_bypass_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, HEAP_ACCESS_UUID)) {
-    *ppExportTable = lupine_get_heap_access_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, DEVICE_EXTENDED_RT_UUID)) {
-    *ppExportTable = lupine_get_device_extended_rt_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, INTEGRITY_CHECK_UUID)) {
-    *ppExportTable = lupine_get_integrity_check_table();
-    return CUDA_SUCCESS;
-  }
-  if (lupine_uuid_equals(pExportTableId, CONTEXT_CHECKS_UUID)) {
-    *ppExportTable = lupine_get_context_checks_table();
-    return CUDA_SUCCESS;
-  }
-  {
-    const void *private_table =
-        lupine_remote_private_export_table(pExportTableId);
-    if (private_table != nullptr) {
-      *ppExportTable = private_table;
+  for (const auto &entry : kKnownTables) {
+    if (memcmp(pExportTableId->bytes, entry.uuid, 16) == 0) {
+      *ppExportTable = entry.table;
       return CUDA_SUCCESS;
     }
   }
-  if (lupine_stub_private_exports_enabled()) {
-    const void *private_table =
-        lupine_private_export_table_from_env(pExportTableId);
-    if (private_table != nullptr) {
+  if (const void *private_table =
+          lupine_remote_private_export_table(pExportTableId)) {
+    *ppExportTable = private_table;
+    return CUDA_SUCCESS;
+  }
+  static const bool stub_private_exports =
+      lupine_env_flag("LUPINE_STUB_PRIVATE_EXPORTS", false);
+  if (stub_private_exports) {
+    if (const void *private_table =
+            lupine_private_export_table_from_env(pExportTableId)) {
       *ppExportTable = private_table;
       return CUDA_SUCCESS;
     }
@@ -8836,61 +7146,42 @@ static void *lupine_make_missing_stub(const char *symbol) {
     return existing->second;
   }
 
-#if defined(__x86_64__) || defined(_M_X64)
-  constexpr size_t stub_size = 22;
-#else
-  constexpr size_t stub_words = 9;
-  constexpr size_t stub_size = stub_words * sizeof(uint32_t);
-#endif
-  unsigned char *code = static_cast<unsigned char *>(
-      mmap(nullptr, stub_size, PROT_READ | PROT_WRITE | PROT_EXEC,
-           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  if (code == MAP_FAILED) {
-    return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
-  }
-
   char *stable_symbol = strdup(symbol);
   void *handler = reinterpret_cast<void *>(&lupine_missing_driver_api_called);
+#if defined(_WIN32) || defined(__x86_64__)
+  // Microsoft x64 passes the first argument in rcx (0xb9), SysV x86-64 in rdi
+  // (0xbf).
+  unsigned char code[22];
+  code[0] = 0x48;
 #if defined(_WIN32)
-  // Microsoft x64 passes the first argument in rcx.
-  code[0] = 0x48;
   code[1] = 0xb9;
-  memcpy(code + 2, &stable_symbol, sizeof(stable_symbol));
-  code[10] = 0x48;
-  code[11] = 0xb8;
-  memcpy(code + 12, &handler, sizeof(handler));
-  code[20] = 0xff;
-  code[21] = 0xe0;
-#elif defined(__x86_64__)
-  code[0] = 0x48;
+#else
   code[1] = 0xbf;
+#endif
   memcpy(code + 2, &stable_symbol, sizeof(stable_symbol));
   code[10] = 0x48;
   code[11] = 0xb8;
   memcpy(code + 12, &handler, sizeof(handler));
   code[20] = 0xff;
   code[21] = 0xe0;
+  void *stub = lupine_publish_exec_stub(code, sizeof(code));
 #else
   // AAPCS64 mirror of the x86-64 stub above: overwrite the first argument
   // register with the symbol name and tail-branch to the handler, discarding
   // whatever the caller passed.
   //
   //   stub(...) -> lupine_missing_driver_api_called(stable_symbol)
-  uint32_t words[stub_words];
+  uint32_t words[9];
   // x0 = stable_symbol
   lupine_a64_emit_mov_imm64(&words[0], 0,
                             reinterpret_cast<uint64_t>(stable_symbol));
   // x16 = handler (IP0 scratch, free to clobber across the tail branch)
   lupine_a64_emit_mov_imm64(&words[4], 16, reinterpret_cast<uint64_t>(handler));
   words[8] = 0xd61f0200u; // br x16
-  memcpy(code, words, stub_size);
-  // Mandatory on AArch64: make the freshly written words visible to the
-  // instruction fetcher.
-  __builtin___clear_cache(reinterpret_cast<char *>(code),
-                          reinterpret_cast<char *>(code + stub_size));
+  void *stub = lupine_publish_exec_stub(words, sizeof(words));
 #endif
-  stubs[symbol] = code;
-  return code;
+  stubs[symbol] = stub;
+  return stub;
 #else
   return reinterpret_cast<void *>(&lupine_unsupported_driver_api);
 #endif
@@ -8902,34 +7193,7 @@ static void *lupine_make_missing_stub(const char *symbol) {
     return CUDA_ERROR_NOT_SUPPORTED;                                           \
   }
 
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuCtxCreate)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuModuleLoadData)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuLibraryLoadData)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuLinkCreate)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuLinkAddData)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuLinkAddFile)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemGetInfo)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemGetAddressRange)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemHostGetDevicePointer)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemHostRegister)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemHostUnregister)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuPointerGetAttribute)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemcpyDtoHAsync)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemcpy2DUnaligned)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemcpy2DAsync)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuMemcpy3D)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGetErrorString)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGetErrorName)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphInstantiate)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuUserObjectCreate)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuStreamBeginCaptureToGraph)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuStreamGetCaptureInfo)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuStreamUpdateCaptureDependencies)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphExecKernelNodeSetParams)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphAddNode)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphNodeSetParams)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphExecNodeSetParams)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGraphConditionalHandleCreate)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuDeviceRegisterAsyncNotification)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuDeviceUnregisterAsyncNotification)
 #if CUDA_VERSION < 12090
@@ -8939,65 +7203,17 @@ LUPINE_DEFINE_UNSUPPORTED_STUB(cuLogsCurrent)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuLogsDumpToFile)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuLogsDumpToMemory)
 #endif
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGreenCtxGetId)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuCtxRecordEvent)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuCtxWaitEvent)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGreenCtxRecordEvent)
-LUPINE_DEFINE_UNSUPPORTED_STUB(cuGreenCtxWaitEvent)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuDeviceGetHostAtomicCapabilities)
 LUPINE_DEFINE_UNSUPPORTED_STUB(cuDeviceGetP2PAtomicCapabilities)
 
-#ifdef cuStreamWaitValue32
-#undef cuStreamWaitValue32
-#endif
-#ifdef cuStreamBatchMemOp
-#undef cuStreamBatchMemOp
-#endif
-extern "C" CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr,
-                                        cuuint32_t value, unsigned int flags) {
-  return cuStreamWaitValue32_v2(stream, addr, value, flags);
-}
-
-extern "C" CUresult cuStreamBatchMemOp(CUstream stream, unsigned int count,
-                                       CUstreamBatchMemOpParams *paramArray,
-                                       unsigned int flags) {
-  return cuStreamBatchMemOp_v2(stream, count, paramArray, flags);
-}
-
-extern "C" CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
-  if (pLib == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
+bool lupine_try_cached_kernel_library(CUkernel kernel, CUlibrary *pLib) {
+  std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
+  auto it = lupine_library_kernels().find(kernel);
+  if (it != lupine_library_kernels().end() && it->second.library != nullptr) {
+    *pLib = it->second.library;
+    return true;
   }
-  {
-    std::lock_guard<std::mutex> lock(lupine_library_kernel_mutex());
-    auto it = lupine_library_kernels().find(kernel);
-    if (it != lupine_library_kernels().end() && it->second.library != nullptr) {
-      *pLib = it->second.library;
-      return CUDA_SUCCESS;
-    }
-  }
-  // Only kernels handed out by cuLibraryGetKernel are recorded above. Anything
-  // else has to be resolved by whoever owns the handle, not guessed at here.
-  lupine_route route =
-      lupine_route_for_function(reinterpret_cast<CUfunction>(kernel));
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn("cuKernelGetLibrary", pLib, kernel);
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  CUresult return_value;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuKernelGetLibrary) < 0 ||
-      rpc_write(conn, &kernel, sizeof(kernel)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pLib, sizeof(*pLib)) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  if (return_value == CUDA_SUCCESS && *pLib != nullptr) {
-    lupine_note_library_owner_route(*pLib, route);
-  }
-  return return_value;
+  return false;
 }
 
 static void *lupine_get_unsupported_stub(const char *symbol) {
@@ -9005,34 +7221,7 @@ static void *lupine_get_unsupported_stub(const char *symbol) {
   static const std::unordered_map<std::string, void *> stubs = {
 #define LUPINE_STUB_ENTRY(name)                                                \
   { #name, (void *)&lupine_unsupported_##name }
-      LUPINE_STUB_ENTRY(cuCtxCreate),
-      LUPINE_STUB_ENTRY(cuModuleLoadData),
-      LUPINE_STUB_ENTRY(cuLibraryLoadData),
-      LUPINE_STUB_ENTRY(cuLinkCreate),
-      LUPINE_STUB_ENTRY(cuLinkAddData),
-      LUPINE_STUB_ENTRY(cuLinkAddFile),
-      LUPINE_STUB_ENTRY(cuMemGetInfo),
-      LUPINE_STUB_ENTRY(cuMemGetAddressRange),
-      LUPINE_STUB_ENTRY(cuMemHostGetDevicePointer),
-      LUPINE_STUB_ENTRY(cuMemHostRegister),
-      LUPINE_STUB_ENTRY(cuMemHostUnregister),
-      LUPINE_STUB_ENTRY(cuPointerGetAttribute),
-      LUPINE_STUB_ENTRY(cuMemcpyDtoHAsync),
-      LUPINE_STUB_ENTRY(cuMemcpy2DUnaligned),
-      LUPINE_STUB_ENTRY(cuMemcpy2DAsync),
-      LUPINE_STUB_ENTRY(cuMemcpy3D),
-      LUPINE_STUB_ENTRY(cuGetErrorString),
-      LUPINE_STUB_ENTRY(cuGetErrorName),
-      LUPINE_STUB_ENTRY(cuGraphInstantiate),
       LUPINE_STUB_ENTRY(cuUserObjectCreate),
-      LUPINE_STUB_ENTRY(cuStreamBeginCaptureToGraph),
-      LUPINE_STUB_ENTRY(cuStreamGetCaptureInfo),
-      LUPINE_STUB_ENTRY(cuStreamUpdateCaptureDependencies),
-      LUPINE_STUB_ENTRY(cuGraphExecKernelNodeSetParams),
-      LUPINE_STUB_ENTRY(cuGraphAddNode),
-      LUPINE_STUB_ENTRY(cuGraphNodeSetParams),
-      LUPINE_STUB_ENTRY(cuGraphExecNodeSetParams),
-      LUPINE_STUB_ENTRY(cuGraphConditionalHandleCreate),
       LUPINE_STUB_ENTRY(cuDeviceRegisterAsyncNotification),
       LUPINE_STUB_ENTRY(cuDeviceUnregisterAsyncNotification),
 #if CUDA_VERSION < 12090
@@ -9042,11 +7231,6 @@ static void *lupine_get_unsupported_stub(const char *symbol) {
       LUPINE_STUB_ENTRY(cuLogsDumpToFile),
       LUPINE_STUB_ENTRY(cuLogsDumpToMemory),
 #endif
-      LUPINE_STUB_ENTRY(cuGreenCtxGetId),
-      LUPINE_STUB_ENTRY(cuCtxRecordEvent),
-      LUPINE_STUB_ENTRY(cuCtxWaitEvent),
-      LUPINE_STUB_ENTRY(cuGreenCtxRecordEvent),
-      LUPINE_STUB_ENTRY(cuGreenCtxWaitEvent),
       LUPINE_STUB_ENTRY(cuDeviceGetHostAtomicCapabilities),
       LUPINE_STUB_ENTRY(cuDeviceGetP2PAtomicCapabilities),
 #undef LUPINE_STUB_ENTRY
@@ -9073,62 +7257,56 @@ __attribute__((destructor)) static void lupine_rpc_destructor() {
 }
 #endif
 
+// Acknowledging a callback lets queued device work resume, so the host writes
+// it made are applied on the server first, even when no application CUDA call
+// follows. The requests that sends belong to the callback.
+static int lupine_write_void_response(conn_t *conn, int request_id) {
+  void *res = nullptr;
+  return rpc_write_start_response(conn, request_id) < 0 ||
+                 rpc_write(conn, &res, sizeof(res)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
+}
+
+static int lupine_answer_callback(conn_t *conn, int request_id) {
+  rpc_begin_callback_reply(conn);
+  int flushed =
+      lupine_prepare_rpc(conn) < 0 || lupine_settle_host_flushes(conn) < 0 ? -1
+                                                                           : 0;
+  rpc_end_callback_reply();
+  return flushed < 0 ? -1 : lupine_write_void_response(conn, request_id);
+}
+
 void *rpc_client_dispatch_thread(void *arg) {
   conn_t *conn = (conn_t *)arg;
   int op;
 
+  lupine_start_dtoh_receiver(conn);
   while (true) {
     op = rpc_dispatch(conn, 1);
 
     if (op == LUPINE_SIDE_EFFECT_HOST_FUNCTION) {
-      int found = 0;
-
-      if (rpc_read(conn, &found, sizeof(found)) < 0) {
-        LUPINE_LOG_ERROR("Failed to read transfer count.");
-        goto close_connection;
-      }
-
-      for (int i = 0; i < found; ++i) {
-        if (lupine_read_deferred_rows(conn) < 0) {
-          LUPINE_LOG_ERROR("Failed to read device data from server.");
-          goto close_connection;
-        }
-      }
-
+      // Device-to-host copies the callback follows land first.
       CUhostFn callback = nullptr;
       void *user_data = nullptr;
-      if (rpc_read(conn, &callback, sizeof(callback)) < 0 ||
+      if (lupine_read_dtoh_watermark(conn) < 0 ||
+          rpc_read(conn, &callback, sizeof(callback)) < 0 ||
           rpc_read(conn, &user_data, sizeof(user_data)) < 0) {
         LUPINE_LOG_ERROR("Failed to read host callback request.");
         goto close_connection;
       }
-
       int request_id = rpc_read_end(conn);
-      if (request_id < 0) {
-        LUPINE_LOG_ERROR("Failed to finish host callback request.");
+      if (request_id < 0 || callback == nullptr) {
+        LUPINE_LOG_ERROR("Invalid host callback request.");
         goto close_connection;
       }
-      if (callback == nullptr) {
-        LUPINE_LOG_ERROR("Invalid function pointer!");
-        goto close_connection;
-      }
-
       lupine_in_host_callback = true;
+      (void)lupine_sync_mapped_device_to_host();
       callback(user_data);
       lupine_in_host_callback = false;
-
-      // Acknowledging the callback lets queued device work resume. Publish its
-      // mapped-memory writes first, even when no application CUDA call follows.
-      if (lupine_prepare_rpc(conn) < 0) {
-        LUPINE_LOG_ERROR("Failed to flush host writes from host callback.");
-        goto close_connection;
-      }
-
-      void *res = nullptr;
-      if (rpc_write_start_response(conn, request_id) < 0 ||
-          rpc_write(conn, &res, sizeof(void *)) < 0 ||
-          rpc_write_end(conn) < 0) {
-        LUPINE_LOG_ERROR("rpc_write failed. Closing connection.");
+      if (lupine_answer_callback(conn, request_id) < 0) {
+        LUPINE_LOG_ERROR("Failed to answer host callback.");
         goto close_connection;
       }
     } else if (op == LUPINE_SIDE_EFFECT_STREAM_CALLBACK) {
@@ -9136,7 +7314,7 @@ void *rpc_client_dispatch_thread(void *arg) {
       CUresult status = CUDA_ERROR_UNKNOWN;
       CUstreamCallback callback = nullptr;
       void *user_data = nullptr;
-      if (lupine_read_deferred_dtoh_copies(conn) < 0 ||
+      if (lupine_read_dtoh_watermark(conn) < 0 ||
           rpc_read(conn, &stream, sizeof(stream)) < 0 ||
           rpc_read(conn, &status, sizeof(status)) < 0 ||
           rpc_read(conn, &callback, sizeof(callback)) < 0 ||
@@ -9144,28 +7322,17 @@ void *rpc_client_dispatch_thread(void *arg) {
         LUPINE_LOG_ERROR("Failed to read stream callback request.");
         break;
       }
-
       int request_id = rpc_read_end(conn);
-      if (request_id < 0) {
+      if (request_id < 0)
         break;
-      }
-
       if (callback != nullptr) {
         lupine_in_host_callback = true;
+        (void)lupine_sync_mapped_device_to_host();
         callback(stream, status, user_data);
         lupine_in_host_callback = false;
       }
-
-      if (lupine_prepare_rpc(conn) < 0) {
-        LUPINE_LOG_ERROR("Failed to flush host writes from stream callback.");
-        break;
-      }
-
-      void *res = nullptr;
-      if (rpc_write_start_response(conn, request_id) < 0 ||
-          rpc_write(conn, &res, sizeof(void *)) < 0 ||
-          rpc_write_end(conn) < 0) {
-        LUPINE_LOG_ERROR("rpc_write failed. Closing connection.");
+      if (lupine_answer_callback(conn, request_id) < 0) {
+        LUPINE_LOG_ERROR("Failed to answer stream callback.");
         break;
       }
     } else if (op == LUPINE_SIDE_EFFECT_LOG_CALLBACK) {
@@ -9182,23 +7349,28 @@ void *rpc_client_dispatch_thread(void *arg) {
         break;
       }
 
-      std::vector<char> message;
-      try {
-        if (length == SIZE_MAX) {
-          throw std::bad_alloc();
+      char inline_msg[512];
+      std::vector<char> heap_msg;
+      char *msg_buf = inline_msg;
+      if (length >= sizeof(inline_msg)) {
+        try {
+          if (length == SIZE_MAX) {
+            throw std::bad_alloc();
+          }
+          heap_msg.resize(length + 1);
+        } catch (...) {
+          LUPINE_LOG_ERROR("Failed to allocate log callback message.");
+          break;
         }
-        message.resize(length + 1);
-      } catch (...) {
-        LUPINE_LOG_ERROR("Failed to allocate log callback message.");
-        break;
+        msg_buf = heap_msg.data();
       }
-      if ((length != 0 && rpc_read(conn, message.data(), length) < 0) ||
+      if ((length != 0 && rpc_read(conn, msg_buf, length) < 0) ||
           rpc_read(conn, &callback, sizeof(callback)) < 0 ||
           rpc_read(conn, &user_data, sizeof(user_data)) < 0) {
         LUPINE_LOG_ERROR("Failed to read log callback request.");
         break;
       }
-      message[length] = '\0';
+      msg_buf[length] = '\0';
 
       int32_t callback_stream_id = rpc_current_http2_stream(conn);
       int request_id = rpc_read_end(conn);
@@ -9212,21 +7384,28 @@ void *rpc_client_dispatch_thread(void *arg) {
       // the dispatch-thread fallback.
       if ((origin_stream_id < 0 || origin_stream_id == callback_stream_id) &&
           callback != nullptr) {
-        callback(user_data, level, message.data(), length);
-      } else if (callback != nullptr &&
-                 !lupine_pending_logs().enqueue(
-                     conn, origin_stream_id,
-                     [callback, user_data, level, length,
-                      message = std::move(message)]() mutable {
-                       callback(user_data, level, message.data(), length);
-                     })) {
-        LUPINE_LOG_ERROR("Failed to queue log callback.");
-        break;
+        callback(user_data, level, msg_buf, length);
+      } else if (callback != nullptr) {
+        if (heap_msg.empty()) {
+          try {
+            heap_msg.assign(inline_msg, inline_msg + length + 1);
+          } catch (...) {
+            LUPINE_LOG_ERROR("Failed to allocate log callback message.");
+            break;
+          }
+        }
+        if (!lupine_pending_logs().enqueue(
+                conn, origin_stream_id,
+                [callback, user_data, level, length,
+                 message = std::move(heap_msg)]() mutable {
+                  callback(user_data, level, message.data(), length);
+                })) {
+          LUPINE_LOG_ERROR("Failed to queue log callback.");
+          break;
+        }
       }
 
-      void *res = nullptr;
-      if (rpc_write_start_response(conn, request_id) < 0 ||
-          rpc_write(conn, &res, sizeof(res)) < 0 || rpc_write_end(conn) < 0) {
+      if (lupine_write_void_response(conn, request_id) < 0) {
         LUPINE_LOG_ERROR("Failed to acknowledge log callback.");
         break;
       }
@@ -9247,7 +7426,9 @@ void *rpc_client_dispatch_thread(void *arg) {
       };
       host_read read;
       const void *data = nullptr;
-      if (rpc_read(conn, &data, sizeof(data)) < 0 ||
+      // Device-to-host copies the stream ran before this read land first.
+      if (lupine_read_dtoh_watermark(conn) < 0 ||
+          rpc_read(conn, &data, sizeof(data)) < 0 ||
           rpc_read(conn, &read.width, sizeof(read.width)) < 0 ||
           rpc_read(conn, &read.rows, sizeof(read.rows)) < 0 ||
           rpc_read(conn, &read.row_stride, sizeof(read.row_stride)) < 0 ||
@@ -9267,10 +7448,14 @@ void *rpc_client_dispatch_thread(void *arg) {
         break;
       }
 
+      lupine_in_host_callback = true;
       int device_source = lupine_write_cross_route_device_source(
           conn, request_id,
           reinterpret_cast<CUdeviceptr>(data) + read.logical_offset,
           read.bytes);
+      if (device_source <= 0) {
+        lupine_in_host_callback = false;
+      }
       if (device_source < 0) {
         LUPINE_LOG_ERROR("Failed to proxy cross-route device memory.");
         break;
@@ -9281,6 +7466,7 @@ void *rpc_client_dispatch_thread(void *arg) {
 
       read.source = static_cast<const unsigned char *>(
           lupine_mapped_host_read_source(data, span));
+      lupine_in_host_callback = false;
 
       if (rpc_write_start_response(conn, request_id) < 0) {
         LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
@@ -9317,6 +7503,10 @@ void *rpc_client_dispatch_thread(void *arg) {
   }
 close_connection:
   rpc_close(conn);
+  lupine_client_transport_shutdown_bulk(conn);
+  // The receiver's reads fail with the transport; the connection is not torn
+  // down until this thread is joined.
+  lupine_join_dtoh_receiver(conn);
   return nullptr;
 }
 
@@ -9338,112 +7528,53 @@ conn_t *rpc_client_get_connection(unsigned int index) {
 int rpc_size() { return static_cast<int>(lupine_client_transport_size()); }
 
 #if CUDA_VERSION >= 12000
-extern "C" CUresult cuTensorMapEncodeTiled(
-    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+bool lupine_tensor_map_cache_lookup(
+    lupine_route route, CUtensorMapDataType tensorDataType,
     cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
     const cuuint64_t *globalStrides, const cuuint32_t *boxDim,
     const cuuint32_t *elementStrides, CUtensorMapInterleave interleave,
     CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2Promotion,
-    CUtensorMapFloatOOBfill oobFill) {
-  if (tensorMap == nullptr || tensorRank == 0 || tensorRank > 5 ||
-      globalAddress == nullptr || globalDim == nullptr || boxDim == nullptr ||
-      elementStrides == nullptr ||
-      (tensorRank > 1 && globalStrides == nullptr)) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  CUdeviceptr address_rpc = reinterpret_cast<CUdeviceptr>(globalAddress);
-  lupine_route route = lupine_route_for_deviceptr(address_rpc);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn(
-        "cuTensorMapEncodeTiled", tensorMap, tensorDataType, tensorRank,
-        globalAddress, globalDim, globalStrides, boxDim, elementStrides,
-        interleave, swizzle, l2Promotion, oobFill);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  void *remote_address =
-      reinterpret_cast<void *>(static_cast<uintptr_t>(address_rpc));
+    CUtensorMapFloatOOBfill oobFill, std::string *key, uint64_t *generation,
+    CUtensorMap *tensorMap) {
   const size_t rank_bytes_u64 = tensorRank * sizeof(cuuint64_t);
   const size_t stride_bytes = (tensorRank - 1) * sizeof(cuuint64_t);
   const size_t rank_bytes_u32 = tensorRank * sizeof(cuuint32_t);
+  auto append = [key](const auto &value) {
+    key->append(reinterpret_cast<const char *>(&value), sizeof(value));
+  };
+  append(lupine_route_identity(route));
+  append(tensorDataType);
+  append(tensorRank);
+  append(globalAddress);
+  key->append(reinterpret_cast<const char *>(globalDim), rank_bytes_u64);
+  if (stride_bytes != 0)
+    key->append(reinterpret_cast<const char *>(globalStrides), stride_bytes);
+  key->append(reinterpret_cast<const char *>(boxDim), rank_bytes_u32);
+  key->append(reinterpret_cast<const char *>(elementStrides), rank_bytes_u32);
+  append(interleave);
+  append(swizzle);
+  append(l2Promotion);
+  append(oobFill);
 
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTensorMapEncodeTiled) < 0 ||
-      rpc_write(conn, &tensorDataType, sizeof(tensorDataType)) < 0 ||
-      rpc_write(conn, &tensorRank, sizeof(tensorRank)) < 0 ||
-      rpc_write(conn, &remote_address, sizeof(remote_address)) < 0 ||
-      rpc_write(conn, globalDim, rank_bytes_u64) < 0 ||
-      (stride_bytes != 0 && rpc_write(conn, globalStrides, stride_bytes) < 0) ||
-      rpc_write(conn, boxDim, rank_bytes_u32) < 0 ||
-      rpc_write(conn, elementStrides, rank_bytes_u32) < 0 ||
-      rpc_write(conn, &interleave, sizeof(interleave)) < 0 ||
-      rpc_write(conn, &swizzle, sizeof(swizzle)) < 0 ||
-      rpc_write(conn, &l2Promotion, sizeof(l2Promotion)) < 0 ||
-      rpc_write(conn, &oobFill, sizeof(oobFill)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, tensorMap, sizeof(*tensorMap)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  std::lock_guard<std::mutex> lock(lupine_tensor_map_mutex);
+  auto cached = lupine_tensor_maps.find(*key);
+  if (cached != lupine_tensor_maps.end()) {
+    *tensorMap = cached->second;
+    return true;
   }
-  return result;
+  *generation = lupine_tensor_map_generation;
+  return false;
 }
 
-extern "C" CUresult cuTensorMapEncodeIm2col(
-    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
-    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
-    const cuuint64_t *globalStrides, const int *pixelBoxLowerCorner,
-    const int *pixelBoxUpperCorner, cuuint32_t channelsPerPixel,
-    cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
-    CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
-    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill) {
-  if (tensorMap == nullptr || tensorRank < 3 || tensorRank > 5 ||
-      globalAddress == nullptr || globalDim == nullptr ||
-      globalStrides == nullptr || pixelBoxLowerCorner == nullptr ||
-      pixelBoxUpperCorner == nullptr || elementStrides == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-
-  CUdeviceptr address_rpc = reinterpret_cast<CUdeviceptr>(globalAddress);
-  lupine_route route = lupine_route_for_deviceptr(address_rpc);
-  CUresult result = CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (lupine_route_is_local(route)) {
-    return lupine_call_real_cuda_fn(
-        "cuTensorMapEncodeIm2col", tensorMap, tensorDataType, tensorRank,
-        globalAddress, globalDim, globalStrides, pixelBoxLowerCorner,
-        pixelBoxUpperCorner, channelsPerPixel, pixelsPerColumn, elementStrides,
-        interleave, swizzle, l2Promotion, oobFill);
-  }
-
-  conn_t *conn = lupine_route_remote_conn(route);
-  const size_t rank_bytes_u64 = tensorRank * sizeof(cuuint64_t);
-  const size_t stride_bytes = (tensorRank - 1) * sizeof(cuuint64_t);
-  const size_t corner_bytes = (tensorRank - 2) * sizeof(int);
-  const size_t rank_bytes_u32 = tensorRank * sizeof(cuuint32_t);
-
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTensorMapEncodeIm2col) < 0 ||
-      rpc_write(conn, &tensorDataType, sizeof(tensorDataType)) < 0 ||
-      rpc_write(conn, &tensorRank, sizeof(tensorRank)) < 0 ||
-      rpc_write(conn, &globalAddress, sizeof(globalAddress)) < 0 ||
-      rpc_write(conn, globalDim, rank_bytes_u64) < 0 ||
-      rpc_write(conn, globalStrides, stride_bytes) < 0 ||
-      rpc_write(conn, pixelBoxLowerCorner, corner_bytes) < 0 ||
-      rpc_write(conn, pixelBoxUpperCorner, corner_bytes) < 0 ||
-      rpc_write(conn, &channelsPerPixel, sizeof(channelsPerPixel)) < 0 ||
-      rpc_write(conn, &pixelsPerColumn, sizeof(pixelsPerColumn)) < 0 ||
-      rpc_write(conn, elementStrides, rank_bytes_u32) < 0 ||
-      rpc_write(conn, &interleave, sizeof(interleave)) < 0 ||
-      rpc_write(conn, &swizzle, sizeof(swizzle)) < 0 ||
-      rpc_write(conn, &l2Promotion, sizeof(l2Promotion)) < 0 ||
-      rpc_write(conn, &oobFill, sizeof(oobFill)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, tensorMap, sizeof(*tensorMap)) < 0 ||
-      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return result;
+void lupine_tensor_map_cache_insert(std::string key, uint64_t generation,
+                                    const CUtensorMap &tensorMap) {
+  std::lock_guard<std::mutex> lock(lupine_tensor_map_mutex);
+  // Do not repopulate a cache cleared while this RPC was in flight.
+  if (generation != lupine_tensor_map_generation)
+    return;
+  if (lupine_tensor_maps.size() >= kLupineTensorMapCacheLimit)
+    lupine_tensor_maps.clear();
+  lupine_tensor_maps.insert_or_assign(std::move(key), tensorMap);
 }
 #endif
 
@@ -9456,6 +7587,17 @@ extern "C" CUresult cuGetProcAddress(const char *symbol, void **pfn,
 static const std::unordered_map<std::string, void *> &
 lupine_manual_function_map();
 
+static void *lupine_lookup_shim_symbol(const char *symbol) {
+  if (void *fn = get_function_pointer(symbol)) {
+    return fn;
+  }
+  const auto &manual_map = lupine_manual_function_map();
+  if (auto it = manual_map.find(symbol); it != manual_map.end()) {
+    return it->second;
+  }
+  return lupine_get_unsupported_stub(symbol);
+}
+
 CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
                              cuuint64_t flags,
                              CUdriverProcAddressQueryResult *symbolStatus) {
@@ -9464,179 +7606,97 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
   // without changing the name and must also use the requested API version.
   (void)flags;
 
-  if (strcmp(symbol, "cuStreamGetCaptureInfo") == 0) {
-    if (cudaVersion >= 12030) {
-      *pfn = reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3);
-    } else if (cudaVersion >= 11030) {
-      *pfn = reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v2);
-    } else {
-      *pfn = reinterpret_cast<void *>(&cuStreamGetCaptureInfo);
-    }
+  auto finish = [&](void *fn) {
+    *pfn = fn;
     if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
+      *symbolStatus = fn != nullptr ? CU_GET_PROC_ADDRESS_SUCCESS
+                                    : CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
     }
     return CUDA_SUCCESS;
+  };
+  auto match = [&](const char *name) {
+    return symbol != nullptr && strcmp(symbol, name) == 0;
+  };
+
+  if (strcmp(symbol, "cuStreamGetCaptureInfo") == 0) {
+    return finish(
+        cudaVersion >= 12030
+            ? reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3)
+            : (cudaVersion >= 11030
+                   ? reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v2)
+                   : reinterpret_cast<void *>(&cuStreamGetCaptureInfo)));
   }
 
-  auto resolve_graph_query = [&](const char *candidate, void *legacy,
-                                 void *edge_data) {
-    if (strcmp(symbol, candidate) != 0) {
-      return false;
-    }
-    *pfn = cudaVersion >= 12030 ? edge_data : legacy;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return true;
+  struct graph_query_entry {
+    const char *name;
+    void *legacy;
+    void *edge_data;
   };
-  if (resolve_graph_query("cuGraphGetEdges",
-                          reinterpret_cast<void *>(&cuGraphGetEdges),
-                          reinterpret_cast<void *>(&cuGraphGetEdges_v2)) ||
-      resolve_graph_query(
-          "cuGraphNodeGetDependencies",
-          reinterpret_cast<void *>(&cuGraphNodeGetDependencies),
-          reinterpret_cast<void *>(&cuGraphNodeGetDependencies_v2)) ||
-      resolve_graph_query(
-          "cuGraphNodeGetDependentNodes",
-          reinterpret_cast<void *>(&cuGraphNodeGetDependentNodes),
-          reinterpret_cast<void *>(&cuGraphNodeGetDependentNodes_v2))) {
-    return CUDA_SUCCESS;
+  static const graph_query_entry kGraphQueries[] = {
+      {"cuGraphGetEdges", reinterpret_cast<void *>(&cuGraphGetEdges),
+       reinterpret_cast<void *>(&cuGraphGetEdges_v2)},
+      {"cuGraphNodeGetDependencies",
+       reinterpret_cast<void *>(&cuGraphNodeGetDependencies),
+       reinterpret_cast<void *>(&cuGraphNodeGetDependencies_v2)},
+      {"cuGraphNodeGetDependentNodes",
+       reinterpret_cast<void *>(&cuGraphNodeGetDependentNodes),
+       reinterpret_cast<void *>(&cuGraphNodeGetDependentNodes_v2)},
+      {"cuGraphAddDependencies",
+       reinterpret_cast<void *>(&cuGraphAddDependencies),
+       reinterpret_cast<void *>(&cuGraphAddDependencies_v2)},
+      {"cuGraphRemoveDependencies",
+       reinterpret_cast<void *>(&cuGraphRemoveDependencies),
+       reinterpret_cast<void *>(&cuGraphRemoveDependencies_v2)},
+      {"cuStreamUpdateCaptureDependencies",
+       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies),
+       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_v2)},
+      {"cuStreamUpdateCaptureDependencies_ptsz",
+       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_ptsz),
+       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_v2)},
+  };
+  for (const auto &entry : kGraphQueries) {
+    if (strcmp(symbol, entry.name) == 0) {
+      return finish(cudaVersion >= 12030 ? entry.edge_data : entry.legacy);
+    }
   }
 
 #if CUDA_VERSION >= 13000
-  if (symbol != nullptr && cudaVersion >= 13000 &&
-      strcmp(symbol, "cuCtxGetDevice") == 0) {
-    *pfn = reinterpret_cast<void *>(&cuCtxGetDevice_v2);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (cudaVersion >= 13000 && match("cuCtxGetDevice")) {
+    return finish(reinterpret_cast<void *>(&cuCtxGetDevice_v2));
   }
-  if (symbol != nullptr && cudaVersion >= 13000 &&
-      strcmp(symbol, "cuCtxSynchronize") == 0) {
-    *pfn = reinterpret_cast<void *>(&cuCtxSynchronize_v2);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (cudaVersion >= 13000 && match("cuCtxSynchronize")) {
+    return finish(reinterpret_cast<void *>(&cuCtxSynchronize_v2));
   }
 #endif
-
-  if (symbol != nullptr && cudaVersion < 12000 &&
-      strcmp(symbol, "cuGraphInstantiate") == 0) {
-    *pfn = get_function_pointer("cuGraphInstantiate_v2");
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (cudaVersion < 12000 && match("cuGraphInstantiate")) {
+    return finish(get_function_pointer("cuGraphInstantiate_v2"));
   }
-
-  if (symbol != nullptr && strcmp(symbol, "cuGraphExecUpdate") == 0) {
-    *pfn = get_function_pointer(cudaVersion < 12000 ? "cuGraphExecUpdate"
-                                                    : "cuGraphExecUpdate_v2");
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-
-  if (strcmp(symbol, "cuFuncGetAttribute") == 0) {
-    *pfn = reinterpret_cast<void *>(&lupine_cuFuncGetAttribute_safe);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-  if (strcmp(symbol, "cuPointerGetAttributes") == 0) {
-    *pfn = reinterpret_cast<void *>(&cuPointerGetAttributes);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-  if (symbol != nullptr &&
-      strcmp(symbol, "cuOccupancyMaxActiveBlocksPerMultiprocessor") == 0) {
-    *pfn = reinterpret_cast<void *>(
-        &lupine_cuOccupancyMaxActiveBlocksPerMultiprocessor_safe);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-  if (symbol != nullptr &&
-      strcmp(symbol, "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags") ==
-          0) {
-    *pfn = reinterpret_cast<void *>(
-        &lupine_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_safe);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (match("cuGraphExecUpdate")) {
+    return finish(get_function_pointer(
+        cudaVersion < 12000 ? "cuGraphExecUpdate" : "cuGraphExecUpdate_v2"));
   }
 #if CUDA_VERSION >= 12020
-  if (symbol != nullptr && cudaVersion >= 12020 &&
-      (strcmp(symbol, "cuMemPrefetchAsync") == 0 ||
-       strcmp(symbol, "cuMemPrefetchAsync_ptsz") == 0)) {
-    *pfn = reinterpret_cast<void *>(&cuMemPrefetchAsync_v2);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (cudaVersion >= 12020 &&
+      (match("cuMemPrefetchAsync") || match("cuMemPrefetchAsync_ptsz"))) {
+    return finish(reinterpret_cast<void *>(&cuMemPrefetchAsync_v2));
   }
-  if (symbol != nullptr && cudaVersion >= 12020 &&
-      strcmp(symbol, "cuMemAdvise") == 0) {
-    *pfn = reinterpret_cast<void *>(&cuMemAdvise_v2);
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (cudaVersion >= 12020 && match("cuMemAdvise")) {
+    return finish(reinterpret_cast<void *>(&cuMemAdvise_v2));
   }
 #endif
 
-  auto it = get_function_pointer(symbol);
-  if (it != nullptr) {
-    *pfn = it;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
+  if (void *it = lupine_lookup_shim_symbol(symbol)) {
     LUPINE_TRACE_LOG("cuGetProcAddress: Mapped symbol '"
-                     << symbol << "' to function: " << *pfn);
-    return CUDA_SUCCESS;
+                     << symbol << "' to function: " << it);
+    return finish(it);
   }
-
-  const auto &manual_function_map = lupine_manual_function_map();
-  auto manual_it = manual_function_map.find(symbol);
-  if (manual_it != manual_function_map.end()) {
-    *pfn = manual_it->second;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-
-  void *unsupported_stub = lupine_get_unsupported_stub(symbol);
-  if (unsupported_stub != nullptr) {
-    *pfn = unsupported_stub;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
-  }
-
   if (strcmp(symbol, "cuGetProcAddress_v2") == 0) {
-    *pfn = (void *)&cuGetProcAddress_v2;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+    return finish(reinterpret_cast<void *>(&cuGetProcAddress_v2));
   }
   if (strcmp(symbol, "cuGetProcAddress") == 0) {
-    *pfn = cudaVersion >= 12000 ? (void *)&cuGetProcAddress_v2
-                                : (void *)&cuGetProcAddress;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+    return finish(cudaVersion >= 12000
+                      ? reinterpret_cast<void *>(&cuGetProcAddress_v2)
+                      : reinterpret_cast<void *>(&cuGetProcAddress));
   }
 
   LUPINE_TRACE_LOG("cuGetProcAddress: Symbol '"
@@ -9644,65 +7704,31 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
 
   // fall back to the real loader before creating a local missing-symbol stub
 #if defined(_WIN32)
-  *pfn = lupine_real_cuda_symbol(symbol);
-#else
-  *pfn = lupine_real_dlsym(RTLD_DEFAULT, symbol);
-#endif
-  if (*pfn != nullptr) {
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-    }
-    return CUDA_SUCCESS;
+  if (void *fn = lupine_real_cuda_symbol(symbol)) {
+    return finish(fn);
   }
-
-#if defined(_WIN32)
   void *libCudaHandle = lupine_local_libcuda_handle();
-#elif defined(__APPLE__)
-  const char *libcuda_name = "libcuda.dylib";
-  void *libCudaHandle = dlopen(libcuda_name, RTLD_NOW | RTLD_GLOBAL);
 #else
-  const char *libcuda_name = "libcuda.so";
-  void *libCudaHandle = dlopen(libcuda_name, RTLD_NOW | RTLD_GLOBAL);
-#endif
-  if (!libCudaHandle) {
-    if (lupine_stub_missing_enabled() &&
-        lupine_symbol_looks_like_driver_api(symbol)) {
-      *pfn = lupine_make_missing_stub(symbol);
-      if (symbolStatus != nullptr) {
-        *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-      }
-      return CUDA_SUCCESS;
-    }
-    *pfn = nullptr;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
-    }
-    return CUDA_SUCCESS;
+  if (void *fn = lupine_real_dlsym(RTLD_DEFAULT, symbol)) {
+    return finish(fn);
   }
-
-  *pfn = lupine_real_dlsym(libCudaHandle, symbol);
-  if (!(*pfn)) {
+#if defined(__APPLE__)
+  void *libCudaHandle = dlopen("libcuda.dylib", RTLD_NOW | RTLD_GLOBAL);
+#else
+  void *libCudaHandle = dlopen("libcuda.so", RTLD_NOW | RTLD_GLOBAL);
+#endif
+#endif
+  if (libCudaHandle != nullptr) {
+    if (void *fn = lupine_real_dlsym(libCudaHandle, symbol)) {
+      return finish(fn);
+    }
     LUPINE_TRACE_LOG("Error: Could not resolve symbol '" << symbol
                                                          << "' using dlsym.");
-    if (lupine_stub_missing_enabled() &&
-        lupine_symbol_looks_like_driver_api(symbol)) {
-      *pfn = lupine_make_missing_stub(symbol);
-      if (symbolStatus != nullptr) {
-        *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-      }
-      return CUDA_SUCCESS;
-    }
-    *pfn = nullptr;
-    if (symbolStatus != nullptr) {
-      *symbolStatus = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
-    }
-    return CUDA_SUCCESS;
   }
-
-  if (symbolStatus != nullptr) {
-    *symbolStatus = CU_GET_PROC_ADDRESS_SUCCESS;
-  }
-  return CUDA_SUCCESS;
+  return finish((lupine_stub_missing_enabled() &&
+                 lupine_symbol_looks_like_driver_api(symbol))
+                    ? lupine_make_missing_stub(symbol)
+                    : nullptr);
 }
 
 extern "C" CUresult cuGetProcAddress(const char *symbol, void **pfn,
@@ -9728,65 +7754,27 @@ extern "C" CUresult cuGetProcAddress(const char *symbol, void **pfn,
 #if defined(__GLIBC__)
 void *dlsym(void *handle, const char *name) noexcept {
   LUPINE_TRACE_LOG("dlsym: " << name);
-
   if (!lupine_symbol_looks_like_driver_api(name)) {
     return lupine_real_dlsym(handle, name);
   }
-
-  if (strcmp(name, "cuFuncGetAttribute") == 0) {
-    return reinterpret_cast<void *>(&lupine_cuFuncGetAttribute_safe);
-  }
-  if (strcmp(name, "cuPointerGetAttributes") == 0) {
-    return reinterpret_cast<void *>(&cuPointerGetAttributes);
-  }
-  if (strcmp(name, "cuOccupancyMaxActiveBlocksPerMultiprocessor") == 0) {
-    return reinterpret_cast<void *>(
-        &lupine_cuOccupancyMaxActiveBlocksPerMultiprocessor_safe);
-  }
-  if (strcmp(name, "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags") ==
-      0) {
-    return reinterpret_cast<void *>(
-        &lupine_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags_safe);
-  }
-
-  void *func = get_function_pointer(name);
-
   /** proc address function calls are basically dlsym; we should handle this
    * differently at the top level. */
   if (strcmp(name, "cuGetProcAddress_v2") == 0) {
-    return (void *)&cuGetProcAddress_v2;
+    return reinterpret_cast<void *>(&cuGetProcAddress_v2);
   }
   if (strcmp(name, "cuGetProcAddress") == 0) {
-    return (void *)&cuGetProcAddress;
+    return reinterpret_cast<void *>(&cuGetProcAddress);
   }
-
-  if (func != nullptr) {
-    // std::cout << "[dlsym] Function address from cudaFunctionMap: " << func
-    // << " " << name << std::endl;
+  if (void *func = lupine_lookup_shim_symbol(name)) {
     return func;
   }
-
-  const auto &manual_function_map = lupine_manual_function_map();
-  auto manual_it = manual_function_map.find(name);
-  if (manual_it != manual_function_map.end()) {
-    return manual_it->second;
-  }
-
-  void *unsupported_stub = lupine_get_unsupported_stub(name);
-  if (unsupported_stub != nullptr) {
-    return unsupported_stub;
-  }
-
-  if (lupine_stub_missing_enabled() &&
-      lupine_symbol_looks_like_driver_api(name)) {
-    return lupine_make_missing_stub(name);
-  }
-
-  // std::cout << "[dlsym] Falling back to real_dlsym for name: " << name <<
-  // std::endl;
-  return lupine_real_dlsym(handle, name);
+  return lupine_stub_missing_enabled() ? lupine_make_missing_stub(name)
+                                       : lupine_real_dlsym(handle, name);
 }
 #endif
+
+extern "C" CUresult cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src,
+                                  size_t ByteCount);
 
 static const std::unordered_map<std::string, void *> &
 lupine_manual_function_map() {
@@ -9798,218 +7786,39 @@ lupine_manual_function_map() {
       {"cuCtxCreate", (void *)cuCtxCreate_v2},
 #endif
       {"cuCtxCreate_v2", (void *)cuCtxCreate_v2},
-      {"cuCtxPushCurrent", (void *)cuCtxPushCurrent_v2},
-      {"cuCtxPopCurrent", (void *)cuCtxPopCurrent_v2},
-      {"cuOccupancyMaxPotentialBlockSize",
-       (void *)cuOccupancyMaxPotentialBlockSize},
-      {"cuOccupancyMaxPotentialBlockSizeWithFlags",
-       (void *)cuOccupancyMaxPotentialBlockSizeWithFlags},
-      {"cuMemExportToShareableHandle", (void *)cuMemExportToShareableHandle},
-      {"cuMemImportFromShareableHandle",
-       (void *)cuMemImportFromShareableHandle},
-      {"cuMemPoolExportToShareableHandle",
-       (void *)cuMemPoolExportToShareableHandle},
-      {"cuMemPoolImportFromShareableHandle",
-       (void *)cuMemPoolImportFromShareableHandle},
       {"cuProfilerInitialize", (void *)cuProfilerInitialize},
       {"cuProfilerStart", (void *)cuProfilerStart},
       {"cuProfilerStop", (void *)cuProfilerStop},
-      {"cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority},
-      {"cuStreamDestroy", (void *)cuStreamDestroy},
-      {"cuEventDestroy", (void *)cuEventDestroy},
-      {"cuEventDestroy_v2", (void *)cuEventDestroy_v2},
-      {"cuEventElapsedTime", (void *)cuEventElapsedTime},
-      {"cuMemPoolSetAttribute", (void *)cuMemPoolSetAttribute},
-      {"cuMemPoolGetAttribute", (void *)cuMemPoolGetAttribute},
-      {"cuStreamQuery", (void *)cuStreamQuery},
-      {"cuStreamQuery_ptsz", (void *)cuStreamQuery_ptsz},
-      {"cuMemAllocHost", (void *)cuMemAllocHost_v2},
-      {"cuMemAllocHost_v2", (void *)cuMemAllocHost_v2},
-      {"cuMemFree", (void *)cuMemFree_v2},
-      {"cuMemFree_v2", (void *)cuMemFree_v2},
-      {"cuMemFreeHost", (void *)cuMemFreeHost},
-      {"cuMemHostAlloc", (void *)cuMemHostAlloc},
-      {"cuMemHostGetDevicePointer", (void *)cuMemHostGetDevicePointer_v2},
-      {"cuMemHostGetDevicePointer_v2", (void *)cuMemHostGetDevicePointer_v2},
-      {"cuMemHostGetFlags", (void *)cuMemHostGetFlags},
       {"cuMemHostRegister", (void *)cuMemHostRegister},
       {"cuMemHostRegister_v2", (void *)cuMemHostRegister_v2},
       {"cuMemHostUnregister", (void *)cuMemHostUnregister},
-      {"cuMemGetAddressRange", (void *)cuMemGetAddressRange},
-      {"cuMemGetInfo", (void *)cuMemGetInfo},
-      {"cuMemAdvise", (void *)cuMemAdvise},
-      {"cuMemPrefetchAsync", (void *)cuMemPrefetchAsync},
-      {"cuMemPrefetchAsync_ptsz", (void *)cuMemPrefetchAsync_ptsz},
-      {"cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes},
-      {"cuArrayCreate", (void *)cuArrayCreate_v2},
-      {"cuArrayCreate_v2", (void *)cuArrayCreate_v2},
-      {"cuArray3DCreate", (void *)cuArray3DCreate_v2},
-      {"cuArray3DCreate_v2", (void *)cuArray3DCreate_v2},
-      {"cuArray3DGetDescriptor", (void *)cuArray3DGetDescriptor_v2},
-      {"cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2},
-      {"cuDeviceGetUuid", (void *)cuDeviceGetUuid_v2},
-      {"cuDeviceTotalMem", (void *)cuDeviceTotalMem_v2},
-      {"cuDevicePrimaryCtxRetain", (void *)cuDevicePrimaryCtxRetain},
-      {"cuDevicePrimaryCtxRelease", (void *)cuDevicePrimaryCtxRelease_v2},
-      {"cuDevicePrimaryCtxRelease_v2", (void *)cuDevicePrimaryCtxRelease_v2},
-      {"cuDevicePrimaryCtxSetFlags", (void *)cuDevicePrimaryCtxSetFlags_v2},
-      {"cuDevicePrimaryCtxReset", (void *)cuDevicePrimaryCtxReset_v2},
-      {"cuDevicePrimaryCtxReset_v2", (void *)cuDevicePrimaryCtxReset_v2},
-      {"cuMemcpyHtoD", (void *)cuMemcpyHtoD_v2},
-      {"cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2},
-      {"cuMemcpy", (void *)cuMemcpy},
-      {"cuMemcpy_ptds", (void *)cuMemcpy},
-      {"cuMemcpyDtoH", (void *)cuMemcpyDtoH_v2},
-      {"cuMemcpyDtoH_v2", (void *)cuMemcpyDtoH_v2},
-      {"cuMemcpyDtoA", (void *)cuMemcpyDtoA_v2},
-      {"cuMemcpyDtoA_v2", (void *)cuMemcpyDtoA_v2},
-      {"cuMemcpyAtoD", (void *)cuMemcpyAtoD_v2},
-      {"cuMemcpyAtoD_v2", (void *)cuMemcpyAtoD_v2},
-      {"cuMemcpyAtoH", (void *)cuMemcpyAtoH_v2},
-      {"cuMemcpyAtoH_v2", (void *)cuMemcpyAtoH_v2},
-      {"cuMemcpyAtoA", (void *)cuMemcpyAtoA_v2},
-      {"cuMemcpyAtoA_v2", (void *)cuMemcpyAtoA_v2},
-      {"cuMemcpy2D", (void *)cuMemcpy2D_v2},
-      {"cuMemcpy2D_v2", (void *)cuMemcpy2D_v2},
-      {"cuMemcpy2DUnaligned", (void *)cuMemcpy2DUnaligned_v2},
-      {"cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2},
-      {"cuMemcpy2DAsync", (void *)cuMemcpy2DAsync_v2},
-      {"cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2},
-      {"cuMemcpy2DAsync_ptsz", (void *)cuMemcpy2DAsync_v2},
-      {"cuMemcpy3D", (void *)cuMemcpy3D_v2},
-      {"cuMemcpy3D_v2", (void *)cuMemcpy3D_v2},
-      {"cuMemcpy3DAsync", (void *)cuMemcpy3DAsync_v2},
-      {"cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2},
-      {"cuMemcpy3DAsync_ptsz", (void *)cuMemcpy3DAsync_v2},
-      {"cuMemcpy3DPeer", (void *)cuMemcpy3DPeer},
-      {"cuMemcpy3DPeer_ptds", (void *)cuMemcpy3DPeer},
-      {"cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync},
-      {"cuMemcpy3DPeerAsync_ptsz", (void *)cuMemcpy3DPeerAsync},
-      {"cuPointerGetAttribute", (void *)cuPointerGetAttribute},
-      {"cuPointerSetAttribute", (void *)cuPointerSetAttribute},
+      {"cuMemcpy_ptds", (void *)cuMemcpy_ptds},
       {"cuGetExportTable", (void *)cuGetExportTable},
-      {"cuModuleLoad", (void *)cuModuleLoad},
-      {"cuModuleLoadData", (void *)cuModuleLoadData},
       {"cuModuleLoadFatBinary", (void *)cuModuleLoadFatBinary},
-      {"cuModuleLoadDataEx", (void *)cuModuleLoadDataEx},
-      {"cuLibraryLoadData", (void *)cuLibraryLoadData},
       {"cuLibraryLoadFromFile", (void *)cuLibraryLoadFromFile},
       {"cuLibraryGetKernelCount", (void *)cuLibraryGetKernelCount},
       {"cuLibraryEnumerateKernels", (void *)cuLibraryEnumerateKernels},
-      {"cuLinkCreate", (void *)cuLinkCreate_v2},
-      {"cuLinkAddData", (void *)cuLinkAddData_v2},
-      {"cuLinkAddFile", (void *)cuLinkAddFile_v2},
-      {"cuLaunchKernel", (void *)cuLaunchKernel},
-      {"cuLaunchKernelEx", (void *)cuLaunchKernelEx},
-      {"cuLaunchCooperativeKernel_ptsz",
-       (void *)cuLaunchCooperativeKernel_ptsz},
       {"cuMemcpyAsync", (void *)cuMemcpyAsync},
       {"cuMemcpyAsync_ptsz", (void *)cuMemcpyAsync},
-      {"cuMemcpyHtoDAsync", (void *)cuMemcpyHtoDAsync_v2},
-      {"cuMemcpyHtoDAsync_v2", (void *)cuMemcpyHtoDAsync_v2},
-      {"cuMemcpyDtoHAsync", (void *)cuMemcpyDtoHAsync_v2},
-      {"cuMemcpyDtoHAsync_v2", (void *)cuMemcpyDtoHAsync_v2},
-      {"cuMemcpyAtoHAsync", (void *)cuMemcpyAtoHAsync_v2},
-      {"cuStreamWaitValue32", (void *)cuStreamWaitValue32_v2},
-      {"cuStreamWaitValue64", (void *)cuStreamWaitValue64_v2},
-      {"cuStreamWaitEvent", (void *)cuStreamWaitEvent},
-      {"cuStreamWaitEvent_ptsz", (void *)cuStreamWaitEvent_ptsz},
-      {"cuEventRecord", (void *)cuEventRecord},
-      {"cuEventRecord_ptsz", (void *)cuEventRecord_ptsz},
-      {"cuEventRecordWithFlags", (void *)cuEventRecordWithFlags},
-      {"cuEventRecordWithFlags_ptsz", (void *)cuEventRecordWithFlags_ptsz},
-      {"cuStreamWriteValue32", (void *)cuStreamWriteValue32_v2},
-      {"cuStreamWriteValue64", (void *)cuStreamWriteValue64_v2},
-      {"cuStreamBatchMemOp", (void *)cuStreamBatchMemOp_v2},
       {"cuStreamGetCaptureInfo", (void *)cuStreamGetCaptureInfo},
       {"cuStreamGetCaptureInfo_v2", (void *)cuStreamGetCaptureInfo_v2},
       {"cuStreamGetCaptureInfo_v3", (void *)cuStreamGetCaptureInfo_v3},
-      {"cuCtxSynchronize", (void *)cuCtxSynchronize},
-      {"cuStreamSynchronize", (void *)cuStreamSynchronize},
-      {"cuStreamSynchronize_ptsz", (void *)cuStreamSynchronize_ptsz},
-      {"cuStreamGetDevice_ptsz", (void *)cuStreamGetDevice_ptsz},
-      {"cuEventQuery", (void *)cuEventQuery},
-      {"cuEventSynchronize", (void *)cuEventSynchronize},
-      {"cuGetErrorName", (void *)cuGetErrorName},
-      {"cuGetErrorString", (void *)cuGetErrorString},
-      {"cuGraphAddKernelNode", (void *)cuGraphAddKernelNode_v2},
-      {"cuGraphAddKernelNode_v2", (void *)cuGraphAddKernelNode_v2},
 #if CUDA_VERSION < 12030
       {"cuGraphGetEdges", (void *)cuGraphGetEdges},
       {"cuGraphNodeGetDependencies", (void *)cuGraphNodeGetDependencies},
       {"cuGraphNodeGetDependentNodes", (void *)cuGraphNodeGetDependentNodes},
+      {"cuGraphAddDependencies", (void *)cuGraphAddDependencies},
+      {"cuGraphRemoveDependencies", (void *)cuGraphRemoveDependencies},
+      {"cuStreamUpdateCaptureDependencies",
+       (void *)cuStreamUpdateCaptureDependencies},
+      {"cuStreamUpdateCaptureDependencies_ptsz",
+       (void *)cuStreamUpdateCaptureDependencies_ptsz},
 #endif
       {"cuGraphAddNode", (void *)cuGraphAddNode},
       {"cuGraphAddNode_v2", (void *)cuGraphAddNode_v2},
-      {"cuGraphConditionalHandleCreate",
-       (void *)cuGraphConditionalHandleCreate},
-      {"cuGraphAddMemcpyNode", (void *)cuGraphAddMemcpyNode},
-      {"cuGraphAddMemsetNode", (void *)cuGraphAddMemsetNode},
-      {"cuGraphAddHostNode", (void *)cuGraphAddHostNode},
-      {"cuGraphAddMemAllocNode", (void *)cuGraphAddMemAllocNode},
-      {"cuGraphAddMemFreeNode", (void *)cuGraphAddMemFreeNode},
-      {"cuDeviceGetGraphMemAttribute", (void *)cuDeviceGetGraphMemAttribute},
-      {"cuDeviceSetGraphMemAttribute", (void *)cuDeviceSetGraphMemAttribute},
-      {"cuGraphKernelNodeGetParams", (void *)cuGraphKernelNodeGetParams_v2},
-      {"cuGraphKernelNodeGetParams_v2", (void *)cuGraphKernelNodeGetParams_v2},
-      {"cuGraphKernelNodeSetParams", (void *)cuGraphKernelNodeSetParams_v2},
-      {"cuGraphKernelNodeSetParams_v2", (void *)cuGraphKernelNodeSetParams_v2},
-      {"cuGraphExecKernelNodeSetParams",
-       (void *)cuGraphExecKernelNodeSetParams_v2},
-      {"cuGraphExecKernelNodeSetParams_v2",
-       (void *)cuGraphExecKernelNodeSetParams_v2},
-      {"cuGraphGetNodes", (void *)cuGraphGetNodes},
-      {"cuGraphGetRootNodes", (void *)cuGraphGetRootNodes},
-      {"cuGraphAddExternalSemaphoresSignalNode",
-       (void *)cuGraphAddExternalSemaphoresSignalNode},
-      {"cuGraphExternalSemaphoresSignalNodeGetParams",
-       (void *)cuGraphExternalSemaphoresSignalNodeGetParams},
-      {"cuGraphExternalSemaphoresSignalNodeSetParams",
-       (void *)cuGraphExternalSemaphoresSignalNodeSetParams},
-      {"cuGraphExecExternalSemaphoresSignalNodeSetParams",
-       (void *)cuGraphExecExternalSemaphoresSignalNodeSetParams},
-      {"cuGraphAddExternalSemaphoresWaitNode",
-       (void *)cuGraphAddExternalSemaphoresWaitNode},
-      {"cuGraphExternalSemaphoresWaitNodeGetParams",
-       (void *)cuGraphExternalSemaphoresWaitNodeGetParams},
-      {"cuGraphExternalSemaphoresWaitNodeSetParams",
-       (void *)cuGraphExternalSemaphoresWaitNodeSetParams},
-      {"cuGraphExecExternalSemaphoresWaitNodeSetParams",
-       (void *)cuGraphExecExternalSemaphoresWaitNodeSetParams},
-      {"cuGraphAddBatchMemOpNode", (void *)cuGraphAddBatchMemOpNode},
-      {"cuGraphBatchMemOpNodeGetParams",
-       (void *)cuGraphBatchMemOpNodeGetParams},
-      {"cuGraphBatchMemOpNodeSetParams",
-       (void *)cuGraphBatchMemOpNodeSetParams},
-      {"cuGraphExecBatchMemOpNodeSetParams",
-       (void *)cuGraphExecBatchMemOpNodeSetParams},
-      {"cuGraphHostNodeGetParams", (void *)cuGraphHostNodeGetParams},
-      {"cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams},
-      {"cuGraphExecHostNodeSetParams", (void *)cuGraphExecHostNodeSetParams},
       {"cuGraphInstantiate", (void *)cuGraphInstantiate},
-      {"cuKernelGetLibrary", (void *)cuKernelGetLibrary},
-      {"cuLaunchHostFunc", (void *)cuLaunchHostFunc},
-      {"cuLaunchHostFunc_ptsz", (void *)cuLaunchHostFunc},
-      {"cuStreamAddCallback", (void *)cuStreamAddCallback},
-      {"cuStreamAddCallback_ptsz", (void *)cuStreamAddCallback},
-#if CUDA_VERSION >= 12090
-      {"cuLogsRegisterCallback", (void *)cuLogsRegisterCallback},
-      {"cuLogsUnregisterCallback", (void *)cuLogsUnregisterCallback},
-#endif
-      {"cuStreamBeginCapture", (void *)cuStreamBeginCapture_v2},
-      {"cuStreamEndCapture_ptsz", (void *)cuStreamEndCapture},
-      {"cuStreamIsCapturing_ptsz", (void *)cuStreamIsCapturing},
       {"cuStreamBeginCaptureToGraph", (void *)cuStreamBeginCaptureToGraph},
       {"cuStreamBeginCaptureToGraph_ptsz", (void *)cuStreamBeginCaptureToGraph},
-      {"cuStreamUpdateCaptureDependencies",
-       (void *)cuStreamUpdateCaptureDependencies},
-      {"cuStreamUpdateCaptureDependencies_v2",
-       (void *)cuStreamUpdateCaptureDependencies_v2},
-      {"cuStreamUpdateCaptureDependencies_ptsz",
-       (void *)cuStreamUpdateCaptureDependencies_ptsz},
-#if CUDA_VERSION >= 12000
-      {"cuTensorMapEncodeTiled", (void *)cuTensorMapEncodeTiled},
-#endif
   };
   return manual_function_map;
 }

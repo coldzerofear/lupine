@@ -103,6 +103,7 @@
 #define RPC_cuMemcpyDtoD_v2 999416204
 #define RPC_cuMemcpyDtoA_v2 206508478
 #define RPC_cuMemcpyAtoD_v2 1772736043
+#define RPC_cuMemcpyHtoA_v2 1273985994
 #define RPC_cuMemcpyAtoH_v2 595554707
 #define RPC_cuMemcpyAtoA_v2 1584872985
 #define RPC_cuMemcpy2D_v2 8262226
@@ -113,6 +114,7 @@
 #define RPC_cuMemcpyHtoDAsync_v2 625534283
 #define RPC_cuMemcpyDtoHAsync_v2 1182161886
 #define RPC_cuMemcpyDtoDAsync_v2 541239498
+#define RPC_cuMemcpyHtoAAsync_v2 1876926468
 #define RPC_cuMemcpyAtoHAsync_v2 1591028942
 #define RPC_cuMemcpy2DAsync_v2 668676181
 #define RPC_cuMemcpy3DAsync_v2 1209621355
@@ -191,6 +193,7 @@
 #define RPC_cuThreadExchangeStreamCaptureMode 1237612350
 #define RPC_cuStreamEndCapture 1177265840
 #define RPC_cuStreamIsCapturing 1190314173
+#define RPC_cuStreamUpdateCaptureDependencies_v2 434730116
 #define RPC_cuStreamAttachMemAsync 95898005
 #define RPC_cuStreamQuery 1660021658
 #define RPC_cuStreamSynchronize 1581600379
@@ -292,6 +295,8 @@
 #define RPC_cuGraphGetEdges_v2 316952113
 #define RPC_cuGraphNodeGetDependencies_v2 773232156
 #define RPC_cuGraphNodeGetDependentNodes_v2 310507977
+#define RPC_cuGraphAddDependencies_v2 1733357590
+#define RPC_cuGraphRemoveDependencies_v2 1606074400
 #define RPC_cuGraphDestroyNode 1083979368
 #define RPC_cuGraphInstantiateWithFlags 115605169
 #define RPC_cuGraphInstantiateWithParams 403780036
@@ -322,6 +327,7 @@
 #define RPC_cuGraphReleaseUserObject 127294699
 #define RPC_cuGraphNodeSetParams 886812701
 #define RPC_cuGraphExecNodeSetParams 598468608
+#define RPC_cuGraphConditionalHandleCreate 1689373620
 #define RPC_cuOccupancyMaxActiveBlocksPerMultiprocessor 949228373
 #define RPC_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags 1746375403
 #define RPC_cuOccupancyMaxPotentialBlockSize 2031689913
@@ -402,16 +408,13 @@
 #define RPC_cuLogsCurrent 1759869652
 #define RPC_cuLogsDumpToFile 995845771
 #define RPC_cuLogsDumpToMemory 330498516
+#define RPC_cuMemPrefetchAsync 596440383
+#define RPC_cuMemAdvise 2001260778
 #define RPC_cuGraphInstantiate_v2 1599532620
 #define RPC_cuGraphExecUpdate 882549126
 #define RPC_cuCtxCreate_v2 804269166
 #define RPC_cuCtxCreate_v3 1492589816
-#define RPC_cuGraphAddDependencies_v2 1733357590
 #define RPC_cuGraphAddNode_v2 1958016248
-#define RPC_cuGraphRemoveDependencies_v2 1606074400
-#define RPC_cuMemAdvise 2001260778
-#define RPC_cuMemPrefetchAsync 596440383
-#define RPC_cuStreamUpdateCaptureDependencies_v2 434730116
 #define RPC_nvmlInit_v2 2103095296
 #define RPC_nvmlInitWithFlags 1768977338
 #define RPC_nvmlShutdown 999915332
@@ -453,10 +456,14 @@
 #define RPC_nvmlDeviceGetPcieReplayCounter 348659925
 #define RPC_nvmlDeviceGetComputeRunningProcesses 1734808954
 #define RPC_nvmlDeviceGetComputeRunningProcesses_v2 337035361
+#define RPC_nvmlDeviceGetComputeRunningProcesses_v3 1662120183
+#define RPC_nvmlDeviceGetProcessUtilization 986214394
 #define RPC_nvmlDeviceGetGraphicsRunningProcesses 1362373604
 #define RPC_nvmlDeviceGetGraphicsRunningProcesses_v2 1346129566
+#define RPC_nvmlDeviceGetGraphicsRunningProcesses_v3 658210312
 #define RPC_nvmlDeviceGetMPSComputeRunningProcesses 770735307
 #define RPC_nvmlDeviceGetMPSComputeRunningProcesses_v2 182354437
+#define RPC_nvmlDeviceGetMPSComputeRunningProcesses_v3 2111419027
 #define RPC_nvmlEventSetCreate 218928397
 #define RPC_nvmlEventSetFree 1100770030
 #define RPC_nvmlEventSetWait_v2 91923698
@@ -820,7 +827,6 @@
 #define RPC_ncclParamDumpAll 8880191
 
 #define LUPINE_RPC_cuGetExportTableMetadata 565915314
-#define LUPINE_RPC_cuGraphConditionalHandleCreate 1689373620
 #define LUPINE_RPC_cuPrivateGetModuleNode 1986234018
 #define LUPINE_RPC_cuStreamBeginCaptureToGraph 1423223781
 #define LUPINE_RPC_cuStreamGetCaptureInfo_v3 1793131524
@@ -828,13 +834,14 @@
 #define LUPINE_RPC_lupineFunctionAttributeSnapshot 115640665
 #define LUPINE_RPC_lupineFunctionParamLayoutSnapshot 1930405904
 #define LUPINE_RPC_lupineManagedHostFlush 1450411892
-#define LUPINE_RPC_lupineMemcpyDtoHAsyncPinned 160311540
 #define LUPINE_RPC_lupineBulkChunk 748924565
 #define LUPINE_RPC_lupineMemcpyHtoDBulk 1887368726
 #define LUPINE_RPC_lupineBulkRead 1532818193
 #define LUPINE_RPC_lupineMemcpyDtoHBulk 1646333528
+#define LUPINE_RPC_lupineDtohPush 1025355359
 #define LUPINE_RPC_lupineStreamPoolInit 394532239
 #define LUPINE_RPC_lupineEventCreateBatch 178746252
+#define LUPINE_RPC_lupineEventNotify 1794198699
 #define LUPINE_RPC_lupineLibraryLoadBatch 1285236640
 #define LUPINE_RPC_lupineDeviceOpen 1273631741
 #define LUPINE_RPC_lupineDeviceClose 31060484

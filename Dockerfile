@@ -8,7 +8,6 @@ ARG ROCM_SDK_PLATFORM=linux/amd64
 FROM nvidia/cuda:${CUDA_VERSION}-${CUDA_IMAGE_FLAVOR}-ubuntu${UBUNTU_VERSION} AS cuda-sdk
 
 FROM --platform=${ROCM_SDK_PLATFORM} ${ROCM_SDK_IMAGE} AS rocm-sdk
-FROM ghcr.io/astral-sh/uv:0.9.18-python3.12-bookworm-slim@sha256:0b074d1ae15f5c3f1861354917d356e5afbd5a4c53c1190e81ad2f2add46e45b AS uv
 
 FROM cuda-sdk AS cuda-ops
 
@@ -63,7 +62,6 @@ FROM ubuntu:${UBUNTU_VERSION} AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG CMAKE_BUILD_TYPE=Release
-ARG LUPINE_CLIENT_BUNDLE_INPUT
 ARG CUDA_VERSION
 
 # Device operations are precompiled in their own SDK stages. The main builder
@@ -77,7 +75,6 @@ COPY --from=nvshmem-headers /opt/nvshmem/include/ /opt/nvshmem/include/
 COPY --from=cuda-sdk /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so
 COPY --from=cuda-ops /opt/lupine-precompiled-ops/ /opt/lupine-precompiled-ops/
 COPY --from=rocm-sdk /opt/rocm/include/ /opt/rocm/include/
-COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
 
 ENV CUDA_HOME=/usr/local/cuda
 
@@ -101,7 +98,6 @@ RUN cmake -S /opt/lupine -B /opt/lupine/build \
       -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
       -DLUPINE_CUDA_DRIVER_LIBRARY="${CUDA_HOME}/lib64/stubs/libcuda.so" \
       -DLUPINE_CUDA_VERSION_OVERRIDE="${CUDA_VERSION}" \
-      -DLUPINE_CLIENT_BUNDLE_INPUT="${LUPINE_CLIENT_BUNDLE_INPUT}" \
       -DLUPINE_NVSHMEM_INCLUDE_DIR=/opt/nvshmem/include \
       -DLUPINE_PRECOMPILED_OPS=/opt/lupine-precompiled-ops
 
@@ -117,10 +113,6 @@ RUN cmake --build /opt/lupine/build --parallel \
        fi
 
 FROM builder AS server-build
-
-ARG LUPINE_CLIENT_BUNDLE_INPUT
-
-RUN test -n "${LUPINE_CLIENT_BUNDLE_INPUT}"
 
 RUN cmake --build /opt/lupine/build --parallel --target lupine_driver_server
 
@@ -577,27 +569,12 @@ ARG MAX_GLIBC=2.28
 # Set to a gcc-toolset package name (e.g. gcc-toolset-13) when this CUDA
 # version's nvcc rejects the system gcc 8.5. Empty = system gcc.
 ARG GCC_TOOLSET=
-# Directory (in the build context) with the per-platform native clients to
-# embed in the server, laid out as <input>/lupine-client-<tag>/... exactly like
-# the upstream server image. Empty => no bundles embedded (endpoint 503).
-ARG LUPINE_CLIENT_BUNDLE_INPUT=
 
 ENV CUDA_HOME=/usr/local/cuda
 ENV PATH="${CUDA_HOME}/bin:${PATH}"
 
-# uv drives cmake/bundle_codegen.py, which turns each native client into the
-# embedded-bundle source compiled into the server (upstream #691).
-COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
-
-# bundle_codegen.py (run by uv to embed the client bundles) is a pure-stdlib
-# script needing only python >= 3.10. Install python3.12 and force uv to use the
-# system interpreter, so the build never reaches out to GitHub for a managed
-# CPython (that download 504'd in CI and is an unnecessary network dependency).
-ENV UV_PYTHON_PREFERENCE=only-system
-
 RUN dnf install -y --enablerepo=powertools \
         gcc gcc-c++ libstdc++-static make cmake binutils file tar gzip \
-        python3.12 \
     && if [ -n "${GCC_TOOLSET}" ]; then \
          dnf install -y "${GCC_TOOLSET}-gcc" "${GCC_TOOLSET}-gcc-c++"; \
        fi \
@@ -637,7 +614,6 @@ RUN set -eux; \
       -DLUPINE_STATIC_DEPS=ON \
       -DNGHTTP2_INCLUDE_DIR=/opt/static-deps/include \
       -DNGHTTP2_LIBRARY=/opt/static-deps/lib/libnghttp2.a \
-      -DLUPINE_CLIENT_BUNDLE_INPUT="${LUPINE_CLIENT_BUNDLE_INPUT}" \
       -DCMAKE_LIBRARY_PATH="${CUDA_HOME}/lib64/stubs"; \
     echo "==== build ===="; \
     cmake --build /opt/lupine/build-static-server --parallel "$(nproc)" \
@@ -698,9 +674,7 @@ RUN LD_LIBRARY_PATH=/probe/stubs /probe/loadprobe /probe/liblupine-server.so \
 # runtime -- the container runtime injects libcuda.so.1 into
 # /usr/local/nvidia/lib64 and this base's LD_LIBRARY_PATH + cuda-compat make it
 # resolvable, which the minimal base did not (server failed to find the driver).
-# Bigger image, but required to run. Client bundles are embedded in the binary
-# (LUPINE_CLIENT_BUNDLE_INPUT at build time, upstream #691); served over
-# HTTP/1.x on the RPC port at /.well-known/lupine/client/v1/<platform>.
+# Bigger image, but required to run.
 FROM nvidia/cuda:${CUDA_VERSION}-${CUDA_IMAGE_FLAVOR}-rockylinux8 AS server-static
 
 ARG CUDA_VERSION

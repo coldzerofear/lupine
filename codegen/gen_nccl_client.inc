@@ -4,10 +4,14 @@
 static ncclResult_t lupine_rpc_ncclMemAlloc(conn_t *conn, void **ptr,
                                             size_t size) {
   ncclResult_t return_value = rpc_error();
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclMemAlloc) < 0 ||
+  uint8_t ptr_present = ptr != nullptr;
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclMemAlloc, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &ptr_present, sizeof(uint8_t)) < 0 ||
+      (ptr_present && rpc_write(conn, ptr, sizeof(void *)) < 0) ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, ptr, sizeof(void *)) < 0 ||
+      (ptr_present && rpc_read(conn, ptr, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -16,9 +20,6 @@ static ncclResult_t lupine_rpc_ncclMemAlloc(conn_t *conn, void **ptr,
 }
 
 extern "C" ncclResult_t ncclMemAlloc(void **ptr, size_t size) {
-  if (ptr == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   ncclResult_t return_value = lupine_rpc_ncclMemAlloc(conn, ptr, size);
   if (return_value == ncclSuccess) {
@@ -30,7 +31,8 @@ extern "C" ncclResult_t ncclMemAlloc(void **ptr, size_t size) {
 #endif
 
 #if NCCL_VERSION_CODE >= 21903
-static ncclResult_t lupine_rpc_ncclMemFree(conn_t *conn, void *ptr) {
+[[maybe_unused]] static ncclResult_t lupine_rpc_ncclMemFree(conn_t *conn,
+                                                            void *ptr) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclMemFree) < 0 ||
       rpc_write(conn, &ptr, sizeof(void *)) < 0 ||
@@ -46,10 +48,14 @@ static ncclResult_t lupine_rpc_ncclMemFree(conn_t *conn, void *ptr) {
 
 static ncclResult_t lupine_rpc_ncclGetVersion(conn_t *conn, int *version) {
   ncclResult_t return_value = rpc_error();
+  uint8_t version_present = version != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclGetVersion) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGetVersion, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &version_present, sizeof(uint8_t)) < 0 ||
+      (version_present && rpc_write(conn, version, sizeof(int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, version, sizeof(int)) < 0 ||
+      (version_present && rpc_read(conn, version, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -58,9 +64,6 @@ static ncclResult_t lupine_rpc_ncclGetVersion(conn_t *conn, int *version) {
 }
 
 extern "C" ncclResult_t ncclGetVersion(int *version) {
-  if (version == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   return lupine_rpc_ncclGetVersion(conn, version);
 }
@@ -68,10 +71,16 @@ extern "C" ncclResult_t ncclGetVersion(int *version) {
 static ncclResult_t lupine_rpc_ncclGetUniqueId(conn_t *conn,
                                                ncclUniqueId *uniqueId) {
   ncclResult_t return_value = rpc_error();
+  uint8_t uniqueId_present = uniqueId != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclGetUniqueId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGetUniqueId, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &uniqueId_present, sizeof(uint8_t)) < 0 ||
+      (uniqueId_present &&
+       rpc_write(conn, uniqueId, sizeof(ncclUniqueId)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, uniqueId, sizeof(ncclUniqueId)) < 0 ||
+      (uniqueId_present &&
+       rpc_read(conn, uniqueId, sizeof(ncclUniqueId)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -80,9 +89,6 @@ static ncclResult_t lupine_rpc_ncclGetUniqueId(conn_t *conn,
 }
 
 extern "C" ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId) {
-  if (uniqueId == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   return lupine_rpc_ncclGetUniqueId(conn, uniqueId);
 }
@@ -92,6 +98,7 @@ lupine_rpc_ncclCommInitRankConfig(conn_t *conn, ncclComm_t *comm, int nranks,
                                   ncclUniqueId commId, int rank,
                                   ncclConfig_t *config) {
   ncclResult_t return_value = rpc_error();
+  uint8_t comm_present = comm != nullptr;
   uint64_t config_size = config != nullptr ? config->size : 0;
   uint32_t config_netName_len = 0;
 #if NCCL_VERSION_CODE >= 21701
@@ -108,7 +115,10 @@ lupine_rpc_ncclCommInitRankConfig(conn_t *conn, ncclComm_t *comm, int nranks,
         static_cast<uint32_t>(std::strlen(config->commName) + 1);
 #endif
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommInitRankConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommInitRankConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &comm_present, sizeof(uint8_t)) < 0 ||
+      (comm_present && rpc_write(conn, comm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &nranks, sizeof(int)) < 0 ||
       rpc_write(conn, &commId, sizeof(ncclUniqueId)) < 0 ||
       rpc_write(conn, &rank, sizeof(int)) < 0 ||
@@ -125,7 +135,7 @@ lupine_rpc_ncclCommInitRankConfig(conn_t *conn, ncclComm_t *comm, int nranks,
        rpc_write(conn, config->commName, config_commName_len) < 0) ||
 #endif
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, comm, sizeof(ncclComm_t)) < 0 ||
+      (comm_present && rpc_read(conn, comm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -136,9 +146,6 @@ lupine_rpc_ncclCommInitRankConfig(conn_t *conn, ncclComm_t *comm, int nranks,
 extern "C" ncclResult_t ncclCommInitRankConfig(ncclComm_t *comm, int nranks,
                                                ncclUniqueId commId, int rank,
                                                ncclConfig_t *config) {
-  if (comm == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   ncclResult_t return_value = lupine_rpc_ncclCommInitRankConfig(
       conn, comm, nranks, commId, rank, config);
@@ -152,13 +159,17 @@ static ncclResult_t lupine_rpc_ncclCommInitRank(conn_t *conn, ncclComm_t *comm,
                                                 int nranks, ncclUniqueId commId,
                                                 int rank) {
   ncclResult_t return_value = rpc_error();
+  uint8_t comm_present = comm != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommInitRank) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommInitRank, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &comm_present, sizeof(uint8_t)) < 0 ||
+      (comm_present && rpc_write(conn, comm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &nranks, sizeof(int)) < 0 ||
       rpc_write(conn, &commId, sizeof(ncclUniqueId)) < 0 ||
       rpc_write(conn, &rank, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, comm, sizeof(ncclComm_t)) < 0 ||
+      (comm_present && rpc_read(conn, comm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -168,9 +179,6 @@ static ncclResult_t lupine_rpc_ncclCommInitRank(conn_t *conn, ncclComm_t *comm,
 
 extern "C" ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks,
                                          ncclUniqueId commId, int rank) {
-  if (comm == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   ncclResult_t return_value =
       lupine_rpc_ncclCommInitRank(conn, comm, nranks, commId, rank);
@@ -180,19 +188,24 @@ extern "C" ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks,
   return return_value;
 }
 
-static ncclResult_t lupine_rpc_ncclCommInitAll(conn_t *conn, ncclComm_t *comm,
-                                               int ndev, const int *devlist) {
+[[maybe_unused]] static ncclResult_t
+lupine_rpc_ncclCommInitAll(conn_t *conn, ncclComm_t *comm, int ndev,
+                           const int *devlist) {
   ncclResult_t return_value = rpc_error();
+  uint8_t comm_null = comm == nullptr ? 1 : 0;
   uint8_t devlist_null = devlist == nullptr ? 1 : 0;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommInitAll) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommInitAll, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &ndev, sizeof(int)) < 0 ||
+      rpc_write(conn, &comm_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &devlist_null, sizeof(uint8_t)) < 0 ||
-      (!devlist_null && ndev * sizeof(const int) != 0 &&
-       rpc_write(conn, devlist, ndev * sizeof(const int)) < 0) ||
+      (!devlist_null && (ndev <= 0 ? 0 : ndev * sizeof(const int)) != 0 &&
+       rpc_write(conn, devlist, (ndev <= 0 ? 0 : ndev * sizeof(const int))) <
+           0) ||
       rpc_wait_for_response(conn) < 0 ||
-      (ndev * sizeof(ncclComm_t) != 0 &&
-       rpc_read(conn, comm, ndev * sizeof(ncclComm_t)) < 0) ||
+      (!comm_null && (ndev <= 0 ? 0 : ndev * sizeof(ncclComm_t)) != 0 &&
+       rpc_read(conn, comm, (ndev <= 0 ? 0 : ndev * sizeof(ncclComm_t))) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -218,41 +231,47 @@ extern "C" ncclResult_t ncclCommFinalize(ncclComm_t comm) {
   return lupine_rpc_ncclCommFinalize(conn, comm);
 }
 
-static ncclResult_t lupine_rpc_ncclCommDestroy(conn_t *conn, ncclComm_t comm) {
+static ncclResult_t lupine_rpc_ncclCommDestroy(conn_t *conn, bool submit_async,
+                                               ncclComm_t comm) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr ||
       rpc_write_start_request(conn, RPC_ncclCommDestroy) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      (submit_async ? rpc_write_end(conn) : rpc_wait_for_response(conn)) < 0 ||
+      (!submit_async &&
+       (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+        rpc_read_end(conn) < 0))) {
     return rpc_error();
   }
-  return return_value;
+  return submit_async ? ncclSuccess : return_value;
 }
 
 extern "C" ncclResult_t ncclCommDestroy(ncclComm_t comm) {
   conn_t *conn = connection_for_handle(comm);
-  ncclResult_t return_value = lupine_rpc_ncclCommDestroy(conn, comm);
+  ncclResult_t return_value =
+      lupine_rpc_ncclCommDestroy(conn, submit_async(conn), comm);
   forget_handle(comm);
   return return_value;
 }
 
-static ncclResult_t lupine_rpc_ncclCommAbort(conn_t *conn, ncclComm_t comm) {
+static ncclResult_t lupine_rpc_ncclCommAbort(conn_t *conn, bool submit_async,
+                                             ncclComm_t comm) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclCommAbort) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      (submit_async ? rpc_write_end(conn) : rpc_wait_for_response(conn)) < 0 ||
+      (!submit_async &&
+       (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
+        rpc_read_end(conn) < 0))) {
     return rpc_error();
   }
-  return return_value;
+  return submit_async ? ncclSuccess : return_value;
 }
 
 extern "C" ncclResult_t ncclCommAbort(ncclComm_t comm) {
   conn_t *conn = connection_for_handle(comm);
-  ncclResult_t return_value = lupine_rpc_ncclCommAbort(conn, comm);
+  ncclResult_t return_value =
+      lupine_rpc_ncclCommAbort(conn, submit_async(conn), comm);
   forget_handle(comm);
   return return_value;
 }
@@ -262,7 +281,8 @@ static ncclResult_t lupine_rpc_ncclCommRevoke(conn_t *conn, ncclComm_t comm,
                                               int revokeFlags) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommRevoke) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommRevoke, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &revokeFlags, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
@@ -286,6 +306,7 @@ static ncclResult_t lupine_rpc_ncclCommSplit(conn_t *conn, ncclComm_t comm,
                                              ncclComm_t *newcomm,
                                              ncclConfig_t *config) {
   ncclResult_t return_value = rpc_error();
+  uint8_t newcomm_present = newcomm != nullptr;
   uint64_t config_size = config != nullptr ? config->size : 0;
   uint32_t config_netName_len = 0;
 #if NCCL_VERSION_CODE >= 21701
@@ -301,10 +322,13 @@ static ncclResult_t lupine_rpc_ncclCommSplit(conn_t *conn, ncclComm_t comm,
     config_commName_len =
         static_cast<uint32_t>(std::strlen(config->commName) + 1);
 #endif
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclCommSplit) < 0 ||
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclCommSplit, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &color, sizeof(int)) < 0 ||
       rpc_write(conn, &key, sizeof(int)) < 0 ||
+      rpc_write(conn, &newcomm_present, sizeof(uint8_t)) < 0 ||
+      (newcomm_present && rpc_write(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &config_size, sizeof(config_size)) < 0 ||
       (config_size != 0 && rpc_write(conn, config, config_size) < 0) ||
       rpc_write(conn, &config_netName_len, sizeof(uint32_t)) < 0 ||
@@ -318,7 +342,7 @@ static ncclResult_t lupine_rpc_ncclCommSplit(conn_t *conn, ncclComm_t comm,
        rpc_write(conn, config->commName, config_commName_len) < 0) ||
 #endif
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0 ||
+      (newcomm_present && rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -329,9 +353,6 @@ static ncclResult_t lupine_rpc_ncclCommSplit(conn_t *conn, ncclComm_t comm,
 extern "C" ncclResult_t ncclCommSplit(ncclComm_t comm, int color, int key,
                                       ncclComm_t *newcomm,
                                       ncclConfig_t *config) {
-  if (newcomm == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   ncclResult_t return_value =
       lupine_rpc_ncclCommSplit(conn, comm, color, key, newcomm, config);
@@ -350,6 +371,8 @@ lupine_rpc_ncclCommShrink(conn_t *conn, ncclComm_t comm, int *excludeRanksList,
                           int excludeRanksCount, ncclComm_t *newcomm,
                           ncclConfig_t *config, int shrinkFlags) {
   ncclResult_t return_value = rpc_error();
+  uint8_t excludeRanksList_null = excludeRanksList == nullptr ? 1 : 0;
+  uint8_t newcomm_present = newcomm != nullptr;
   uint64_t config_size = config != nullptr ? config->size : 0;
   uint32_t config_netName_len = 0;
 #if NCCL_VERSION_CODE >= 21701
@@ -366,10 +389,19 @@ lupine_rpc_ncclCommShrink(conn_t *conn, ncclComm_t comm, int *excludeRanksList,
         static_cast<uint32_t>(std::strlen(config->commName) + 1);
 #endif
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommShrink) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommShrink, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &excludeRanksCount, sizeof(int)) < 0 ||
-      rpc_write(conn, excludeRanksList, excludeRanksCount * sizeof(int)) < 0 ||
+      rpc_write(conn, &excludeRanksList_null, sizeof(uint8_t)) < 0 ||
+      (!excludeRanksList_null &&
+       (excludeRanksCount <= 0 ? 0 : excludeRanksCount * sizeof(int)) != 0 &&
+       rpc_write(
+           conn, excludeRanksList,
+           (excludeRanksCount <= 0 ? 0 : excludeRanksCount * sizeof(int))) <
+           0) ||
+      rpc_write(conn, &newcomm_present, sizeof(uint8_t)) < 0 ||
+      (newcomm_present && rpc_write(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &config_size, sizeof(config_size)) < 0 ||
       (config_size != 0 && rpc_write(conn, config, config_size) < 0) ||
       rpc_write(conn, &config_netName_len, sizeof(uint32_t)) < 0 ||
@@ -384,7 +416,7 @@ lupine_rpc_ncclCommShrink(conn_t *conn, ncclComm_t comm, int *excludeRanksList,
 #endif
       rpc_write(conn, &shrinkFlags, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0 ||
+      (newcomm_present && rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -396,11 +428,6 @@ extern "C" ncclResult_t ncclCommShrink(ncclComm_t comm, int *excludeRanksList,
                                        int excludeRanksCount,
                                        ncclComm_t *newcomm,
                                        ncclConfig_t *config, int shrinkFlags) {
-  if (excludeRanksCount < 0 ||
-      (excludeRanksCount * sizeof(int) != 0 && excludeRanksList == nullptr) ||
-      newcomm == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   ncclResult_t return_value =
       lupine_rpc_ncclCommShrink(conn, comm, excludeRanksList, excludeRanksCount,
@@ -419,11 +446,17 @@ static ncclResult_t lupine_rpc_ncclCommGetUniqueId(conn_t *conn,
                                                    ncclComm_t comm,
                                                    ncclUniqueId *uniqueId) {
   ncclResult_t return_value = rpc_error();
+  uint8_t uniqueId_present = uniqueId != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommGetUniqueId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommGetUniqueId,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
+      rpc_write(conn, &uniqueId_present, sizeof(uint8_t)) < 0 ||
+      (uniqueId_present &&
+       rpc_write(conn, uniqueId, sizeof(ncclUniqueId)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, uniqueId, sizeof(ncclUniqueId)) < 0 ||
+      (uniqueId_present &&
+       rpc_read(conn, uniqueId, sizeof(ncclUniqueId)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -433,9 +466,6 @@ static ncclResult_t lupine_rpc_ncclCommGetUniqueId(conn_t *conn,
 
 extern "C" ncclResult_t ncclCommGetUniqueId(ncclComm_t comm,
                                             ncclUniqueId *uniqueId) {
-  if (uniqueId == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommGetUniqueId(conn, comm, uniqueId);
 }
@@ -450,6 +480,7 @@ static ncclResult_t lupine_rpc_ncclCommGrow(conn_t *conn, ncclComm_t comm,
                                             ncclConfig_t *config) {
   ncclResult_t return_value = rpc_error();
   uint8_t uniqueId_present = uniqueId != nullptr;
+  uint8_t newcomm_present = newcomm != nullptr;
   uint64_t config_size = config != nullptr ? config->size : 0;
   uint32_t config_netName_len = 0;
 #if NCCL_VERSION_CODE >= 21701
@@ -465,13 +496,16 @@ static ncclResult_t lupine_rpc_ncclCommGrow(conn_t *conn, ncclComm_t comm,
     config_commName_len =
         static_cast<uint32_t>(std::strlen(config->commName) + 1);
 #endif
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclCommGrow) < 0 ||
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclCommGrow, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &nRanks, sizeof(int)) < 0 ||
       rpc_write(conn, &uniqueId_present, sizeof(uint8_t)) < 0 ||
       (uniqueId_present &&
        rpc_write(conn, uniqueId, sizeof(const ncclUniqueId)) < 0) ||
       rpc_write(conn, &rank, sizeof(int)) < 0 ||
+      rpc_write(conn, &newcomm_present, sizeof(uint8_t)) < 0 ||
+      (newcomm_present && rpc_write(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &config_size, sizeof(config_size)) < 0 ||
       (config_size != 0 && rpc_write(conn, config, config_size) < 0) ||
       rpc_write(conn, &config_netName_len, sizeof(uint32_t)) < 0 ||
@@ -485,7 +519,7 @@ static ncclResult_t lupine_rpc_ncclCommGrow(conn_t *conn, ncclComm_t comm,
        rpc_write(conn, config->commName, config_commName_len) < 0) ||
 #endif
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0 ||
+      (newcomm_present && rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -497,9 +531,6 @@ extern "C" ncclResult_t ncclCommGrow(ncclComm_t comm, int nRanks,
                                      const ncclUniqueId *uniqueId, int rank,
                                      ncclComm_t *newcomm,
                                      ncclConfig_t *config) {
-  if (newcomm == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   ncclResult_t return_value = lupine_rpc_ncclCommGrow(
       conn, comm, nRanks, uniqueId, rank, newcomm, config);
@@ -517,6 +548,8 @@ static ncclResult_t lupine_rpc_ncclCommInitRankScalable(
     conn_t *conn, ncclComm_t *newcomm, int nranks, int myrank, int nId,
     ncclUniqueId *commIds, ncclConfig_t *config) {
   ncclResult_t return_value = rpc_error();
+  uint8_t newcomm_present = newcomm != nullptr;
+  uint8_t commIds_null = commIds == nullptr ? 1 : 0;
   uint64_t config_size = config != nullptr ? config->size : 0;
   uint32_t config_netName_len = 0;
 #if NCCL_VERSION_CODE >= 21701
@@ -533,11 +566,17 @@ static ncclResult_t lupine_rpc_ncclCommInitRankScalable(
         static_cast<uint32_t>(std::strlen(config->commName) + 1);
 #endif
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommInitRankScalable) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommInitRankScalable,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &newcomm_present, sizeof(uint8_t)) < 0 ||
+      (newcomm_present && rpc_write(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_write(conn, &nranks, sizeof(int)) < 0 ||
       rpc_write(conn, &myrank, sizeof(int)) < 0 ||
       rpc_write(conn, &nId, sizeof(int)) < 0 ||
-      rpc_write(conn, commIds, nId * sizeof(ncclUniqueId)) < 0 ||
+      rpc_write(conn, &commIds_null, sizeof(uint8_t)) < 0 ||
+      (!commIds_null && (nId <= 0 ? 0 : nId * sizeof(ncclUniqueId)) != 0 &&
+       rpc_write(conn, commIds, (nId <= 0 ? 0 : nId * sizeof(ncclUniqueId))) <
+           0) ||
       rpc_write(conn, &config_size, sizeof(config_size)) < 0 ||
       (config_size != 0 && rpc_write(conn, config, config_size) < 0) ||
       rpc_write(conn, &config_netName_len, sizeof(uint32_t)) < 0 ||
@@ -551,7 +590,7 @@ static ncclResult_t lupine_rpc_ncclCommInitRankScalable(
        rpc_write(conn, config->commName, config_commName_len) < 0) ||
 #endif
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0 ||
+      (newcomm_present && rpc_read(conn, newcomm, sizeof(ncclComm_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -563,10 +602,6 @@ extern "C" ncclResult_t ncclCommInitRankScalable(ncclComm_t *newcomm,
                                                  int nranks, int myrank,
                                                  int nId, ncclUniqueId *commIds,
                                                  ncclConfig_t *config) {
-  if (nId < 0 || newcomm == nullptr ||
-      (nId * sizeof(ncclUniqueId) != 0 && commIds == nullptr)) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   ncclResult_t return_value = lupine_rpc_ncclCommInitRankScalable(
       conn, newcomm, nranks, myrank, nId, commIds, config);
@@ -581,7 +616,8 @@ extern "C" ncclResult_t ncclCommInitRankScalable(ncclComm_t *newcomm,
 #if NCCL_VERSION_CODE >= 22403
 static void lupine_rpc_ncclResetDebugInit(conn_t *conn) {
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclResetDebugInit) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclResetDebugInit, RPC_SCOPE_NONE) <
+          0 ||
       rpc_wait_for_response(conn) < 0 || rpc_read_end(conn) < 0) {
     return;
   }
@@ -598,11 +634,17 @@ static ncclResult_t lupine_rpc_ncclCommGetAsyncError(conn_t *conn,
                                                      ncclComm_t comm,
                                                      ncclResult_t *asyncError) {
   ncclResult_t return_value = rpc_error();
+  uint8_t asyncError_present = asyncError != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommGetAsyncError) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommGetAsyncError,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
+      rpc_write(conn, &asyncError_present, sizeof(uint8_t)) < 0 ||
+      (asyncError_present &&
+       rpc_write(conn, asyncError, sizeof(ncclResult_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, asyncError, sizeof(ncclResult_t)) < 0 ||
+      (asyncError_present &&
+       rpc_read(conn, asyncError, sizeof(ncclResult_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -612,9 +654,6 @@ static ncclResult_t lupine_rpc_ncclCommGetAsyncError(conn_t *conn,
 
 extern "C" ncclResult_t ncclCommGetAsyncError(ncclComm_t comm,
                                               ncclResult_t *asyncError) {
-  if (asyncError == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommGetAsyncError(conn, comm, asyncError);
 }
@@ -622,10 +661,14 @@ extern "C" ncclResult_t ncclCommGetAsyncError(ncclComm_t comm,
 static ncclResult_t
 lupine_rpc_ncclCommCount(conn_t *conn, const ncclComm_t comm, int *count) {
   ncclResult_t return_value = rpc_error();
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclCommCount) < 0 ||
+  uint8_t count_present = count != nullptr;
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclCommCount, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(const ncclComm_t)) < 0 ||
+      rpc_write(conn, &count_present, sizeof(uint8_t)) < 0 ||
+      (count_present && rpc_write(conn, count, sizeof(int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, count, sizeof(int)) < 0 ||
+      (count_present && rpc_read(conn, count, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -634,9 +677,6 @@ lupine_rpc_ncclCommCount(conn_t *conn, const ncclComm_t comm, int *count) {
 }
 
 extern "C" ncclResult_t ncclCommCount(const ncclComm_t comm, int *count) {
-  if (count == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommCount(conn, comm, count);
 }
@@ -644,11 +684,15 @@ extern "C" ncclResult_t ncclCommCount(const ncclComm_t comm, int *count) {
 static ncclResult_t
 lupine_rpc_ncclCommCuDevice(conn_t *conn, const ncclComm_t comm, int *device) {
   ncclResult_t return_value = rpc_error();
+  uint8_t device_present = device != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommCuDevice) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommCuDevice, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(const ncclComm_t)) < 0 ||
+      rpc_write(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_write(conn, device, sizeof(int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, device, sizeof(int)) < 0 ||
+      (device_present && rpc_read(conn, device, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -657,9 +701,6 @@ lupine_rpc_ncclCommCuDevice(conn_t *conn, const ncclComm_t comm, int *device) {
 }
 
 extern "C" ncclResult_t ncclCommCuDevice(const ncclComm_t comm, int *device) {
-  if (device == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   ncclResult_t return_value = lupine_rpc_ncclCommCuDevice(conn, comm, device);
   if (return_value == ncclSuccess) {
@@ -671,11 +712,15 @@ extern "C" ncclResult_t ncclCommCuDevice(const ncclComm_t comm, int *device) {
 static ncclResult_t
 lupine_rpc_ncclCommUserRank(conn_t *conn, const ncclComm_t comm, int *rank) {
   ncclResult_t return_value = rpc_error();
+  uint8_t rank_present = rank != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommUserRank) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommUserRank, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(const ncclComm_t)) < 0 ||
+      rpc_write(conn, &rank_present, sizeof(uint8_t)) < 0 ||
+      (rank_present && rpc_write(conn, rank, sizeof(int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, rank, sizeof(int)) < 0 ||
+      (rank_present && rpc_read(conn, rank, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -684,9 +729,6 @@ lupine_rpc_ncclCommUserRank(conn_t *conn, const ncclComm_t comm, int *rank) {
 }
 
 extern "C" ncclResult_t ncclCommUserRank(const ncclComm_t comm, int *rank) {
-  if (rank == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommUserRank(conn, comm, rank);
 }
@@ -697,13 +739,17 @@ static ncclResult_t lupine_rpc_ncclCommRegister(conn_t *conn,
                                                 void *buff, size_t size,
                                                 void **handle) {
   ncclResult_t return_value = rpc_error();
+  uint8_t handle_present = handle != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommRegister) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommRegister, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(const ncclComm_t)) < 0 ||
       rpc_write(conn, &buff, sizeof(void *)) < 0 ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &handle_present, sizeof(uint8_t)) < 0 ||
+      (handle_present && rpc_write(conn, handle, sizeof(void *)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, handle, sizeof(void *)) < 0 ||
+      (handle_present && rpc_read(conn, handle, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -713,9 +759,6 @@ static ncclResult_t lupine_rpc_ncclCommRegister(conn_t *conn,
 
 extern "C" ncclResult_t ncclCommRegister(const ncclComm_t comm, void *buff,
                                          size_t size, void **handle) {
-  if (handle == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommRegister(conn, comm, buff, size, handle);
 }
@@ -752,7 +795,8 @@ static ncclResult_t lupine_rpc_ncclCommSuspend(conn_t *conn, ncclComm_t comm,
                                                int flags) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommSuspend) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommSuspend, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
@@ -774,7 +818,8 @@ extern "C" ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
 static ncclResult_t lupine_rpc_ncclCommResume(conn_t *conn, ncclComm_t comm) {
   ncclResult_t return_value = rpc_error();
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommResume) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommResume, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
@@ -796,12 +841,16 @@ static ncclResult_t lupine_rpc_ncclCommMemStats(conn_t *conn, ncclComm_t comm,
                                                 ncclCommMemStat_t stat,
                                                 uint64_t *value) {
   ncclResult_t return_value = rpc_error();
+  uint8_t value_present = value != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommMemStats) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommMemStats, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &stat, sizeof(ncclCommMemStat_t)) < 0 ||
+      rpc_write(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present && rpc_write(conn, value, sizeof(uint64_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, value, sizeof(uint64_t)) < 0 ||
+      (value_present && rpc_read(conn, value, sizeof(uint64_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -811,9 +860,6 @@ static ncclResult_t lupine_rpc_ncclCommMemStats(conn_t *conn, ncclComm_t comm,
 
 extern "C" ncclResult_t
 ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t *value) {
-  if (value == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommMemStats(conn, comm, stat, value);
 }
@@ -827,14 +873,18 @@ static ncclResult_t lupine_rpc_ncclCommWindowRegister(conn_t *conn,
                                                       ncclWindow_t *win,
                                                       int winFlags) {
   ncclResult_t return_value = rpc_error();
+  uint8_t win_present = win != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclCommWindowRegister) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclCommWindowRegister,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &buff, sizeof(void *)) < 0 ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &win_present, sizeof(uint8_t)) < 0 ||
+      (win_present && rpc_write(conn, win, sizeof(ncclWindow_t)) < 0) ||
       rpc_write(conn, &winFlags, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, win, sizeof(ncclWindow_t)) < 0 ||
+      (win_present && rpc_read(conn, win, sizeof(ncclWindow_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -845,9 +895,6 @@ static ncclResult_t lupine_rpc_ncclCommWindowRegister(conn_t *conn,
 extern "C" ncclResult_t ncclCommWindowRegister(ncclComm_t comm, void *buff,
                                                size_t size, ncclWindow_t *win,
                                                int winFlags) {
-  if (win == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclCommWindowRegister(conn, comm, buff, size, win,
                                            winFlags);
@@ -885,12 +932,16 @@ static ncclResult_t lupine_rpc_ncclWinGetUserPtr(conn_t *conn, ncclComm_t comm,
                                                  ncclWindow_t win,
                                                  void **outUserPtr) {
   ncclResult_t return_value = rpc_error();
+  uint8_t outUserPtr_present = outUserPtr != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclWinGetUserPtr) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclWinGetUserPtr, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &win, sizeof(ncclWindow_t)) < 0 ||
+      rpc_write(conn, &outUserPtr_present, sizeof(uint8_t)) < 0 ||
+      (outUserPtr_present && rpc_write(conn, outUserPtr, sizeof(void *)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, outUserPtr, sizeof(void *)) < 0 ||
+      (outUserPtr_present && rpc_read(conn, outUserPtr, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -900,9 +951,6 @@ static ncclResult_t lupine_rpc_ncclWinGetUserPtr(conn_t *conn, ncclComm_t comm,
 
 extern "C" ncclResult_t ncclWinGetUserPtr(ncclComm_t comm, ncclWindow_t win,
                                           void **outUserPtr) {
-  if (outUserPtr == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclWinGetUserPtr(conn, comm, win, outUserPtr);
 }
@@ -936,12 +984,16 @@ static ncclResult_t
 lupine_rpc_ncclGetLsaMultimemDevicePointer(conn_t *conn, ncclWindow_t window,
                                            size_t offset, void **outPtr) {
   ncclResult_t return_value = rpc_error();
+  uint8_t outPtr_present = outPtr != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclGetLsaMultimemDevicePointer) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGetLsaMultimemDevicePointer,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &window, sizeof(ncclWindow_t)) < 0 ||
       rpc_write(conn, &offset, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &outPtr_present, sizeof(uint8_t)) < 0 ||
+      (outPtr_present && rpc_write(conn, outPtr, sizeof(void *)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, outPtr, sizeof(void *)) < 0 ||
+      (outPtr_present && rpc_read(conn, outPtr, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -952,9 +1004,6 @@ lupine_rpc_ncclGetLsaMultimemDevicePointer(conn_t *conn, ncclWindow_t window,
 extern "C" ncclResult_t ncclGetLsaMultimemDevicePointer(ncclWindow_t window,
                                                         size_t offset,
                                                         void **outPtr) {
-  if (outPtr == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   return lupine_rpc_ncclGetLsaMultimemDevicePointer(conn, window, offset,
                                                     outPtr);
@@ -968,13 +1017,17 @@ static ncclResult_t lupine_rpc_ncclGetPeerDevicePointer(conn_t *conn,
                                                         size_t offset, int peer,
                                                         void **outPtr) {
   ncclResult_t return_value = rpc_error();
+  uint8_t outPtr_present = outPtr != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclGetPeerDevicePointer) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGetPeerDevicePointer,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &window, sizeof(ncclWindow_t)) < 0 ||
       rpc_write(conn, &offset, sizeof(size_t)) < 0 ||
       rpc_write(conn, &peer, sizeof(int)) < 0 ||
+      rpc_write(conn, &outPtr_present, sizeof(uint8_t)) < 0 ||
+      (outPtr_present && rpc_write(conn, outPtr, sizeof(void *)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, outPtr, sizeof(void *)) < 0 ||
+      (outPtr_present && rpc_read(conn, outPtr, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -985,9 +1038,6 @@ static ncclResult_t lupine_rpc_ncclGetPeerDevicePointer(conn_t *conn,
 extern "C" ncclResult_t ncclGetPeerDevicePointer(ncclWindow_t window,
                                                  size_t offset, int peer,
                                                  void **outPtr) {
-  if (outPtr == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   return lupine_rpc_ncclGetPeerDevicePointer(conn, window, offset, peer,
                                              outPtr);
@@ -999,12 +1049,16 @@ static ncclResult_t lupine_rpc_ncclRedOpCreatePreMulSum(
     conn_t *conn, ncclRedOp_t *op, void *scalar, ncclDataType_t datatype,
     ncclScalarResidence_t residence, ncclComm_t comm) {
   ncclResult_t return_value = rpc_error();
+  uint8_t op_present = op != nullptr;
   uint32_t scalar_width =
       scalar != nullptr && scalar_on_host(residence, "scalar")
           ? static_cast<uint32_t>(nccl_type_width(datatype))
           : 0;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclRedOpCreatePreMulSum) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclRedOpCreatePreMulSum,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &op_present, sizeof(uint8_t)) < 0 ||
+      (op_present && rpc_write(conn, op, sizeof(ncclRedOp_t)) < 0) ||
       rpc_write(conn, &scalar_width, sizeof(scalar_width)) < 0 ||
       (scalar_width == 0 && rpc_write(conn, &scalar, sizeof(scalar)) < 0) ||
       (scalar_width != 0 && rpc_write(conn, scalar, scalar_width) < 0) ||
@@ -1012,7 +1066,7 @@ static ncclResult_t lupine_rpc_ncclRedOpCreatePreMulSum(
       rpc_write(conn, &residence, sizeof(ncclScalarResidence_t)) < 0 ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, op, sizeof(ncclRedOp_t)) < 0 ||
+      (op_present && rpc_read(conn, op, sizeof(ncclRedOp_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -1023,9 +1077,6 @@ static ncclResult_t lupine_rpc_ncclRedOpCreatePreMulSum(
 extern "C" ncclResult_t
 ncclRedOpCreatePreMulSum(ncclRedOp_t *op, void *scalar, ncclDataType_t datatype,
                          ncclScalarResidence_t residence, ncclComm_t comm) {
-  if (op == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclRedOpCreatePreMulSum(conn, op, scalar, datatype,
                                              residence, comm);
@@ -1058,12 +1109,8 @@ static ncclResult_t lupine_rpc_ncclReduce(conn_t *conn, bool submit_async,
                                           ncclComm_t comm,
                                           cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclReduce,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclReduce)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclReduce, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1095,12 +1142,8 @@ static ncclResult_t lupine_rpc_ncclBcast(conn_t *conn, bool submit_async,
                                          ncclDataType_t datatype, int root,
                                          ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclBcast, &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclBcast)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclBcast, stream) < 0 ||
       rpc_write(conn, &buff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
       rpc_write(conn, &datatype, sizeof(ncclDataType_t)) < 0 ||
@@ -1129,12 +1172,8 @@ lupine_rpc_ncclBroadcast(conn_t *conn, bool submit_async, const void *sendbuff,
                          void *recvbuff, size_t count, ncclDataType_t datatype,
                          int root, ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclBroadcast,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclBroadcast)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclBroadcast, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1165,12 +1204,8 @@ lupine_rpc_ncclAllReduce(conn_t *conn, bool submit_async, const void *sendbuff,
                          void *recvbuff, size_t count, ncclDataType_t datatype,
                          ncclRedOp_t op, ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclAllReduce,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclAllReduce)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAllReduce, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1201,13 +1236,9 @@ static ncclResult_t lupine_rpc_ncclReduceScatter(
     size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
     cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclReduceScatter,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclReduceScatter)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclReduceScatter, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &recvcount, sizeof(size_t)) < 0 ||
@@ -1242,12 +1273,8 @@ static ncclResult_t lupine_rpc_ncclAllGather(conn_t *conn, bool submit_async,
                                              ncclComm_t comm,
                                              cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclAllGather,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclAllGather)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAllGather, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &sendcount, sizeof(size_t)) < 0 ||
@@ -1277,12 +1304,8 @@ lupine_rpc_ncclAlltoAll(conn_t *conn, bool submit_async, const void *sendbuff,
                         void *recvbuff, size_t count, ncclDataType_t datatype,
                         ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclAlltoAll,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclAlltoAll)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAlltoAll, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1315,12 +1338,8 @@ static ncclResult_t lupine_rpc_ncclGather(conn_t *conn, bool submit_async,
                                           int root, ncclComm_t comm,
                                           cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclGather,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclGather)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclGather, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1354,12 +1373,8 @@ lupine_rpc_ncclScatter(conn_t *conn, bool submit_async, const void *sendbuff,
                        void *recvbuff, size_t count, ncclDataType_t datatype,
                        int root, ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclScatter,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclScatter)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclScatter, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1400,13 +1415,9 @@ static ncclResult_t lupine_rpc_ncclAllReduceConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclAllReduceConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclAllReduceConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAllReduceConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1453,13 +1464,9 @@ static ncclResult_t lupine_rpc_ncclBroadcastConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclBroadcastConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclBroadcastConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclBroadcastConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1506,13 +1513,9 @@ static ncclResult_t lupine_rpc_ncclReduceConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclReduceConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclReduceConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclReduceConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1561,13 +1564,9 @@ static ncclResult_t lupine_rpc_ncclAllGatherConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclAllGatherConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclAllGatherConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAllGatherConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &sendcount, sizeof(size_t)) < 0 ||
@@ -1613,13 +1612,9 @@ static ncclResult_t lupine_rpc_ncclReduceScatterConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclReduceScatterConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclReduceScatterConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclReduceScatterConfig,
+                                        stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &recvcount, sizeof(size_t)) < 0 ||
@@ -1667,13 +1662,9 @@ static ncclResult_t lupine_rpc_ncclAlltoAllConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclAlltoAllConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclAlltoAllConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclAlltoAllConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1720,13 +1711,9 @@ static ncclResult_t lupine_rpc_ncclGatherConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclGatherConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclGatherConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclGatherConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1774,13 +1761,9 @@ static ncclResult_t lupine_rpc_ncclScatterConfig(
       config->algSelection != nullptr)
     config_algSelection_len =
         static_cast<uint32_t>(std::strlen(config->algSelection) + 1);
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclScatterConfig,
-                                           &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclScatterConfig)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclScatterConfig, stream) <
+          0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
@@ -1820,12 +1803,8 @@ static ncclResult_t lupine_rpc_ncclSend(conn_t *conn, bool submit_async,
                                         ncclDataType_t datatype, int peer,
                                         ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclSend, &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclSend)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclSend, stream) < 0 ||
       rpc_write(conn, &sendbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
       rpc_write(conn, &datatype, sizeof(ncclDataType_t)) < 0 ||
@@ -1854,12 +1833,8 @@ static ncclResult_t lupine_rpc_ncclRecv(conn_t *conn, bool submit_async,
                                         ncclDataType_t datatype, int peer,
                                         ncclComm_t comm, cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async
-           ? rpc_write_start_async_request(conn, RPC_ncclRecv, &async_sequence)
-           : rpc_write_start_request(conn, RPC_ncclRecv)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclRecv, stream) < 0 ||
       rpc_write(conn, &recvbuff, sizeof(void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
       rpc_write(conn, &datatype, sizeof(ncclDataType_t)) < 0 ||
@@ -1891,12 +1866,8 @@ lupine_rpc_ncclPutSignal(conn_t *conn, bool submit_async, const void *localbuff,
                          int ctx, unsigned int flags, ncclComm_t comm,
                          cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclPutSignal,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclPutSignal)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclPutSignal, stream) < 0 ||
       rpc_write(conn, &localbuff, sizeof(const void *)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
       rpc_write(conn, &datatype, sizeof(ncclDataType_t)) < 0 ||
@@ -1937,12 +1908,8 @@ static ncclResult_t lupine_rpc_ncclSignal(conn_t *conn, bool submit_async,
                                           unsigned int flags, ncclComm_t comm,
                                           cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclSignal,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclSignal)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclSignal, stream) < 0 ||
       rpc_write(conn, &peer, sizeof(int)) < 0 ||
       rpc_write(conn, &sigIdx, sizeof(int)) < 0 ||
       rpc_write(conn, &ctx, sizeof(int)) < 0 ||
@@ -1975,14 +1942,16 @@ static ncclResult_t lupine_rpc_ncclWaitSignal(conn_t *conn, bool submit_async,
                                               ncclComm_t comm,
                                               cudaStream_t stream) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
+  uint8_t signalDescs_null = signalDescs == nullptr ? 1 : 0;
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclWaitSignal,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclWaitSignal)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on_stream(conn, RPC_ncclWaitSignal, stream) < 0 ||
       rpc_write(conn, &nDesc, sizeof(int)) < 0 ||
-      rpc_write(conn, signalDescs, nDesc * sizeof(ncclWaitSignalDesc_t)) < 0 ||
+      rpc_write(conn, &signalDescs_null, sizeof(uint8_t)) < 0 ||
+      (!signalDescs_null &&
+       (nDesc <= 0 ? 0 : nDesc * sizeof(ncclWaitSignalDesc_t)) != 0 &&
+       rpc_write(conn, signalDescs,
+                 (nDesc <= 0 ? 0 : nDesc * sizeof(ncclWaitSignalDesc_t))) <
+           0) ||
       rpc_write(conn, &comm, sizeof(ncclComm_t)) < 0 ||
       rpc_write(conn, &stream, sizeof(cudaStream_t)) < 0 ||
       (submit_async ? rpc_write_end(conn) : rpc_wait_for_response(conn)) < 0 ||
@@ -1997,10 +1966,6 @@ static ncclResult_t lupine_rpc_ncclWaitSignal(conn_t *conn, bool submit_async,
 extern "C" ncclResult_t ncclWaitSignal(int nDesc,
                                        ncclWaitSignalDesc_t *signalDescs,
                                        ncclComm_t comm, cudaStream_t stream) {
-  if (nDesc < 0 ||
-      (nDesc * sizeof(ncclWaitSignalDesc_t) != 0 && signalDescs == nullptr)) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(comm);
   return lupine_rpc_ncclWaitSignal(conn, submit_async(conn), nDesc, signalDescs,
                                    comm, stream);
@@ -2008,14 +1973,12 @@ extern "C" ncclResult_t ncclWaitSignal(int nDesc,
 
 #endif
 
-static ncclResult_t lupine_rpc_ncclGroupStart(conn_t *conn, bool submit_async) {
+[[maybe_unused]] static ncclResult_t
+lupine_rpc_ncclGroupStart(conn_t *conn, bool submit_async) {
   ncclResult_t return_value = rpc_error();
-  uint64_t async_sequence = ~uint64_t{0};
   if (conn == nullptr ||
-      (submit_async ? rpc_write_start_async_request(conn, RPC_ncclGroupStart,
-                                                    &async_sequence)
-                    : rpc_write_start_request(conn, RPC_ncclGroupStart)) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGroupStart, RPC_SCOPE_NONE) <
+          0 ||
       (submit_async ? rpc_write_end(conn) : rpc_wait_for_response(conn)) < 0 ||
       (!submit_async &&
        (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
@@ -2025,9 +1988,10 @@ static ncclResult_t lupine_rpc_ncclGroupStart(conn_t *conn, bool submit_async) {
   return submit_async ? ncclSuccess : return_value;
 }
 
-static ncclResult_t lupine_rpc_ncclGroupEnd(conn_t *conn) {
+[[maybe_unused]] static ncclResult_t lupine_rpc_ncclGroupEnd(conn_t *conn) {
   ncclResult_t return_value = rpc_error();
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclGroupEnd) < 0 ||
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclGroupEnd, RPC_SCOPE_NONE) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
@@ -2037,14 +2001,18 @@ static ncclResult_t lupine_rpc_ncclGroupEnd(conn_t *conn) {
 }
 
 #if NCCL_VERSION_CODE >= 22203
-static ncclResult_t lupine_rpc_ncclGroupSimulateEnd(conn_t *conn,
-                                                    ncclSimInfo_t *simInfo) {
+[[maybe_unused]] static ncclResult_t
+lupine_rpc_ncclGroupSimulateEnd(conn_t *conn, ncclSimInfo_t *simInfo) {
   ncclResult_t return_value = rpc_error();
+  uint8_t simInfo_present = simInfo != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclGroupSimulateEnd) < 0 ||
-      rpc_write(conn, simInfo, sizeof(ncclSimInfo_t)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclGroupSimulateEnd,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &simInfo_present, sizeof(uint8_t)) < 0 ||
+      (simInfo_present &&
+       rpc_write(conn, simInfo, sizeof(ncclSimInfo_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, simInfo, sizeof(ncclSimInfo_t)) < 0 ||
+      (simInfo_present && rpc_read(conn, simInfo, sizeof(ncclSimInfo_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2059,11 +2027,17 @@ static ncclResult_t lupine_rpc_ncclParamBind(conn_t *conn,
                                              ncclParamHandle_t *out,
                                              const char *key) {
   ncclResult_t return_value = rpc_error();
-  std::size_t key_len = static_cast<std::size_t>(std::strlen(key) + 1);
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclParamBind) < 0 ||
+  uint8_t out_present = out != nullptr;
+  std::size_t key_len =
+      key == nullptr ? 0 : static_cast<std::size_t>(std::strlen(key) + 1);
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclParamBind, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(ncclParamHandle_t)) < 0) ||
       rpc_write(conn, &key_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, key, key_len) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(ncclParamHandle_t)) < 0 ||
+      (key_len != 0 && rpc_write(conn, key, key_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(ncclParamHandle_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2072,9 +2046,6 @@ static ncclResult_t lupine_rpc_ncclParamBind(conn_t *conn,
 }
 
 extern "C" ncclResult_t ncclParamBind(ncclParamHandle_t *out, const char *key) {
-  if (out == nullptr || key == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection();
   ncclResult_t return_value = lupine_rpc_ncclParamBind(conn, out, key);
   if (return_value == ncclSuccess) {
@@ -2089,11 +2060,15 @@ extern "C" ncclResult_t ncclParamBind(ncclParamHandle_t *out, const char *key) {
 static ncclResult_t lupine_rpc_ncclParamGetI8(conn_t *conn, ncclParamHandle_t h,
                                               int8_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetI8) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetI8, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(int8_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(int8_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(int8_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2102,9 +2077,6 @@ static ncclResult_t lupine_rpc_ncclParamGetI8(conn_t *conn, ncclParamHandle_t h,
 }
 
 extern "C" ncclResult_t ncclParamGetI8(ncclParamHandle_t h, int8_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetI8(conn, h, out);
 }
@@ -2115,11 +2087,15 @@ extern "C" ncclResult_t ncclParamGetI8(ncclParamHandle_t h, int8_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetI16(conn_t *conn, ncclParamHandle_t h, int16_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetI16) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetI16, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(int16_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(int16_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(int16_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2128,9 +2104,6 @@ lupine_rpc_ncclParamGetI16(conn_t *conn, ncclParamHandle_t h, int16_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetI16(ncclParamHandle_t h, int16_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetI16(conn, h, out);
 }
@@ -2141,11 +2114,15 @@ extern "C" ncclResult_t ncclParamGetI16(ncclParamHandle_t h, int16_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetI32(conn_t *conn, ncclParamHandle_t h, int32_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetI32) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetI32, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(int32_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(int32_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(int32_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2154,9 +2131,6 @@ lupine_rpc_ncclParamGetI32(conn_t *conn, ncclParamHandle_t h, int32_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetI32(ncclParamHandle_t h, int32_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetI32(conn, h, out);
 }
@@ -2167,11 +2141,15 @@ extern "C" ncclResult_t ncclParamGetI32(ncclParamHandle_t h, int32_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetI64(conn_t *conn, ncclParamHandle_t h, int64_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetI64) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetI64, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(int64_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(int64_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(int64_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2180,9 +2158,6 @@ lupine_rpc_ncclParamGetI64(conn_t *conn, ncclParamHandle_t h, int64_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetI64(ncclParamHandle_t h, int64_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetI64(conn, h, out);
 }
@@ -2193,11 +2168,15 @@ extern "C" ncclResult_t ncclParamGetI64(ncclParamHandle_t h, int64_t *out) {
 static ncclResult_t lupine_rpc_ncclParamGetU8(conn_t *conn, ncclParamHandle_t h,
                                               uint8_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetU8) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetU8, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(uint8_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(uint8_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2206,9 +2185,6 @@ static ncclResult_t lupine_rpc_ncclParamGetU8(conn_t *conn, ncclParamHandle_t h,
 }
 
 extern "C" ncclResult_t ncclParamGetU8(ncclParamHandle_t h, uint8_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetU8(conn, h, out);
 }
@@ -2219,11 +2195,15 @@ extern "C" ncclResult_t ncclParamGetU8(ncclParamHandle_t h, uint8_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetU16(conn_t *conn, ncclParamHandle_t h, uint16_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetU16) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetU16, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(uint16_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(uint16_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(uint16_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2232,9 +2212,6 @@ lupine_rpc_ncclParamGetU16(conn_t *conn, ncclParamHandle_t h, uint16_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetU16(ncclParamHandle_t h, uint16_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetU16(conn, h, out);
 }
@@ -2245,11 +2222,15 @@ extern "C" ncclResult_t ncclParamGetU16(ncclParamHandle_t h, uint16_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetU32(conn_t *conn, ncclParamHandle_t h, uint32_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetU32) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetU32, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(uint32_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(uint32_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(uint32_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2258,9 +2239,6 @@ lupine_rpc_ncclParamGetU32(conn_t *conn, ncclParamHandle_t h, uint32_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetU32(ncclParamHandle_t h, uint32_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetU32(conn, h, out);
 }
@@ -2271,11 +2249,15 @@ extern "C" ncclResult_t ncclParamGetU32(ncclParamHandle_t h, uint32_t *out) {
 static ncclResult_t
 lupine_rpc_ncclParamGetU64(conn_t *conn, ncclParamHandle_t h, uint64_t *out) {
   ncclResult_t return_value = rpc_error();
+  uint8_t out_present = out != nullptr;
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamGetU64) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGetU64, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
+      rpc_write(conn, &out_present, sizeof(uint8_t)) < 0 ||
+      (out_present && rpc_write(conn, out, sizeof(uint64_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, out, sizeof(uint64_t)) < 0 ||
+      (out_present && rpc_read(conn, out, sizeof(uint64_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2284,9 +2266,6 @@ lupine_rpc_ncclParamGetU64(conn_t *conn, ncclParamHandle_t h, uint64_t *out) {
 }
 
 extern "C" ncclResult_t ncclParamGetU64(ncclParamHandle_t h, uint64_t *out) {
-  if (out == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGetU64(conn, h, out);
 }
@@ -2297,12 +2276,21 @@ extern "C" ncclResult_t ncclParamGetU64(ncclParamHandle_t h, uint64_t *out) {
 static ncclResult_t lupine_rpc_ncclParamGet(conn_t *conn, ncclParamHandle_t h,
                                             void *out, int maxLen, int *len) {
   ncclResult_t return_value = rpc_error();
-  if (conn == nullptr || rpc_write_start_request(conn, RPC_ncclParamGet) < 0 ||
+  uint8_t out_null = out == nullptr ? 1 : 0;
+  uint8_t len_present = len != nullptr;
+  if (conn == nullptr ||
+      rpc_write_start_request_on(conn, RPC_ncclParamGet, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &h, sizeof(ncclParamHandle_t)) < 0 ||
       rpc_write(conn, &maxLen, sizeof(int)) < 0 ||
-      rpc_write(conn, out, maxLen) < 0 || rpc_wait_for_response(conn) < 0 ||
-      (maxLen != 0 && rpc_read(conn, out, maxLen) < 0) ||
-      rpc_read(conn, len, sizeof(int)) < 0 ||
+      rpc_write(conn, &out_null, sizeof(uint8_t)) < 0 ||
+      (!out_null && (maxLen <= 0 ? 0 : maxLen) != 0 &&
+       rpc_write(conn, out, (maxLen <= 0 ? 0 : maxLen)) < 0) ||
+      rpc_write(conn, &len_present, sizeof(uint8_t)) < 0 ||
+      (len_present && rpc_write(conn, len, sizeof(int)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (!out_null && (maxLen <= 0 ? 0 : maxLen) != 0 &&
+       rpc_read(conn, out, (maxLen <= 0 ? 0 : maxLen)) < 0) ||
+      (len_present && rpc_read(conn, len, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0) {
     return rpc_error();
@@ -2312,9 +2300,6 @@ static ncclResult_t lupine_rpc_ncclParamGet(conn_t *conn, ncclParamHandle_t h,
 
 extern "C" ncclResult_t ncclParamGet(ncclParamHandle_t h, void *out, int maxLen,
                                      int *len) {
-  if (maxLen < 0 || (maxLen != 0 && out == nullptr) || len == nullptr) {
-    return ncclInvalidArgument;
-  }
   conn_t *conn = connection_for_handle(h);
   return lupine_rpc_ncclParamGet(conn, h, out, maxLen, len);
 }
@@ -2324,7 +2309,8 @@ extern "C" ncclResult_t ncclParamGet(ncclParamHandle_t h, void *out, int maxLen,
 #if NCCL_VERSION_CODE >= 23007
 static void lupine_rpc_ncclParamDumpAll(conn_t *conn) {
   if (conn == nullptr ||
-      rpc_write_start_request(conn, RPC_ncclParamDumpAll) < 0 ||
+      rpc_write_start_request_on(conn, RPC_ncclParamDumpAll, RPC_SCOPE_NONE) <
+          0 ||
       rpc_wait_for_response(conn) < 0 || rpc_read_end(conn) < 0) {
     return;
   }

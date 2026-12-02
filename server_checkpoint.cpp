@@ -5,7 +5,6 @@
 #include "lupine_log.h"
 
 #ifndef _WIN32
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -36,7 +35,6 @@ struct child_checkpoint_state {
   struct sigaction previous_sigterm = {};
   optional_checkpoint_provider provider;
   std::string connection_id;
-  std::atomic<bool> checkpoint_requested{false};
   bool handler_installed = false;
   bool started = false;
 };
@@ -132,6 +130,19 @@ optional_checkpoint_provider load_provider() {
   return provider;
 }
 
+void teardown_signal_pipe(child_checkpoint_state &state) {
+  signal_write_fd = -1;
+  if (state.handler_installed) {
+    (void)sigaction(SIGTERM, &state.previous_sigterm, nullptr);
+    state.handler_installed = false;
+  }
+  if (state.signal_pipe[0] >= 0) {
+    close(state.signal_pipe[0]);
+    close(state.signal_pipe[1]);
+    state.signal_pipe[0] = state.signal_pipe[1] = -1;
+  }
+}
+
 void wait_for_shutdown(child_checkpoint_state &state) {
   for (;;) {
     char event = 0;
@@ -143,7 +154,6 @@ void wait_for_shutdown(child_checkpoint_state &state) {
       return;
     }
     if (event == 'T') {
-      state.checkpoint_requested.store(true, std::memory_order_release);
       (void)shutdown(state.connection, SHUT_RDWR);
       return;
     }
@@ -167,49 +177,26 @@ bool lupine_server_checkpoint_child_start(lupine_socket_t connection,
 
   state.connection = connection;
   state.connection_id.clear();
-  state.checkpoint_requested.store(false, std::memory_order_relaxed);
   sigterm_received = 0;
-  state.provider = use_provider ? load_provider() : optional_checkpoint_provider{};
-
-  if (pipe(state.signal_pipe) != 0) {
-    unload_provider(state.provider);
-    return false;
-  }
-  int flags = fcntl(state.signal_pipe[1], F_GETFL, 0);
-  if (flags < 0 ||
-      fcntl(state.signal_pipe[1], F_SETFL, flags | O_NONBLOCK) != 0) {
-    close(state.signal_pipe[0]);
-    close(state.signal_pipe[1]);
-    state.signal_pipe[0] = state.signal_pipe[1] = -1;
-    unload_provider(state.provider);
-    return false;
-  }
+  state.provider =
+      use_provider ? load_provider() : optional_checkpoint_provider{};
 
   struct sigaction action = {};
   action.sa_handler = checkpoint_sigterm_handler;
   sigemptyset(&action.sa_mask);
-  if (sigaction(SIGTERM, &action, &state.previous_sigterm) != 0) {
-    close(state.signal_pipe[0]);
-    close(state.signal_pipe[1]);
-    state.signal_pipe[0] = state.signal_pipe[1] = -1;
+  int flags = -1;
+  if (pipe(state.signal_pipe) != 0 ||
+      (flags = fcntl(state.signal_pipe[1], F_GETFL, 0)) < 0 ||
+      fcntl(state.signal_pipe[1], F_SETFL, flags | O_NONBLOCK) != 0 ||
+      sigaction(SIGTERM, &action, &state.previous_sigterm) != 0) {
+    teardown_signal_pipe(state);
     unload_provider(state.provider);
     return false;
   }
   state.handler_installed = true;
   signal_write_fd = state.signal_pipe[1];
 
-  try {
-    state.signal_thread = std::thread([&state] { wait_for_shutdown(state); });
-  } catch (...) {
-    signal_write_fd = -1;
-    (void)sigaction(SIGTERM, &state.previous_sigterm, nullptr);
-    state.handler_installed = false;
-    close(state.signal_pipe[0]);
-    close(state.signal_pipe[1]);
-    state.signal_pipe[0] = state.signal_pipe[1] = -1;
-    unload_provider(state.provider);
-    return false;
-  }
+  state.signal_thread = std::thread([&state] { wait_for_shutdown(state); });
 
   state.started = true;
   return true;
@@ -258,21 +245,10 @@ int lupine_server_checkpoint_child_finish() {
   if (state.signal_thread.joinable()) {
     state.signal_thread.join();
   }
-
-  signal_write_fd = -1;
-  if (state.handler_installed) {
-    (void)sigaction(SIGTERM, &state.previous_sigterm, nullptr);
-    state.handler_installed = false;
-  }
-  close(state.signal_pipe[0]);
-  close(state.signal_pipe[1]);
-  state.signal_pipe[0] = state.signal_pipe[1] = -1;
+  teardown_signal_pipe(state);
 
   int result = 0;
-  bool should_checkpoint =
-      sigterm_received != 0 ||
-      state.checkpoint_requested.load(std::memory_order_acquire);
-  if (should_checkpoint) {
+  if (sigterm_received != 0) {
     // This remains unconditional even when no provider is installed.
     lupine_checkpoint_drain_cuda_calls();
     if (state.provider.api != nullptr) {

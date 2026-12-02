@@ -9,51 +9,23 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "gen_rpc_ids.h"
 
 #include "client_routing.h"
+#include "cuda_client.h"
+#include "cuda_client_memcpy.h"
+#include "device_stdout.h"
+#include "events.h"
 #include "rpc.h"
 
-extern int rpc_size();
-extern conn_t *rpc_client_get_connection(unsigned int index);
-extern void rpc_close(conn_t *conn);
 extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot,
                                             size_t bytes);
 extern "C" void lupine_deep_node_cache_reset(CUgraphNode node);
 std::vector<CUgraphNode> lupine_deep_cache_graph_nodes(CUgraph graph);
 
-extern "C" conn_t *lupine_rpc_conn_for_device(CUdevice *device);
-extern "C" conn_t *lupine_rpc_conn_for_current_context();
-extern "C" conn_t *lupine_rpc_conn_for_context(CUcontext ctx);
-extern "C" conn_t *lupine_rpc_conn_for_module(CUmodule module);
-extern "C" conn_t *lupine_rpc_conn_for_function(CUfunction function);
-extern "C" conn_t *lupine_rpc_conn_for_stream(CUstream stream);
-extern "C" conn_t *lupine_rpc_conn_for_event(CUevent event);
-extern "C" conn_t *lupine_rpc_conn_for_deviceptr(CUdeviceptr ptr);
-extern "C" CUfunction
-lupine_translate_private_function_for_rpc(CUfunction function);
-extern "C" void lupine_note_context_owner(CUcontext ctx, conn_t *conn);
-extern "C" void lupine_note_module_owner(CUmodule module, conn_t *conn);
-extern "C" void lupine_note_library_owner(CUlibrary library, conn_t *conn);
-extern "C" void lupine_note_function_owner(CUfunction function, conn_t *conn);
-extern "C" void lupine_note_stream_owner(CUstream stream, conn_t *conn);
-extern "C" void lupine_note_event_owner(CUevent event, conn_t *conn);
-extern "C" void lupine_note_memory_pool_owner(CUmemoryPool pool, conn_t *conn);
-extern "C" void lupine_note_graph_owner(CUgraph graph, conn_t *conn);
-extern "C" void lupine_note_graph_node_owner(CUgraphNode node, conn_t *conn);
-extern "C" void lupine_note_graph_exec_owner(CUgraphExec exec, conn_t *conn);
-extern "C" void lupine_note_deviceptr_owner(CUdeviceptr ptr, conn_t *conn);
-
-extern "C" void lupine_note_deviceptr_allocation(CUdeviceptr ptr, size_t size,
-                                                 conn_t *conn);
-
-extern "C" void lupine_forget_deviceptr_owner(CUdeviceptr ptr);
-
-extern "C" void lupine_forget_stream_owner(CUstream stream);
-
+extern "C" CUfunction lupine_translate_private_function(CUfunction function);
 extern "C" const char *lupine_retain_returned_string(const void *handle,
                                                      const char *data,
                                                      size_t size);
@@ -69,34 +41,33 @@ extern "C" CUresult lupine_record_library_kernel(CUkernel kernel,
                                                  const char *name,
                                                  lupine_route route);
 
-extern "C" CUresult lupine_record_module_function(CUfunction function,
-                                                  CUmodule module,
-                                                  const char *name,
-                                                  lupine_route route);
-
-extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
-                                              CUdeviceptr second);
 extern "C" CUresult
 lupine_cuMemcpyDtoD_via_client(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                                size_t ByteCount, CUstream hStream, bool async);
 
 extern "C" void lupine_invalidate_current_context_cache();
 extern "C" void lupine_forget_destroyed_context(CUcontext ctx);
-extern "C" void lupine_mark_context_green(CUcontext ctx);
-extern "C" void lupine_invalidate_function_caches();
-extern "C" void lupine_function_attribute_cache_erase(int route_id,
-                                                      CUfunction function,
-                                                      int attrib);
-extern "C" void lupine_kernel_attribute_cache_erase_for_function(
-    int route_id, CUfunction function, int attrib);
-extern "C" void lupine_occupancy_cache_erase_function(int route_id,
-                                                      CUfunction function);
-extern "C" void lupine_kernel_attribute_set_note(int route_id, CUkernel kernel,
-                                                 int attrib, int dev, int val);
 extern "C" void lupine_disable_local_occupancy();
-extern "C" int lupine_read_deferred_dtoh_copies(conn_t *conn);
-extern "C" int lupine_forward_remote_stdout(conn_t *conn);
+extern "C" CUresult lupine_resolve_kernel_for_route(CUkernel *kernel,
+                                                    lupine_route route);
+extern "C" CUresult
+lupine_load_recorded_library_on_route(CUlibrary source_library,
+                                      lupine_route route, CUlibrary *library);
+extern "C" int lupine_read_dtoh_watermark(conn_t *conn);
 extern "C" CUresult lupine_sync_mapped_device_to_host();
+
+#ifdef cuMemPrefetchAsync
+#undef cuMemPrefetchAsync
+#endif
+extern "C" CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
+                                               CUdevice dstDevice,
+                                               CUstream hStream);
+
+#ifdef cuMemAdvise
+#undef cuMemAdvise
+#endif
+extern "C" CUresult CUDAAPI cuMemAdvise(CUdeviceptr devPtr, size_t count,
+                                        CUmem_advise advice, CUdevice device);
 
 #ifdef cuGraphInstantiate_v2
 #undef cuGraphInstantiate_v2
@@ -114,6 +85,102 @@ extern "C" CUresult CUDAAPI cuGraphExecUpdate(
     CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *hErrorNode_out,
     CUgraphExecUpdateResult *updateResult_out);
 
+CUresult cuDriverGetVersion(int *driverVersion) {
+  lupine_route route = lupine_route_for_default();
+  if (driverVersion == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_driver_version_cache_lookup(lupine_route_remote_conn(route),
+                                         driverVersion))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDriverGetVersion"), driverVersion);
+    if (return_value == CUDA_SUCCESS)
+      lupine_driver_version_cache_insert(lupine_route_remote_conn(route),
+                                         *driverVersion);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t driverVersion_present = driverVersion != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDriverGetVersion, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &driverVersion_present, sizeof(uint8_t)) < 0 ||
+      (driverVersion_present &&
+       rpc_write(conn, driverVersion, sizeof(int)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (driverVersion_present &&
+       rpc_read(conn, driverVersion, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_driver_version_cache_insert(lupine_route_remote_conn(route),
+                                       *driverVersion);
+  return return_value;
+}
+
+CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (name == nullptr || len < 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_name(lupine_route_remote_conn(route),
+                                         virtual_dev, name, len))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetName"),
+                                    name, len, dev);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t name_null = name == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetName, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &len, sizeof(int)) < 0 ||
+      rpc_write(conn, &name_null, sizeof(uint8_t)) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (!name_null && (len <= 0 ? 0 : len * sizeof(char)) != 0 &&
+       rpc_read(conn, name, (len <= 0 ? 0 : len * sizeof(char))) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (uuid == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_uuid(lupine_route_remote_conn(route),
+                                         virtual_dev, uuid))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetUuid_v2"), uuid, dev);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t uuid_null = uuid == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetUuid_v2, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &uuid_null, sizeof(uint8_t)) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (!uuid_null && 16 != 0 && rpc_read(conn, uuid, 16) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
 CUresult cuDeviceGetLuid(char *luid, unsigned int *deviceNodeMask,
                          CUdevice dev) {
   lupine_route route = lupine_route_for_device(&dev);
@@ -124,12 +191,50 @@ CUresult cuDeviceGetLuid(char *luid, unsigned int *deviceNodeMask,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetLuid"),
                                     luid, deviceNodeMask, dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t luid_null = luid == nullptr ? 1 : 0;
+  uint8_t deviceNodeMask_present = deviceNodeMask != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetLuid) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetLuid, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &luid_null, sizeof(uint8_t)) < 0 ||
+      rpc_write(conn, &deviceNodeMask_present, sizeof(uint8_t)) < 0 ||
+      (deviceNodeMask_present &&
+       rpc_write(conn, deviceNodeMask, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      (8 != 0 && rpc_read(conn, luid, 8) < 0) ||
-      rpc_read(conn, deviceNodeMask, sizeof(unsigned int)) < 0 ||
+      (!luid_null && 8 != 0 && rpc_read(conn, luid, 8) < 0) ||
+      (deviceNodeMask_present &&
+       rpc_read(conn, deviceNodeMask, sizeof(unsigned int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (bytes == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_snapshot_lookup_total_mem(lupine_route_remote_conn(route),
+                                              virtual_dev, bytes))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceTotalMem_v2"), bytes, dev);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t bytes_present = bytes != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceTotalMem_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &bytes_present, sizeof(uint8_t)) < 0 ||
+      (bytes_present && rpc_write(conn, bytes, sizeof(size_t)) < 0) ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (bytes_present && rpc_read(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -149,17 +254,62 @@ CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidthInElements,
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetTexture1DLinearMaxWidth"),
         maxWidthInElements, format, numChannels, dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t maxWidthInElements_present = maxWidthInElements != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetTexture1DLinearMaxWidth) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetTexture1DLinearMaxWidth,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &maxWidthInElements_present, sizeof(uint8_t)) < 0 ||
+      (maxWidthInElements_present &&
+       rpc_write(conn, maxWidthInElements, sizeof(size_t)) < 0) ||
       rpc_write(conn, &format, sizeof(CUarray_format)) < 0 ||
       rpc_write(conn, &numChannels, sizeof(unsigned)) < 0 ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, maxWidthInElements, sizeof(size_t)) < 0 ||
+      (maxWidthInElements_present &&
+       rpc_read(conn, maxWidthInElements, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib,
+                              CUdevice dev) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_device_attribute_cache_lookup(lupine_route_remote_conn(route),
+                                           virtual_dev, attrib, pi))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetAttribute"), pi, attrib, dev);
+    if (return_value == CUDA_SUCCESS)
+      lupine_device_attribute_cache_insert(lupine_route_remote_conn(route),
+                                           virtual_dev, attrib, pi);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pi_present = pi != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pi_present, sizeof(uint8_t)) < 0 ||
+      (pi_present && rpc_write(conn, pi, sizeof(int)) < 0) ||
+      rpc_write(conn, &attrib, sizeof(CUdevice_attribute)) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pi_present && rpc_read(conn, pi, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_device_attribute_cache_insert(lupine_route_remote_conn(route),
+                                         virtual_dev, attrib, pi);
   return return_value;
 }
 
@@ -173,13 +323,13 @@ CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceSetMemPool"), dev, pool);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceSetMemPool) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceSetMemPool, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -197,11 +347,15 @@ CUresult cuDeviceGetMemPool(CUmemoryPool *pool, CUdevice dev) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pool_present = pool != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetMemPool) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetMemPool, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pool_present, sizeof(uint8_t)) < 0 ||
+      (pool_present && rpc_write(conn, pool, sizeof(CUmemoryPool)) < 0) ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pool, sizeof(CUmemoryPool)) < 0 ||
+      (pool_present && rpc_read(conn, pool, sizeof(CUmemoryPool)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -225,11 +379,17 @@ CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pool_out_present = pool_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetDefaultMemPool) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetDefaultMemPool,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pool_out_present, sizeof(uint8_t)) < 0 ||
+      (pool_out_present &&
+       rpc_write(conn, pool_out, sizeof(CUmemoryPool)) < 0) ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pool_out, sizeof(CUmemoryPool)) < 0 ||
+      (pool_out_present &&
+       rpc_read(conn, pool_out, sizeof(CUmemoryPool)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -250,11 +410,16 @@ CUresult cuDeviceGetExecAffinitySupport(int *pi, CUexecAffinityType type,
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetExecAffinitySupport"), pi, type,
         dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pi_present = pi != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetExecAffinitySupport) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetExecAffinitySupport,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pi_present, sizeof(uint8_t)) < 0 ||
+      (pi_present && rpc_write(conn, pi, sizeof(int)) < 0) ||
       rpc_write(conn, &type, sizeof(CUexecAffinityType)) < 0 ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 || rpc_read(conn, pi, sizeof(int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pi_present && rpc_read(conn, pi, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -270,7 +435,8 @@ CUresult cuFlushGPUDirectRDMAWrites(CUflushGPUDirectRDMAWritesTarget target,
         LUPINE_REAL_CUDA_SYMBOL("cuFlushGPUDirectRDMAWrites"), target, scope);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFlushGPUDirectRDMAWrites) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFlushGPUDirectRDMAWrites,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &target, sizeof(CUflushGPUDirectRDMAWritesTarget)) < 0 ||
       rpc_write(conn, &scope, sizeof(CUflushGPUDirectRDMAWritesScope)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
@@ -289,11 +455,15 @@ CUresult cuDeviceGetProperties(CUdevprop *prop, CUdevice dev) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetProperties"), prop, dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t prop_present = prop != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetProperties) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetProperties,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &prop_present, sizeof(uint8_t)) < 0 ||
+      (prop_present && rpc_write(conn, prop, sizeof(CUdevprop)) < 0) ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, prop, sizeof(CUdevprop)) < 0 ||
+      (prop_present && rpc_read(conn, prop, sizeof(CUdevprop)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -310,15 +480,88 @@ CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice dev) {
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceComputeCapability"), major, minor,
         dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t major_present = major != nullptr;
+  uint8_t minor_present = minor != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceComputeCapability) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceComputeCapability,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &major_present, sizeof(uint8_t)) < 0 ||
+      (major_present && rpc_write(conn, major, sizeof(int)) < 0) ||
+      rpc_write(conn, &minor_present, sizeof(uint8_t)) < 0 ||
+      (minor_present && rpc_write(conn, minor, sizeof(int)) < 0) ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, major, sizeof(int)) < 0 ||
-      rpc_read(conn, minor, sizeof(int)) < 0 ||
+      (major_present && rpc_read(conn, major, sizeof(int)) < 0) ||
+      (minor_present && rpc_read(conn, minor, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDevicePrimaryCtxSetFlags_v2(CUdevice dev, unsigned int flags) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  lupine_invalidate_primary_ctx_state(virtual_dev);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDevicePrimaryCtxSetFlags_v2"), dev, flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDevicePrimaryCtxSetFlags_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
+                                    int *active) {
+  CUdevice virtual_dev = dev;
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (flags == nullptr || active == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_primary_ctx_state_cache_lookup(lupine_route_remote_conn(route),
+                                            virtual_dev, flags, active))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDevicePrimaryCtxGetState"), dev, flags,
+        active);
+    if (return_value == CUDA_SUCCESS)
+      lupine_primary_ctx_state_cache_insert(lupine_route_remote_conn(route),
+                                            virtual_dev, *flags, *active);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
+  uint8_t active_present = active != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDevicePrimaryCtxGetState,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present && rpc_write(conn, flags, sizeof(unsigned int)) < 0) ||
+      rpc_write(conn, &active_present, sizeof(uint8_t)) < 0 ||
+      (active_present && rpc_write(conn, active, sizeof(int)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (flags_present && rpc_read(conn, flags, sizeof(unsigned int)) < 0) ||
+      (active_present && rpc_read(conn, active, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_primary_ctx_state_cache_insert(lupine_route_remote_conn(route),
+                                          virtual_dev, *flags, *active);
   return return_value;
 }
 
@@ -354,6 +597,52 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
   return return_value;
 }
 
+#if CUDA_VERSION >= 13000
+CUresult cuCtxGetDevice_v2(CUdevice *device, CUcontext ctx) {
+  lupine_route route = lupine_route_for_context(ctx);
+  if (device == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_cuda_is_initialized())
+    return CUDA_ERROR_NOT_INITIALIZED;
+  if (ctx == nullptr)
+    return cuCtxGetDevice(device);
+  if (!lupine_route_is_local(route) &&
+      lupine_current_context_device_cache_lookup(ctx, device))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuCtxGetDevice_v2"), device, ctx);
+    if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS) {
+      *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                               *device);
+      lupine_current_context_device_cache_insert(ctx, *device);
+    }
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t device_present = device != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetDevice_v2, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_write(conn, device, sizeof(CUdevice)) < 0) ||
+      rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (device_present && rpc_read(conn, device, sizeof(CUdevice)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS) {
+    *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                             *device);
+    lupine_current_context_device_cache_insert(ctx, *device);
+  }
+  return return_value;
+}
+
+#endif
+
 CUresult cuCtxGetFlags(unsigned int *flags) {
   lupine_route route = lupine_route_for_default();
   CUresult return_value;
@@ -361,10 +650,13 @@ CUresult cuCtxGetFlags(unsigned int *flags) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxGetFlags"),
                                     flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetFlags) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetFlags, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present && rpc_write(conn, flags, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(unsigned int)) < 0 ||
+      (flags_present && rpc_read(conn, flags, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -378,11 +670,16 @@ CUresult cuCtxGetId(CUcontext ctx, unsigned long long *ctxId) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxGetId"), ctx,
                                     ctxId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t ctxId_present = ctxId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetId, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &ctxId_present, sizeof(uint8_t)) < 0 ||
+      (ctxId_present &&
+       rpc_write(conn, ctxId, sizeof(unsigned long long)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, ctxId, sizeof(unsigned long long)) < 0 ||
+      (ctxId_present &&
+       rpc_read(conn, ctxId, sizeof(unsigned long long)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -402,9 +699,8 @@ CUresult cuCtxSynchronize() {
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxSynchronize) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
-      lupine_forward_remote_stdout(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -428,9 +724,8 @@ CUresult cuCtxSynchronize_v2(CUcontext ctx) {
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxSynchronize_v2) < 0 ||
       rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
-      lupine_forward_remote_stdout(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -466,11 +761,14 @@ CUresult cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxGetLimit"),
                                     pvalue, limit);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pvalue_present = pvalue != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetLimit) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetLimit, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pvalue_present, sizeof(uint8_t)) < 0 ||
+      (pvalue_present && rpc_write(conn, pvalue, sizeof(size_t)) < 0) ||
       rpc_write(conn, &limit, sizeof(CUlimit)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pvalue, sizeof(size_t)) < 0 ||
+      (pvalue_present && rpc_read(conn, pvalue, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -484,10 +782,14 @@ CUresult cuCtxGetCacheConfig(CUfunc_cache *pconfig) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxGetCacheConfig"), pconfig);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pconfig_present = pconfig != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetCacheConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetCacheConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pconfig_present, sizeof(uint8_t)) < 0 ||
+      (pconfig_present && rpc_write(conn, pconfig, sizeof(CUfunc_cache)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pconfig, sizeof(CUfunc_cache)) < 0 ||
+      (pconfig_present && rpc_read(conn, pconfig, sizeof(CUfunc_cache)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -506,12 +808,12 @@ CUresult cuCtxSetCacheConfig(CUfunc_cache config) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxSetCacheConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxSetCacheConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &config, sizeof(CUfunc_cache)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_disable_local_occupancy();
   return return_value;
@@ -524,11 +826,46 @@ CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxGetApiVersion"), ctx, version);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t version_present = version != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetApiVersion) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetApiVersion, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &version_present, sizeof(uint8_t)) < 0 ||
+      (version_present && rpc_write(conn, version, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, version, sizeof(unsigned int)) < 0 ||
+      (version_present && rpc_read(conn, version, sizeof(unsigned int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuCtxGetStreamPriorityRange(int *leastPriority,
+                                     int *greatestPriority) {
+  lupine_route route = lupine_route_for_default();
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuCtxGetStreamPriorityRange"), leastPriority,
+        greatestPriority);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t leastPriority_present = leastPriority != nullptr;
+  uint8_t greatestPriority_present = greatestPriority != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetStreamPriorityRange,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &leastPriority_present, sizeof(uint8_t)) < 0 ||
+      (leastPriority_present &&
+       rpc_write(conn, leastPriority, sizeof(int)) < 0) ||
+      rpc_write(conn, &greatestPriority_present, sizeof(uint8_t)) < 0 ||
+      (greatestPriority_present &&
+       rpc_write(conn, greatestPriority, sizeof(int)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (leastPriority_present &&
+       rpc_read(conn, leastPriority, sizeof(int)) < 0) ||
+      (greatestPriority_present &&
+       rpc_read(conn, greatestPriority, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -544,10 +881,9 @@ CUresult cuCtxResetPersistingL2Cache() {
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxResetPersistingL2Cache) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -559,11 +895,17 @@ CUresult cuCtxGetExecAffinity(CUexecAffinityParam *pExecAffinity,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxGetExecAffinity"), pExecAffinity, type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pExecAffinity_present = pExecAffinity != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetExecAffinity) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetExecAffinity,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pExecAffinity_present, sizeof(uint8_t)) < 0 ||
+      (pExecAffinity_present &&
+       rpc_write(conn, pExecAffinity, sizeof(CUexecAffinityParam)) < 0) ||
       rpc_write(conn, &type, sizeof(CUexecAffinityType)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pExecAffinity, sizeof(CUexecAffinityParam)) < 0 ||
+      (pExecAffinity_present &&
+       rpc_read(conn, pExecAffinity, sizeof(CUexecAffinityParam)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -574,18 +916,25 @@ CUresult cuCtxGetExecAffinity(CUexecAffinityParam *pExecAffinity,
 CUresult cuCtxRecordEvent(CUcontext hCtx, CUevent hEvent) {
   lupine_route route = lupine_route_for_context(hCtx);
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxRecordEvent"),
-                                    hCtx, hEvent);
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuCtxRecordEvent"), hCtx, hEvent);
+    // Re-recording re-arms the event, so its cached completion is stale.
+    // Invalidate after enqueue so an overlapping query cannot retain old state.
+    lupine_event_invalidate_completion(&lupine_events, hEvent);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxRecordEvent) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUcontext)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  // Re-recording re-arms the event, so its cached completion is stale.
+  // Invalidate after enqueue so an overlapping query cannot retain old state.
+  lupine_event_invalidate_completion(&lupine_events, hEvent);
   return return_value;
 }
 
@@ -601,12 +950,11 @@ CUresult cuCtxWaitEvent(CUcontext hCtx, CUevent hEvent) {
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxWaitEvent) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUcontext)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -619,8 +967,10 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxAttach"),
                                     pctx, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  if (pctx == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxAttach) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxAttach, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, pctx, sizeof(CUcontext)) < 0 ||
@@ -660,10 +1010,16 @@ CUresult cuCtxGetSharedMemConfig(CUsharedconfig *pConfig) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxGetSharedMemConfig"), pConfig);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pConfig_present = pConfig != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetSharedMemConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetSharedMemConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pConfig_present, sizeof(uint8_t)) < 0 ||
+      (pConfig_present &&
+       rpc_write(conn, pConfig, sizeof(CUsharedconfig)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pConfig, sizeof(CUsharedconfig)) < 0 ||
+      (pConfig_present &&
+       rpc_read(conn, pConfig, sizeof(CUsharedconfig)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -678,12 +1034,12 @@ CUresult cuCtxSetSharedMemConfig(CUsharedconfig config) {
         LUPINE_REAL_CUDA_SYMBOL("cuCtxSetSharedMemConfig"), config);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxSetSharedMemConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxSetSharedMemConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &config, sizeof(CUsharedconfig)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -710,9 +1066,82 @@ CUresult cuModuleUnload(CUmodule hmod) {
   return return_value;
 }
 
+CUresult cuModuleGetLoadingMode(CUmoduleLoadingMode *mode) {
+  lupine_route route = lupine_route_for_default();
+  if (mode == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_loading_mode_cache_lookup(lupine_route_remote_conn(route), mode))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuModuleGetLoadingMode"), mode);
+    if (return_value == CUDA_SUCCESS)
+      lupine_loading_mode_cache_insert(lupine_route_remote_conn(route), *mode);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t mode_present = mode != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuModuleGetLoadingMode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &mode_present, sizeof(uint8_t)) < 0 ||
+      (mode_present &&
+       rpc_write(conn, mode, sizeof(CUmoduleLoadingMode)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (mode_present && rpc_read(conn, mode, sizeof(CUmoduleLoadingMode)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_loading_mode_cache_insert(lupine_route_remote_conn(route), *mode);
+  return return_value;
+}
+
+CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod,
+                             const char *name) {
+  lupine_route route = lupine_route_for_module(hmod);
+  if (hfunc == nullptr || name == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_module_function(hmod, name, route, hfunc))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuModuleGetFunction"), hfunc, hmod, name);
+    if (return_value == CUDA_SUCCESS)
+      lupine_finish_module_get_function(*hfunc, hmod, name, route);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t hfunc_present = hfunc != nullptr;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuModuleGetFunction,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &hfunc_present, sizeof(uint8_t)) < 0 ||
+      (hfunc_present && rpc_write(conn, hfunc, sizeof(CUfunction)) < 0) ||
+      rpc_write(conn, &hmod, sizeof(CUmodule)) < 0 ||
+      rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (hfunc_present && rpc_read(conn, hfunc, sizeof(CUfunction)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_finish_module_get_function(*hfunc, hmod, name, route);
+  return return_value;
+}
+
 CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
                               const char *name) {
   lupine_route route = lupine_route_for_module(hmod);
+  size_t global_bytes = 0;
+  if (bytes == nullptr && dptr != nullptr)
+    bytes = &global_bytes;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -721,23 +1150,28 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
     if (return_value == CUDA_SUCCESS && dptr != nullptr) {
       lupine_note_deviceptr_owner_route(*dptr, route);
     }
-    if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+    if (return_value == CUDA_SUCCESS && dptr != nullptr) {
       lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+      lupine_adopt_managed_global(route, *dptr, *bytes);
+    }
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t dptr_present = dptr != nullptr;
   uint8_t bytes_present = bytes != nullptr;
-  std::size_t name_len = std::strlen(name) + 1;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleGetGlobal_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuModuleGetGlobal_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
       (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytes_present, sizeof(uint8_t)) < 0 ||
       (bytes_present && rpc_write(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_write(conn, &hmod, sizeof(CUmodule)) < 0 ||
       rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
       (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       (bytes_present && rpc_read(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -746,8 +1180,10 @@ CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod,
   if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_owner_route(*dptr, route);
   }
-  if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+    lupine_adopt_managed_global(route, *dptr, *bytes);
+  }
   return return_value;
 }
 
@@ -758,13 +1194,19 @@ CUresult cuModuleGetTexRef(CUtexref *pTexRef, CUmodule hmod, const char *name) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuModuleGetTexRef"), pTexRef, hmod, name);
   conn_t *conn = lupine_route_remote_conn(route);
-  std::size_t name_len = std::strlen(name) + 1;
+  uint8_t pTexRef_present = pTexRef != nullptr;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleGetTexRef) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuModuleGetTexRef, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pTexRef_present, sizeof(uint8_t)) < 0 ||
+      (pTexRef_present && rpc_write(conn, pTexRef, sizeof(CUtexref)) < 0) ||
       rpc_write(conn, &hmod, sizeof(CUmodule)) < 0 ||
       rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pTexRef, sizeof(CUtexref)) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pTexRef_present && rpc_read(conn, pTexRef, sizeof(CUtexref)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -779,13 +1221,19 @@ CUresult cuModuleGetSurfRef(CUsurfref *pSurfRef, CUmodule hmod,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuModuleGetSurfRef"), pSurfRef, hmod, name);
   conn_t *conn = lupine_route_remote_conn(route);
-  std::size_t name_len = std::strlen(name) + 1;
+  uint8_t pSurfRef_present = pSurfRef != nullptr;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuModuleGetSurfRef) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuModuleGetSurfRef, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pSurfRef_present, sizeof(uint8_t)) < 0 ||
+      (pSurfRef_present && rpc_write(conn, pSurfRef, sizeof(CUsurfref)) < 0) ||
       rpc_write(conn, &hmod, sizeof(CUmodule)) < 0 ||
       rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pSurfRef, sizeof(CUsurfref)) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pSurfRef_present && rpc_read(conn, pSurfRef, sizeof(CUsurfref)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -803,23 +1251,71 @@ CUresult cuLibraryUnload(CUlibrary library) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuLibraryUnload,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryUnload, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_release_library_retained_strings(library);
   return return_value;
 }
 
-CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+CUresult cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library,
+                            const char *name) {
   lupine_route route = lupine_route_for_library(library);
+  if (pKernel == nullptr || name == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_library_kernel(library, name, pKernel))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuLibraryGetKernel"), pKernel, library, name);
+    if (return_value == CUDA_SUCCESS)
+      return_value =
+          lupine_record_library_kernel(*pKernel, library, name, route);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pKernel_present = pKernel != nullptr;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryGetKernel, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pKernel_present, sizeof(uint8_t)) < 0 ||
+      (pKernel_present && rpc_write(conn, pKernel, sizeof(CUkernel)) < 0) ||
+      rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
+      rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pKernel_present && rpc_read(conn, pKernel, sizeof(CUkernel)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    return_value = lupine_record_library_kernel(*pKernel, library, name, route);
+  return return_value;
+}
+
+CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+  lupine_route route = lupine_route_for_current_context();
+  if (pMod == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved =
+      lupine_load_recorded_library_on_route(library, route, &library);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_library_module(library, pMod)) {
+    lupine_note_module_owner_route(*pMod, route);
+    lupine_record_library_module(*pMod, library);
+    return CUDA_SUCCESS;
+  }
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -832,11 +1328,15 @@ CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pMod_present = pMod != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLibraryGetModule) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryGetModule, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pMod_present, sizeof(uint8_t)) < 0 ||
+      (pMod_present && rpc_write(conn, pMod, sizeof(CUmodule)) < 0) ||
       rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pMod, sizeof(CUmodule)) < 0 ||
+      (pMod_present && rpc_read(conn, pMod, sizeof(CUmodule)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -848,9 +1348,84 @@ CUresult cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
   return return_value;
 }
 
+CUresult cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
+  lupine_route route = lupine_route_for_default();
+  CUcontext current_context = nullptr;
+  CUfunction staged_func = nullptr;
+  CUfunction *caller_func = pFunc;
+  CUresult status = lupine_prepare_kernel_get_function(
+      caller_func, &kernel, &route, &current_context);
+  if (status != CUDA_ERROR_NOT_READY)
+    return status;
+  pFunc = &staged_func;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuKernelGetFunction"), pFunc, kernel);
+    return_value = lupine_finish_kernel_get_function(
+        return_value, route, current_context, kernel, staged_func, caller_func);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pFunc_present = pFunc != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelGetFunction,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pFunc_present, sizeof(uint8_t)) < 0 ||
+      (pFunc_present && rpc_write(conn, pFunc, sizeof(CUfunction)) < 0) ||
+      rpc_write(conn, &kernel, sizeof(CUkernel)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pFunc_present && rpc_read(conn, pFunc, sizeof(CUfunction)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = lupine_finish_kernel_get_function(
+      return_value, route, current_context, kernel, staged_func, caller_func);
+  return return_value;
+}
+
+CUresult cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
+  lupine_route route =
+      lupine_route_for_function(reinterpret_cast<CUfunction>(kernel));
+  if (pLib == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_try_cached_kernel_library(kernel, pLib))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuKernelGetLibrary"), pLib, kernel);
+    if (return_value == CUDA_SUCCESS && pLib != nullptr) {
+      lupine_note_library_owner_route(*pLib, route);
+    }
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pLib_present = pLib != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelGetLibrary, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pLib_present, sizeof(uint8_t)) < 0 ||
+      (pLib_present && rpc_write(conn, pLib, sizeof(CUlibrary)) < 0) ||
+      rpc_write(conn, &kernel, sizeof(CUkernel)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pLib_present && rpc_read(conn, pLib, sizeof(CUlibrary)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && pLib != nullptr) {
+    lupine_note_library_owner_route(*pLib, route);
+  }
+  return return_value;
+}
+
 CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
                             const char *name) {
-  lupine_route route = lupine_route_for_library(library);
+  lupine_route route = lupine_route_for_current_context();
+  CUresult resolved =
+      lupine_load_recorded_library_on_route(library, route, &library);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -866,16 +1441,19 @@ CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t dptr_present = dptr != nullptr;
   uint8_t bytes_present = bytes != nullptr;
-  std::size_t name_len = std::strlen(name) + 1;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLibraryGetGlobal) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryGetGlobal, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
       (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytes_present, sizeof(uint8_t)) < 0 ||
       (bytes_present && rpc_write(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
       rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
       (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       (bytes_present && rpc_read(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -892,6 +1470,9 @@ CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUlibrary library,
 CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes,
                              CUlibrary library, const char *name) {
   lupine_route route = lupine_route_for_library(library);
+  size_t global_bytes = 0;
+  if (bytes == nullptr && dptr != nullptr)
+    bytes = &global_bytes;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -900,23 +1481,28 @@ CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes,
     if (return_value == CUDA_SUCCESS && dptr != nullptr) {
       lupine_note_deviceptr_owner_route(*dptr, route);
     }
-    if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+    if (return_value == CUDA_SUCCESS && dptr != nullptr) {
       lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+      lupine_adopt_managed_global(route, *dptr, *bytes);
+    }
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t dptr_present = dptr != nullptr;
   uint8_t bytes_present = bytes != nullptr;
-  std::size_t name_len = std::strlen(name) + 1;
+  std::size_t name_len =
+      name == nullptr ? 0 : static_cast<std::size_t>(std::strlen(name) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLibraryGetManaged) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryGetManaged,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
       (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytes_present, sizeof(uint8_t)) < 0 ||
       (bytes_present && rpc_write(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
       rpc_write(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, name, name_len) < 0 || rpc_wait_for_response(conn) < 0 ||
+      (name_len != 0 && rpc_write(conn, name, name_len) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
       (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       (bytes_present && rpc_read(conn, bytes, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -925,8 +1511,10 @@ CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes,
   if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_owner_route(*dptr, route);
   }
-  if (return_value == CUDA_SUCCESS && dptr != nullptr && bytes != nullptr)
+  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     lupine_note_deviceptr_allocation_route(*dptr, *bytes, route);
+    lupine_adopt_managed_global(route, *dptr, *bytes);
+  }
   return return_value;
 }
 
@@ -939,17 +1527,65 @@ CUresult cuLibraryGetUnifiedFunction(void **fptr, CUlibrary library,
         LUPINE_REAL_CUDA_SYMBOL("cuLibraryGetUnifiedFunction"), fptr, library,
         symbol);
   conn_t *conn = lupine_route_remote_conn(route);
-  std::size_t symbol_len = std::strlen(symbol) + 1;
+  uint8_t fptr_present = fptr != nullptr;
+  std::size_t symbol_len =
+      symbol == nullptr ? 0 : static_cast<std::size_t>(std::strlen(symbol) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLibraryGetUnifiedFunction) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLibraryGetUnifiedFunction,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &fptr_present, sizeof(uint8_t)) < 0 ||
+      (fptr_present && rpc_write(conn, fptr, sizeof(void *)) < 0) ||
       rpc_write(conn, &library, sizeof(CUlibrary)) < 0 ||
       rpc_write(conn, &symbol_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, symbol, symbol_len) < 0 ||
+      (symbol_len != 0 && rpc_write(conn, symbol, symbol_len) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, fptr, sizeof(void *)) < 0 ||
+      (fptr_present && rpc_read(conn, fptr, sizeof(void *)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuKernelGetAttribute(int *pi, CUfunction_attribute attrib,
+                              CUkernel kernel, CUdevice dev) {
+  lupine_route route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  lupine_kernel_attribute_key key{lupine_route_identity(route), kernel,
+                                  (int)attrib, (int)dev};
+  if (!lupine_route_is_local(route) && lupine_attribute_get(key, *pi))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuKernelGetAttribute"), pi, attrib, kernel,
+        dev);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_attribute_set(key, *pi);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pi_present = pi != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pi_present, sizeof(uint8_t)) < 0 ||
+      (pi_present && rpc_write(conn, pi, sizeof(int)) < 0) ||
+      rpc_write(conn, &attrib, sizeof(CUfunction_attribute)) < 0 ||
+      rpc_write(conn, &kernel, sizeof(CUkernel)) < 0 ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pi_present && rpc_read(conn, pi, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_attribute_set(key, *pi);
   return return_value;
 }
 
@@ -958,34 +1594,38 @@ CUresult cuKernelSetAttribute(CUfunction_attribute attrib, int val,
   lupine_route route = lupine_route_for_device(&dev);
   if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
     return CUDA_ERROR_INVALID_DEVICE;
+  if (lupine_function_attribute_set_rejected(attrib, val))
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
+  lupine_kernel_attribute_key key{lupine_route_identity(route), kernel,
+                                  (int)attrib, (int)dev};
+  int cached = 0;
+  if (lupine_attribute_get(key, cached, lupine_attribute_source::set) &&
+      cached == val)
+    return CUDA_SUCCESS;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuKernelSetAttribute"), attrib, val, kernel,
         dev);
-    if (return_value == CUDA_SUCCESS) {
-      lupine_kernel_attribute_set_note(lupine_route_identity(route), kernel,
-                                       (int)attrib, (int)dev, val);
-    }
+    if (return_value == CUDA_SUCCESS)
+      lupine_attribute_set(key, val, lupine_attribute_source::set);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuKernelSetAttribute,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelSetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &attrib, sizeof(CUfunction_attribute)) < 0 ||
       rpc_write(conn, &val, sizeof(int)) < 0 ||
       rpc_write(conn, &kernel, sizeof(CUkernel)) < 0 ||
-      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 || rpc_write_end(conn) < 0) {
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
   return_value = CUDA_SUCCESS;
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_attribute_set_note(lupine_route_identity(route), kernel,
-                                     (int)attrib, (int)dev, val);
-  }
+  if (return_value == CUDA_SUCCESS)
+    lupine_attribute_set(key, val, lupine_attribute_source::set);
   return return_value;
 }
 
@@ -994,6 +1634,9 @@ CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config,
   lupine_route route = lupine_route_for_device(&dev);
   if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
     return CUDA_ERROR_INVALID_DEVICE;
+  CUresult resolved = lupine_resolve_kernel_for_route(&kernel, route);
+  if (resolved != CUDA_SUCCESS)
+    return resolved;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -1004,14 +1647,13 @@ CUresult cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config,
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuKernelSetCacheConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelSetCacheConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &kernel, sizeof(CUkernel)) < 0 ||
       rpc_write(conn, &config, sizeof(CUfunc_cache)) < 0 ||
-      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_disable_local_occupancy();
   return return_value;
@@ -1025,24 +1667,27 @@ CUresult cuKernelGetName(const char **name, CUkernel hfunc) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuKernelGetName"),
                                     name, hfunc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t name_present = name != nullptr;
   std::size_t name_len = 0;
-  std::string name_result;
-  if (name == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  lupine_scratch_buffer<256> lupine_name_buf;
+  char *name_data = nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuKernelGetName) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuKernelGetName, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &name_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &hfunc, sizeof(CUkernel)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      name_len > (1U << 20) || (name_result.resize(name_len), false) ||
-      (name_len != 0 && rpc_read(conn, name_result.data(), name_len) < 0) ||
+      (name_present &&
+       (rpc_read(conn, &name_len, sizeof(std::size_t)) < 0 ||
+        name_len > (1U << 20) ||
+        lupine_name_buf.read_into(conn, name_data, name_len) < 0)) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS) {
-    const char *name_stored =
-        lupine_retain_returned_string(reinterpret_cast<const void *>(hfunc),
-                                      name_result.data(), name_result.size());
+  if (return_value == CUDA_SUCCESS && name_present) {
+    const char *name_stored = lupine_retain_returned_string(
+        reinterpret_cast<const void *>(hfunc),
+        name_data != nullptr ? name_data : "", name_len);
     if (name_stored == nullptr)
       return CUDA_ERROR_OUT_OF_MEMORY;
     *name = name_stored;
@@ -1057,13 +1702,18 @@ CUresult cuMemGetInfo_v2(size_t *free, size_t *total) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemGetInfo_v2"),
                                     free, total);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t free_present = free != nullptr;
+  uint8_t total_present = total != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemGetInfo_v2) < 0 ||
-      rpc_write(conn, free, sizeof(size_t)) < 0 ||
-      rpc_write(conn, total, sizeof(size_t)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemGetInfo_v2, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &free_present, sizeof(uint8_t)) < 0 ||
+      (free_present && rpc_write(conn, free, sizeof(size_t)) < 0) ||
+      rpc_write(conn, &total_present, sizeof(uint8_t)) < 0 ||
+      (total_present && rpc_write(conn, total, sizeof(size_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, free, sizeof(size_t)) < 0 ||
-      rpc_read(conn, total, sizeof(size_t)) < 0 ||
+      (free_present && rpc_read(conn, free, sizeof(size_t)) < 0) ||
+      (total_present && rpc_read(conn, total, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1076,28 +1726,26 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemAlloc_v2"), dptr, bytesize);
-    if (return_value == CUDA_SUCCESS && dptr != nullptr) {
-      lupine_note_deviceptr_owner_route(*dptr, route);
-    }
     if (return_value == CUDA_SUCCESS && dptr != nullptr)
-      lupine_note_deviceptr_allocation_route(*dptr, bytesize, route);
+      return_value = lupine_record_disjoint_allocation(
+          dptr, bytesize, route, [&] { return cuMemAlloc_v2(dptr, bytesize); });
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dptr_present = dptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAlloc_v2) < 0 ||
-      rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAlloc_v2, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
+      (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytesize, sizeof(size_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
-    lupine_note_deviceptr_owner_route(*dptr, route);
-  }
   if (return_value == CUDA_SUCCESS && dptr != nullptr)
-    lupine_note_deviceptr_allocation_route(*dptr, bytesize, route);
+    return_value = lupine_record_disjoint_allocation(
+        dptr, bytesize, route, [&] { return cuMemAlloc_v2(dptr, bytesize); });
   return return_value;
 }
 
@@ -1111,42 +1759,49 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
         LUPINE_REAL_CUDA_SYMBOL("cuMemAllocPitch_v2"), dptr, pPitch,
         WidthInBytes, Height, ElementSizeBytes);
     if (return_value == CUDA_SUCCESS && dptr != nullptr) {
-      lupine_note_deviceptr_owner_route(*dptr, route);
-    }
-    if (return_value == CUDA_SUCCESS && dptr != nullptr) {
       size_t allocation_size = 0;
       if (pPitch != nullptr)
         allocation_size = (*pPitch) * Height;
       else
         allocation_size = WidthInBytes * Height;
-      lupine_note_deviceptr_allocation_route(*dptr, allocation_size, route);
+      return_value =
+          lupine_record_disjoint_allocation(dptr, allocation_size, route, [&] {
+            return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
+                                      ElementSizeBytes);
+          });
     }
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dptr_present = dptr != nullptr;
+  uint8_t pPitch_present = pPitch != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAllocPitch_v2) < 0 ||
-      rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, pPitch, sizeof(size_t)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAllocPitch_v2, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
+      (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
+      rpc_write(conn, &pPitch_present, sizeof(uint8_t)) < 0 ||
+      (pPitch_present && rpc_write(conn, pPitch, sizeof(size_t)) < 0) ||
       rpc_write(conn, &WidthInBytes, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
       rpc_write(conn, &ElementSizeBytes, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_read(conn, pPitch, sizeof(size_t)) < 0 ||
+      (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
+      (pPitch_present && rpc_read(conn, pPitch, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS && dptr != nullptr) {
-    lupine_note_deviceptr_owner_route(*dptr, route);
-  }
   if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     size_t allocation_size = 0;
     if (pPitch != nullptr)
       allocation_size = (*pPitch) * Height;
     else
       allocation_size = WidthInBytes * Height;
-    lupine_note_deviceptr_allocation_route(*dptr, allocation_size, route);
+    return_value =
+        lupine_record_disjoint_allocation(dptr, allocation_size, route, [&] {
+          return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
+                                    ElementSizeBytes);
+        });
   }
   return return_value;
 }
@@ -1162,7 +1817,8 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize,
   uint8_t pbase_present = pbase != nullptr;
   uint8_t psize_present = psize != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemGetAddressRange_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemGetAddressRange_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &pbase_present, sizeof(uint8_t)) < 0 ||
       (pbase_present && rpc_write(conn, pbase, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &psize_present, sizeof(uint8_t)) < 0 ||
@@ -1178,32 +1834,33 @@ CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize,
 }
 
 CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
-  if (dev == nullptr || pciBusId == nullptr) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  return lupine_lookup_device_on_all_routes(
-      dev, [&](lupine_route route, CUdevice *route_output) {
-        CUdevice *dev = route_output;
-        CUresult return_value;
-        if (lupine_route_is_local(route))
-          return lupine_call_real_cuda_fn(
-              LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetByPCIBusId"), dev, pciBusId);
-        conn_t *conn = lupine_route_remote_conn(route);
-        uint8_t dev_present = dev != nullptr;
-        std::size_t pciBusId_len = std::strlen(pciBusId) + 1;
-        if (lupine_prepare_rpc(conn) < 0 ||
-            rpc_write_start_request(conn, RPC_cuDeviceGetByPCIBusId) < 0 ||
-            rpc_write(conn, &dev_present, sizeof(uint8_t)) < 0 ||
-            (dev_present && rpc_write(conn, dev, sizeof(CUdevice)) < 0) ||
-            rpc_write(conn, &pciBusId_len, sizeof(std::size_t)) < 0 ||
-            rpc_write(conn, pciBusId, pciBusId_len) < 0 ||
-            rpc_wait_for_response(conn) < 0 ||
-            (dev_present && rpc_read(conn, dev, sizeof(CUdevice)) < 0) ||
-            rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-            rpc_read_end(conn) < 0)
-          return CUDA_ERROR_DEVICE_UNAVAILABLE;
-        return return_value;
-      });
+  return lupine_lookup_device_on_all_routes(dev, [&](lupine_route route,
+                                                     CUdevice *route_output) {
+    CUdevice *dev = route_output;
+    CUresult return_value;
+    if (lupine_route_is_local(route))
+      return lupine_call_real_cuda_fn(
+          LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetByPCIBusId"), dev, pciBusId);
+    conn_t *conn = lupine_route_remote_conn(route);
+    uint8_t dev_present = dev != nullptr;
+    std::size_t pciBusId_len =
+        pciBusId == nullptr
+            ? 0
+            : static_cast<std::size_t>(std::strlen(pciBusId) + 1);
+    if (lupine_prepare_rpc(conn) < 0 ||
+        rpc_write_start_request_on(conn, RPC_cuDeviceGetByPCIBusId,
+                                   RPC_SCOPE_NONE) < 0 ||
+        rpc_write(conn, &dev_present, sizeof(uint8_t)) < 0 ||
+        (dev_present && rpc_write(conn, dev, sizeof(CUdevice)) < 0) ||
+        rpc_write(conn, &pciBusId_len, sizeof(std::size_t)) < 0 ||
+        (pciBusId_len != 0 && rpc_write(conn, pciBusId, pciBusId_len) < 0) ||
+        rpc_wait_for_response(conn) < 0 ||
+        (dev_present && rpc_read(conn, dev, sizeof(CUdevice)) < 0) ||
+        rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+        rpc_read_end(conn) < 0)
+      return CUDA_ERROR_DEVICE_UNAVAILABLE;
+    return return_value;
+  });
 }
 
 CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
@@ -1215,13 +1872,16 @@ CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetPCIBusId"), pciBusId, len, dev);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pciBusId_null = pciBusId == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetPCIBusId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetPCIBusId,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &len, sizeof(int)) < 0 ||
+      rpc_write(conn, &pciBusId_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      (len * sizeof(char) != 0 &&
-       rpc_read(conn, pciBusId, len * sizeof(char)) < 0) ||
+      (!pciBusId_null && (len <= 0 ? 0 : len * sizeof(char)) != 0 &&
+       rpc_read(conn, pciBusId, (len <= 0 ? 0 : len * sizeof(char))) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1235,12 +1895,17 @@ CUresult cuIpcGetEventHandle(CUipcEventHandle *pHandle, CUevent event) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuIpcGetEventHandle"), pHandle, event);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_present = pHandle != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuIpcGetEventHandle) < 0 ||
-      rpc_write(conn, pHandle, sizeof(CUipcEventHandle)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuIpcGetEventHandle,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
+      rpc_write(conn, &pHandle_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_present &&
+       rpc_write(conn, pHandle, sizeof(CUipcEventHandle)) < 0) ||
       rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle, sizeof(CUipcEventHandle)) < 0 ||
+      (pHandle_present &&
+       rpc_read(conn, pHandle, sizeof(CUipcEventHandle)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1254,12 +1919,15 @@ CUresult cuIpcOpenEventHandle(CUevent *phEvent, CUipcEventHandle handle) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuIpcOpenEventHandle"), phEvent, handle);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phEvent_present = phEvent != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuIpcOpenEventHandle) < 0 ||
-      rpc_write(conn, phEvent, sizeof(CUevent)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuIpcOpenEventHandle,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phEvent_present, sizeof(uint8_t)) < 0 ||
+      (phEvent_present && rpc_write(conn, phEvent, sizeof(CUevent)) < 0) ||
       rpc_write(conn, &handle, sizeof(CUipcEventHandle)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phEvent, sizeof(CUevent)) < 0 ||
+      (phEvent_present && rpc_read(conn, phEvent, sizeof(CUevent)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1273,12 +1941,17 @@ CUresult cuIpcGetMemHandle(CUipcMemHandle *pHandle, CUdeviceptr dptr) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuIpcGetMemHandle"), pHandle, dptr);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_present = pHandle != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuIpcGetMemHandle) < 0 ||
-      rpc_write(conn, pHandle, sizeof(CUipcMemHandle)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuIpcGetMemHandle, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pHandle_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_present &&
+       rpc_write(conn, pHandle, sizeof(CUipcMemHandle)) < 0) ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle, sizeof(CUipcMemHandle)) < 0 ||
+      (pHandle_present &&
+       rpc_read(conn, pHandle, sizeof(CUipcMemHandle)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1293,13 +1966,16 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pdptr, CUipcMemHandle handle,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuIpcOpenMemHandle_v2"), pdptr, handle, Flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pdptr_present = pdptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuIpcOpenMemHandle_v2) < 0 ||
-      rpc_write(conn, pdptr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuIpcOpenMemHandle_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pdptr_present, sizeof(uint8_t)) < 0 ||
+      (pdptr_present && rpc_write(conn, pdptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &handle, sizeof(CUipcMemHandle)) < 0 ||
       rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pdptr, sizeof(CUdeviceptr)) < 0 ||
+      (pdptr_present && rpc_read(conn, pdptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1338,7 +2014,7 @@ CUresult cuMemcpyPeer(CUdeviceptr dstDevice, CUcontext dstContext,
                                     srcContext, ByteCount);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyPeer) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyPeer, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstContext, sizeof(CUcontext)) < 0 ||
       rpc_write(conn, &srcDevice, sizeof(CUdeviceptr)) < 0 ||
@@ -1354,6 +2030,7 @@ CUresult cuMemcpyPeer(CUdeviceptr dstDevice, CUcontext dstContext,
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                          size_t ByteCount) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   if (!lupine_deviceptrs_share_route(dstDevice, srcDevice)) {
     return lupine_cuMemcpyDtoD_via_client(dstDevice, srcDevice, ByteCount,
                                           nullptr, false);
@@ -1369,11 +2046,11 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyDtoD_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoD_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &srcDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &ByteCount, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1391,7 +2068,7 @@ CUresult cuMemcpyDtoA_v2(CUarray dstArray, size_t dstOffset,
                                     dstArray, dstOffset, srcDevice, ByteCount);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyDtoA_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoA_v2, nullptr) < 0 ||
       rpc_write(conn, &dstArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &dstOffset, sizeof(size_t)) < 0 ||
       rpc_write(conn, &srcDevice, sizeof(CUdeviceptr)) < 0 ||
@@ -1406,13 +2083,14 @@ CUresult cuMemcpyDtoA_v2(CUarray dstArray, size_t dstOffset,
 CUresult cuMemcpyAtoD_v2(CUdeviceptr dstDevice, CUarray srcArray,
                          size_t srcOffset, size_t ByteCount) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemcpyAtoD_v2"),
                                     dstDevice, srcArray, srcOffset, ByteCount);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyAtoD_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyAtoD_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &srcArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &srcOffset, sizeof(size_t)) < 0 ||
@@ -1434,7 +2112,7 @@ CUresult cuMemcpyAtoA_v2(CUarray dstArray, size_t dstOffset, CUarray srcArray,
                                     ByteCount);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyAtoA_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyAtoA_v2, nullptr) < 0 ||
       rpc_write(conn, &dstArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &dstOffset, sizeof(size_t)) < 0 ||
       rpc_write(conn, &srcArray, sizeof(CUarray)) < 0 ||
@@ -1462,23 +2140,23 @@ CUresult cuMemcpyPeerAsync(CUdeviceptr dstDevice, CUcontext dstContext,
         srcDevice, srcContext, ByteCount, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemcpyPeerAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyPeerAsync, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstContext, sizeof(CUcontext)) < 0 ||
       rpc_write(conn, &srcDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &srcContext, sizeof(CUcontext)) < 0 ||
       rpc_write(conn, &ByteCount, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                               size_t ByteCount, CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   if (!lupine_deviceptrs_share_route(dstDevice, srcDevice)) {
     return lupine_cuMemcpyDtoD_via_client(dstDevice, srcDevice, ByteCount,
                                           hStream, true);
@@ -1489,23 +2167,21 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
         LUPINE_REAL_CUDA_SYMBOL("cuMemcpyDtoDAsync_v2"), dstDevice, srcDevice,
         ByteCount, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemcpyDtoDAsync_v2,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoDAsync_v2, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &srcDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &ByteCount, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -1516,11 +2192,11 @@ CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD8_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD8_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &uc, sizeof(unsigned char)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1531,6 +2207,7 @@ CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
 
 CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -1541,11 +2218,11 @@ CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD16_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD16_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &us, sizeof(unsigned short)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1556,6 +2233,7 @@ CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
 
 CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -1566,11 +2244,11 @@ CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD32_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD32_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &ui, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1582,6 +2260,7 @@ CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
 CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
                          unsigned char uc, size_t Width, size_t Height) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -1593,13 +2272,13 @@ CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD2D8_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D8_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &uc, sizeof(unsigned char)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1611,6 +2290,7 @@ CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
 CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
                           unsigned short us, size_t Width, size_t Height) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -1622,13 +2302,13 @@ CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD2D16_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D16_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &us, sizeof(unsigned short)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1640,6 +2320,7 @@ CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
 CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
                           unsigned int ui, size_t Width, size_t Height) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -1651,13 +2332,13 @@ CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemsetD2D32_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D32_v2, nullptr) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &ui, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1669,151 +2350,139 @@ CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
 CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N,
                          CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemsetD8Async"),
                                     dstDevice, uc, N, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD8Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD8Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &uc, sizeof(unsigned char)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N,
                           CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemsetD16Async"),
                                     dstDevice, us, N, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD16Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD16Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &us, sizeof(unsigned short)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N,
                           CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemsetD32Async"),
                                     dstDevice, ui, N, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD32Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD32Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &ui, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &N, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch,
                            unsigned char uc, size_t Width, size_t Height,
                            CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemsetD2D8Async"), dstDevice, dstPitch, uc,
         Width, Height, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD2D8Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D8Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &uc, sizeof(unsigned char)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch,
                             unsigned short us, size_t Width, size_t Height,
                             CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemsetD2D16Async"), dstDevice, dstPitch, us,
         Width, Height, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD2D16Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D16Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &us, sizeof(unsigned short)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch,
                             unsigned int ui, size_t Width, size_t Height,
                             CUstream hStream) {
   lupine_route route = lupine_route_for_deviceptr(dstDevice);
+  lupine_note_device_write(dstDevice);
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemsetD2D32Async"), dstDevice, dstPitch, ui,
         Width, Height, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuMemsetD2D32Async,
-                                    &async_sequence) < 0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemsetD2D32Async, hStream) < 0 ||
       rpc_write(conn, &dstDevice, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &dstPitch, sizeof(size_t)) < 0 ||
       rpc_write(conn, &ui, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &Width, sizeof(size_t)) < 0 ||
       rpc_write(conn, &Height, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  return return_value;
 }
 
 CUresult cuArrayCreate_v2(CUarray *pHandle,
@@ -1824,13 +2493,19 @@ CUresult cuArrayCreate_v2(CUarray *pHandle,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuArrayCreate_v2"),
                                     pHandle, pAllocateArray);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_present = pHandle != nullptr;
+  uint8_t pAllocateArray_present = pAllocateArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArrayCreate_v2) < 0 ||
-      rpc_write(conn, pHandle, sizeof(CUarray)) < 0 ||
-      rpc_write(conn, pAllocateArray, sizeof(const CUDA_ARRAY_DESCRIPTOR)) <
+      rpc_write_start_request_on(conn, RPC_cuArrayCreate_v2, RPC_SCOPE_NONE) <
           0 ||
+      rpc_write(conn, &pHandle_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_present && rpc_write(conn, pHandle, sizeof(CUarray)) < 0) ||
+      rpc_write(conn, &pAllocateArray_present, sizeof(uint8_t)) < 0 ||
+      (pAllocateArray_present &&
+       rpc_write(conn, pAllocateArray, sizeof(const CUDA_ARRAY_DESCRIPTOR)) <
+           0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle, sizeof(CUarray)) < 0 ||
+      (pHandle_present && rpc_read(conn, pHandle, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1846,12 +2521,17 @@ CUresult cuArrayGetDescriptor_v2(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
         LUPINE_REAL_CUDA_SYMBOL("cuArrayGetDescriptor_v2"), pArrayDescriptor,
         hArray);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pArrayDescriptor_present = pArrayDescriptor != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArrayGetDescriptor_v2) < 0 ||
-      rpc_write(conn, pArrayDescriptor, sizeof(CUDA_ARRAY_DESCRIPTOR)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuArrayGetDescriptor_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pArrayDescriptor_present, sizeof(uint8_t)) < 0 ||
+      (pArrayDescriptor_present &&
+       rpc_write(conn, pArrayDescriptor, sizeof(CUDA_ARRAY_DESCRIPTOR)) < 0) ||
       rpc_write(conn, &hArray, sizeof(CUarray)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pArrayDescriptor, sizeof(CUDA_ARRAY_DESCRIPTOR)) < 0 ||
+      (pArrayDescriptor_present &&
+       rpc_read(conn, pArrayDescriptor, sizeof(CUDA_ARRAY_DESCRIPTOR)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1868,14 +2548,19 @@ cuArrayGetSparseProperties(CUDA_ARRAY_SPARSE_PROPERTIES *sparseProperties,
         LUPINE_REAL_CUDA_SYMBOL("cuArrayGetSparseProperties"), sparseProperties,
         array);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t sparseProperties_present = sparseProperties != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArrayGetSparseProperties) < 0 ||
-      rpc_write(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuArrayGetSparseProperties,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &sparseProperties_present, sizeof(uint8_t)) < 0 ||
+      (sparseProperties_present &&
+       rpc_write(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
+           0) ||
       rpc_write(conn, &array, sizeof(CUarray)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
-          0 ||
+      (sparseProperties_present &&
+       rpc_read(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
+           0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1891,15 +2576,19 @@ CUresult cuMipmappedArrayGetSparseProperties(
         LUPINE_REAL_CUDA_SYMBOL("cuMipmappedArrayGetSparseProperties"),
         sparseProperties, mipmap);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t sparseProperties_present = sparseProperties != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMipmappedArrayGetSparseProperties) <
-          0 ||
-      rpc_write(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuMipmappedArrayGetSparseProperties,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &sparseProperties_present, sizeof(uint8_t)) < 0 ||
+      (sparseProperties_present &&
+       rpc_write(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
+           0) ||
       rpc_write(conn, &mipmap, sizeof(CUmipmappedArray)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
-          0 ||
+      (sparseProperties_present &&
+       rpc_read(conn, sparseProperties, sizeof(CUDA_ARRAY_SPARSE_PROPERTIES)) <
+           0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1918,15 +2607,20 @@ cuArrayGetMemoryRequirements(CUDA_ARRAY_MEMORY_REQUIREMENTS *memoryRequirements,
         LUPINE_REAL_CUDA_SYMBOL("cuArrayGetMemoryRequirements"),
         memoryRequirements, array, device);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t memoryRequirements_present = memoryRequirements != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArrayGetMemoryRequirements) < 0 ||
-      rpc_write(conn, memoryRequirements,
-                sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuArrayGetMemoryRequirements,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &memoryRequirements_present, sizeof(uint8_t)) < 0 ||
+      (memoryRequirements_present &&
+       rpc_write(conn, memoryRequirements,
+                 sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0) ||
       rpc_write(conn, &array, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &device, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, memoryRequirements,
-               sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0 ||
+      (memoryRequirements_present &&
+       rpc_read(conn, memoryRequirements,
+                sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1945,16 +2639,21 @@ CUresult cuMipmappedArrayGetMemoryRequirements(
         LUPINE_REAL_CUDA_SYMBOL("cuMipmappedArrayGetMemoryRequirements"),
         memoryRequirements, mipmap, device);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t memoryRequirements_present = memoryRequirements != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMipmappedArrayGetMemoryRequirements) <
-          0 ||
-      rpc_write(conn, memoryRequirements,
-                sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuMipmappedArrayGetMemoryRequirements,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &memoryRequirements_present, sizeof(uint8_t)) < 0 ||
+      (memoryRequirements_present &&
+       rpc_write(conn, memoryRequirements,
+                 sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0) ||
       rpc_write(conn, &mipmap, sizeof(CUmipmappedArray)) < 0 ||
       rpc_write(conn, &device, sizeof(CUdevice)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, memoryRequirements,
-               sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0 ||
+      (memoryRequirements_present &&
+       rpc_read(conn, memoryRequirements,
+                sizeof(CUDA_ARRAY_MEMORY_REQUIREMENTS)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -1969,13 +2668,18 @@ CUresult cuArrayGetPlane(CUarray *pPlaneArray, CUarray hArray,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuArrayGetPlane"),
                                     pPlaneArray, hArray, planeIdx);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pPlaneArray_present = pPlaneArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArrayGetPlane) < 0 ||
-      rpc_write(conn, pPlaneArray, sizeof(CUarray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuArrayGetPlane, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pPlaneArray_present, sizeof(uint8_t)) < 0 ||
+      (pPlaneArray_present &&
+       rpc_write(conn, pPlaneArray, sizeof(CUarray)) < 0) ||
       rpc_write(conn, &hArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &planeIdx, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pPlaneArray, sizeof(CUarray)) < 0 ||
+      (pPlaneArray_present &&
+       rpc_read(conn, pPlaneArray, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2007,13 +2711,19 @@ CUresult cuArray3DCreate_v2(CUarray *pHandle,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuArray3DCreate_v2"), pHandle, pAllocateArray);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_present = pHandle != nullptr;
+  uint8_t pAllocateArray_present = pAllocateArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArray3DCreate_v2) < 0 ||
-      rpc_write(conn, pHandle, sizeof(CUarray)) < 0 ||
-      rpc_write(conn, pAllocateArray, sizeof(const CUDA_ARRAY3D_DESCRIPTOR)) <
+      rpc_write_start_request_on(conn, RPC_cuArray3DCreate_v2, RPC_SCOPE_NONE) <
           0 ||
+      rpc_write(conn, &pHandle_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_present && rpc_write(conn, pHandle, sizeof(CUarray)) < 0) ||
+      rpc_write(conn, &pAllocateArray_present, sizeof(uint8_t)) < 0 ||
+      (pAllocateArray_present &&
+       rpc_write(conn, pAllocateArray, sizeof(const CUDA_ARRAY3D_DESCRIPTOR)) <
+           0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle, sizeof(CUarray)) < 0 ||
+      (pHandle_present && rpc_read(conn, pHandle, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2029,12 +2739,18 @@ CUresult cuArray3DGetDescriptor_v2(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor,
         LUPINE_REAL_CUDA_SYMBOL("cuArray3DGetDescriptor_v2"), pArrayDescriptor,
         hArray);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pArrayDescriptor_present = pArrayDescriptor != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuArray3DGetDescriptor_v2) < 0 ||
-      rpc_write(conn, pArrayDescriptor, sizeof(CUDA_ARRAY3D_DESCRIPTOR)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuArray3DGetDescriptor_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pArrayDescriptor_present, sizeof(uint8_t)) < 0 ||
+      (pArrayDescriptor_present &&
+       rpc_write(conn, pArrayDescriptor, sizeof(CUDA_ARRAY3D_DESCRIPTOR)) <
+           0) ||
       rpc_write(conn, &hArray, sizeof(CUarray)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pArrayDescriptor, sizeof(CUDA_ARRAY3D_DESCRIPTOR)) < 0 ||
+      (pArrayDescriptor_present &&
+       rpc_read(conn, pArrayDescriptor, sizeof(CUDA_ARRAY3D_DESCRIPTOR)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2052,14 +2768,22 @@ cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
         LUPINE_REAL_CUDA_SYMBOL("cuMipmappedArrayCreate"), pHandle,
         pMipmappedArrayDesc, numMipmapLevels);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_present = pHandle != nullptr;
+  uint8_t pMipmappedArrayDesc_present = pMipmappedArrayDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMipmappedArrayCreate) < 0 ||
-      rpc_write(conn, pHandle, sizeof(CUmipmappedArray)) < 0 ||
-      rpc_write(conn, pMipmappedArrayDesc,
-                sizeof(const CUDA_ARRAY3D_DESCRIPTOR)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMipmappedArrayCreate,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pHandle_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_present &&
+       rpc_write(conn, pHandle, sizeof(CUmipmappedArray)) < 0) ||
+      rpc_write(conn, &pMipmappedArrayDesc_present, sizeof(uint8_t)) < 0 ||
+      (pMipmappedArrayDesc_present &&
+       rpc_write(conn, pMipmappedArrayDesc,
+                 sizeof(const CUDA_ARRAY3D_DESCRIPTOR)) < 0) ||
       rpc_write(conn, &numMipmapLevels, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pHandle, sizeof(CUmipmappedArray)) < 0 ||
+      (pHandle_present &&
+       rpc_read(conn, pHandle, sizeof(CUmipmappedArray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2076,13 +2800,18 @@ CUresult cuMipmappedArrayGetLevel(CUarray *pLevelArray,
         LUPINE_REAL_CUDA_SYMBOL("cuMipmappedArrayGetLevel"), pLevelArray,
         hMipmappedArray, level);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pLevelArray_present = pLevelArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMipmappedArrayGetLevel) < 0 ||
-      rpc_write(conn, pLevelArray, sizeof(CUarray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMipmappedArrayGetLevel,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pLevelArray_present, sizeof(uint8_t)) < 0 ||
+      (pLevelArray_present &&
+       rpc_write(conn, pLevelArray, sizeof(CUarray)) < 0) ||
       rpc_write(conn, &hMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
       rpc_write(conn, &level, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pLevelArray, sizeof(CUarray)) < 0 ||
+      (pLevelArray_present &&
+       rpc_read(conn, pLevelArray, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2117,14 +2846,17 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
         LUPINE_REAL_CUDA_SYMBOL("cuMemGetHandleForAddressRange"), handle, dptr,
         size, handleType, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t handle_null = handle == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemGetHandleForAddressRange) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemGetHandleForAddressRange,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
       rpc_write(conn, &handleType, sizeof(CUmemRangeHandleType)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
+      rpc_write(conn, &handle_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      (4 != 0 && rpc_read(conn, handle, 4) < 0) ||
+      (!handle_null && 4 != 0 && rpc_read(conn, handle, 4) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2140,15 +2872,18 @@ CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
         LUPINE_REAL_CUDA_SYMBOL("cuMemAddressReserve"), ptr, size, alignment,
         addr, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t ptr_present = ptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAddressReserve) < 0 ||
-      rpc_write(conn, ptr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAddressReserve,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &ptr_present, sizeof(uint8_t)) < 0 ||
+      (ptr_present && rpc_write(conn, ptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
       rpc_write(conn, &alignment, sizeof(size_t)) < 0 ||
       rpc_write(conn, &addr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, ptr, sizeof(CUdeviceptr)) < 0 ||
+      (ptr_present && rpc_read(conn, ptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2163,13 +2898,12 @@ CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) {
                                     ptr, size);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAddressFree) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAddressFree, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, &size, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &size, sizeof(size_t)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2182,13 +2916,21 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemCreate"),
                                     handle, size, prop, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t handle_present = handle != nullptr;
+  uint8_t prop_present = prop != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemCreate) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemCreate, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &handle_present, sizeof(uint8_t)) < 0 ||
+      (handle_present &&
+       rpc_write(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0) ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
-      rpc_write(conn, prop, sizeof(const CUmemAllocationProp)) < 0 ||
+      rpc_write(conn, &prop_present, sizeof(uint8_t)) < 0 ||
+      (prop_present &&
+       rpc_write(conn, prop, sizeof(const CUmemAllocationProp)) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
+      (handle_present &&
+       rpc_read(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2203,12 +2945,11 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
                                     handle);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemRelease) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemRelease, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2222,16 +2963,15 @@ CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                                     size, offset, handle, flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemMap) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemMap, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
       rpc_write(conn, &offset, sizeof(size_t)) < 0 ||
       rpc_write(conn, &handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2245,17 +2985,17 @@ CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count,
         LUPINE_REAL_CUDA_SYMBOL("cuMemMapArrayAsync"), mapInfoList, count,
         hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(CUarrayMapInfo) != 0 && mapInfoList == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t mapInfoList_null = mapInfoList == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemMapArrayAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemMapArrayAsync, hStream) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, mapInfoList, count * sizeof(CUarrayMapInfo)) < 0 ||
+      rpc_write(conn, &mapInfoList_null, sizeof(uint8_t)) < 0 ||
+      (!mapInfoList_null && count * sizeof(CUarrayMapInfo) != 0 &&
+       rpc_write(conn, mapInfoList, count * sizeof(CUarrayMapInfo)) < 0) ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2267,13 +3007,11 @@ CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
                                     size);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemUnmap) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemUnmap, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, &size, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &size, sizeof(size_t)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2285,18 +3023,19 @@ CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemSetAccess"),
                                     ptr, size, desc, count);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(const CUmemAccessDesc) != 0 && desc == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t desc_null = desc == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemSetAccess) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemSetAccess, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &size, sizeof(size_t)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
-      rpc_write(conn, desc, count * sizeof(const CUmemAccessDesc)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &desc_null, sizeof(uint8_t)) < 0 ||
+      (!desc_null && count * sizeof(const CUmemAccessDesc) != 0 &&
+       rpc_write(conn, desc, count * sizeof(const CUmemAccessDesc)) < 0) ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2308,12 +3047,21 @@ CUresult cuMemGetAccess(unsigned long long *flags,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemGetAccess"),
                                     flags, location, ptr);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
+  uint8_t location_present = location != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemGetAccess) < 0 ||
-      rpc_write(conn, location, sizeof(const CUmemLocation)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemGetAccess, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present &&
+       rpc_write(conn, flags, sizeof(unsigned long long)) < 0) ||
+      rpc_write(conn, &location_present, sizeof(uint8_t)) < 0 ||
+      (location_present &&
+       rpc_write(conn, location, sizeof(const CUmemLocation)) < 0) ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(unsigned long long)) < 0 ||
+      (flags_present &&
+       rpc_read(conn, flags, sizeof(unsigned long long)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2331,12 +3079,21 @@ cuMemGetAllocationGranularity(size_t *granularity,
         LUPINE_REAL_CUDA_SYMBOL("cuMemGetAllocationGranularity"), granularity,
         prop, option);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t granularity_present = granularity != nullptr;
+  uint8_t prop_present = prop != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemGetAllocationGranularity) < 0 ||
-      rpc_write(conn, prop, sizeof(const CUmemAllocationProp)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemGetAllocationGranularity,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &granularity_present, sizeof(uint8_t)) < 0 ||
+      (granularity_present &&
+       rpc_write(conn, granularity, sizeof(size_t)) < 0) ||
+      rpc_write(conn, &prop_present, sizeof(uint8_t)) < 0 ||
+      (prop_present &&
+       rpc_write(conn, prop, sizeof(const CUmemAllocationProp)) < 0) ||
       rpc_write(conn, &option, sizeof(CUmemAllocationGranularity_flags)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, granularity, sizeof(size_t)) < 0 ||
+      (granularity_present &&
+       rpc_read(conn, granularity, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2353,13 +3110,17 @@ cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *prop,
         LUPINE_REAL_CUDA_SYMBOL("cuMemGetAllocationPropertiesFromHandle"), prop,
         handle);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t prop_present = prop != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn,
-                              RPC_cuMemGetAllocationPropertiesFromHandle) < 0 ||
-      rpc_write(conn, prop, sizeof(CUmemAllocationProp)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuMemGetAllocationPropertiesFromHandle,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &prop_present, sizeof(uint8_t)) < 0 ||
+      (prop_present &&
+       rpc_write(conn, prop, sizeof(CUmemAllocationProp)) < 0) ||
       rpc_write(conn, &handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, prop, sizeof(CUmemAllocationProp)) < 0 ||
+      (prop_present && rpc_read(conn, prop, sizeof(CUmemAllocationProp)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2374,11 +3135,17 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *handle,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemRetainAllocationHandle"), handle, addr);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t handle_present = handle != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemRetainAllocationHandle) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemRetainAllocationHandle,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &handle_present, sizeof(uint8_t)) < 0 ||
+      (handle_present &&
+       rpc_write(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0) ||
       rpc_write(conn, &addr, sizeof(void *)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
+      (handle_present &&
+       rpc_read(conn, handle, sizeof(CUmemGenericAllocationHandle)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2397,13 +3164,12 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemFreeAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemFreeAsync, hStream) < 0 ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_forget_deviceptr_owner(dptr);
   return return_value;
@@ -2424,13 +3190,15 @@ CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dptr_present = dptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAllocAsync) < 0 ||
-      rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemAllocAsync, hStream) < 0 ||
+      rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
+      (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytesize, sizeof(size_t)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2450,13 +3218,76 @@ CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
                                     pool, minBytesToKeep);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolTrimTo) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolTrimTo, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
       rpc_write(conn, &minBytesToKeep, sizeof(size_t)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuMemPoolSetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
+                               void *value) {
+  lupine_route route = lupine_route_for_memory_pool(pool);
+  size_t value_size = 0;
+  if (value == nullptr || !lupine_mem_pool_attribute_size(attr, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  cuuint64_t staged = 0;
+  memcpy(&staged, value, value_size);
+  value = &staged;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemPoolSetAttribute"), pool, attr, value);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_null = value == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolSetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
+      rpc_write(conn, &attr, sizeof(CUmemPool_attribute)) < 0 ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
+      (!value_null && 8 != 0 && rpc_write(conn, value, 8) < 0) ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
+                               void *value) {
+  lupine_route route = lupine_route_for_memory_pool(pool);
+  size_t value_size = 0;
+  if (value == nullptr || !lupine_mem_pool_attribute_size(attr, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  void *caller_value = value;
+  cuuint64_t staged = 0;
+  value = &staged;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemPoolGetAttribute"), pool, attr, value);
+    if (return_value == CUDA_SUCCESS)
+      memcpy(caller_value, &staged, value_size);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_null = value == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
+      rpc_write(conn, &attr, sizeof(CUmemPool_attribute)) < 0 ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
+      (!value_null && 8 != 0 && rpc_read(conn, value, 8) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    memcpy(caller_value, &staged, value_size);
   return return_value;
 }
 
@@ -2479,17 +3310,18 @@ CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemPoolSetAccess"), pool, map, count);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(const CUmemAccessDesc) != 0 && map == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t map_null = map == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolSetAccess) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolSetAccess, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
-      rpc_write(conn, map, count * sizeof(const CUmemAccessDesc)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &map_null, sizeof(uint8_t)) < 0 ||
+      (!map_null && count * sizeof(const CUmemAccessDesc) != 0 &&
+       rpc_write(conn, map, count * sizeof(const CUmemAccessDesc)) < 0) ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2509,12 +3341,20 @@ CUresult cuMemPoolGetAccess(CUmemAccess_flags *flags, CUmemoryPool memPool,
         LUPINE_REAL_CUDA_SYMBOL("cuMemPoolGetAccess"), flags, memPool,
         location);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
+  uint8_t location_present = location != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolGetAccess) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolGetAccess, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present &&
+       rpc_write(conn, flags, sizeof(CUmemAccess_flags)) < 0) ||
       rpc_write(conn, &memPool, sizeof(CUmemoryPool)) < 0 ||
-      rpc_write(conn, location, sizeof(CUmemLocation)) < 0 ||
+      rpc_write(conn, &location_present, sizeof(uint8_t)) < 0 ||
+      (location_present &&
+       rpc_write(conn, location, sizeof(CUmemLocation)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(CUmemAccess_flags)) < 0 ||
+      (flags_present && rpc_read(conn, flags, sizeof(CUmemAccess_flags)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2544,12 +3384,18 @@ CUresult cuMemPoolCreate(CUmemoryPool *pool, const CUmemPoolProps *poolProps) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pool_present = pool != nullptr;
+  uint8_t poolProps_present = poolProps != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolCreate) < 0 ||
-      rpc_write(conn, pool, sizeof(CUmemoryPool)) < 0 ||
-      rpc_write(conn, poolProps, sizeof(const CUmemPoolProps)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolCreate, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pool_present, sizeof(uint8_t)) < 0 ||
+      (pool_present && rpc_write(conn, pool, sizeof(CUmemoryPool)) < 0) ||
+      rpc_write(conn, &poolProps_present, sizeof(uint8_t)) < 0 ||
+      (poolProps_present &&
+       rpc_write(conn, poolProps, sizeof(const CUmemPoolProps)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pool, sizeof(CUmemoryPool)) < 0 ||
+      (pool_present && rpc_read(conn, pool, sizeof(CUmemoryPool)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2567,12 +3413,12 @@ CUresult cuMemPoolDestroy(CUmemoryPool pool) {
                                     pool);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolDestroy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolDestroy, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2593,14 +3439,17 @@ CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dptr_present = dptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemAllocFromPoolAsync) < 0 ||
-      rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemAllocFromPoolAsync, hStream) <
+          0 ||
+      rpc_write(conn, &dptr_present, sizeof(uint8_t)) < 0 ||
+      (dptr_present && rpc_write(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &bytesize, sizeof(size_t)) < 0 ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0 ||
+      (dptr_present && rpc_read(conn, dptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2620,12 +3469,17 @@ CUresult cuMemPoolExportPointer(CUmemPoolPtrExportData *shareData_out,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemPoolExportPointer"), shareData_out, ptr);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t shareData_out_present = shareData_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolExportPointer) < 0 ||
-      rpc_write(conn, shareData_out, sizeof(CUmemPoolPtrExportData)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolExportPointer,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &shareData_out_present, sizeof(uint8_t)) < 0 ||
+      (shareData_out_present &&
+       rpc_write(conn, shareData_out, sizeof(CUmemPoolPtrExportData)) < 0) ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, shareData_out, sizeof(CUmemPoolPtrExportData)) < 0 ||
+      (shareData_out_present &&
+       rpc_read(conn, shareData_out, sizeof(CUmemPoolPtrExportData)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2641,41 +3495,217 @@ CUresult cuMemPoolImportPointer(CUdeviceptr *ptr_out, CUmemoryPool pool,
         LUPINE_REAL_CUDA_SYMBOL("cuMemPoolImportPointer"), ptr_out, pool,
         shareData);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t ptr_out_present = ptr_out != nullptr;
+  uint8_t shareData_present = shareData != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemPoolImportPointer) < 0 ||
-      rpc_write(conn, ptr_out, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemPoolImportPointer,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &ptr_out_present, sizeof(uint8_t)) < 0 ||
+      (ptr_out_present && rpc_write(conn, ptr_out, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &pool, sizeof(CUmemoryPool)) < 0 ||
-      rpc_write(conn, shareData, sizeof(CUmemPoolPtrExportData)) < 0 ||
+      rpc_write(conn, &shareData_present, sizeof(uint8_t)) < 0 ||
+      (shareData_present &&
+       rpc_write(conn, shareData, sizeof(CUmemPoolPtrExportData)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, ptr_out, sizeof(CUdeviceptr)) < 0 ||
-      rpc_read(conn, shareData, sizeof(CUmemPoolPtrExportData)) < 0 ||
+      (ptr_out_present && rpc_read(conn, ptr_out, sizeof(CUdeviceptr)) < 0) ||
+      (shareData_present &&
+       rpc_read(conn, shareData, sizeof(CUmemPoolPtrExportData)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   return return_value;
 }
 
+CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
+                               CUdeviceptr ptr) {
+  lupine_route route = lupine_route_for_deviceptr(ptr);
+  size_t value_size = 0;
+  if (data == nullptr || !lupine_pointer_attribute_size(attribute, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_pointer_query_context query = lupine_resolve_pointer_query(ptr);
+  ptr = query.query_ptr;
+  route = lupine_route_for_deviceptr(ptr);
+  if (!lupine_route_is_local(route) && query.managed_alias &&
+      attribute == CU_POINTER_ATTRIBUTE_HOST_POINTER) {
+    void *host = reinterpret_cast<void *>(query.orig_ptr);
+    memcpy(data, &host, sizeof(host));
+    return CUDA_SUCCESS;
+  }
+  void *caller_data = data;
+  unsigned char staged[16] = {};
+  memcpy(staged, caller_data, value_size);
+  data = staged;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuPointerGetAttribute"), data, attribute, ptr);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_fixup_pointer_attribute_value(query, attribute, staged);
+    memcpy(caller_data, staged, value_size);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t data_null = data == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuPointerGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &data_null, sizeof(uint8_t)) < 0 ||
+      (!data_null && 16 != 0 && rpc_write(conn, data, 16) < 0) ||
+      rpc_write(conn, &attribute, sizeof(CUpointer_attribute)) < 0 ||
+      rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (!data_null && 16 != 0 && rpc_read(conn, data, 16) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_fixup_pointer_attribute_value(query, attribute, staged);
+  memcpy(caller_data, staged, value_size);
+  return return_value;
+}
+
+#if CUDA_VERSION >= 12020
+CUresult cuMemPrefetchAsync_v2(CUdeviceptr devPtr, size_t count,
+                               CUmemLocation location, unsigned int flags,
+                               CUstream hStream) {
+  lupine_route route = lupine_route_for_deviceptr(devPtr);
+  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    CUdevice route_device = location.id;
+    route = lupine_route_for_device(&route_device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+    location.id = route_device;
+  } else if (hStream != nullptr) {
+    route = lupine_route_for_stream(hStream);
+  }
+  if (hStream != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_stream(hStream)))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemPrefetchAsync_v2"), devPtr, count,
+        location, flags, hStream);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemPrefetchAsync_v2, hStream) <
+          0 ||
+      rpc_write(conn, &devPtr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write(conn, &count, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &location, sizeof(CUmemLocation)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+#endif
+
+#if CUDA_VERSION >= 12020
+CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, CUmem_advise advice,
+                        CUmemLocation location) {
+  lupine_route route = lupine_route_for_deviceptr(devPtr);
+  CUdevice virtual_device = location.id;
+  if (location.type == CU_MEM_LOCATION_TYPE_DEVICE) {
+    CUdevice route_device = location.id;
+    route = lupine_route_for_device(&route_device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+    location.id = route_device;
+  }
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr)) {
+    if (location.type == CU_MEM_LOCATION_TYPE_DEVICE)
+      return lupine_managed_mem_advise(devPtr, count, advice, virtual_device);
+    if (location.type == CU_MEM_LOCATION_TYPE_HOST)
+      return lupine_managed_mem_advise(devPtr, count, advice, CU_DEVICE_CPU);
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemAdvise_v2"),
+                                    devPtr, count, advice, location);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAdvise_v2, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &devPtr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write(conn, &count, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &advice, sizeof(CUmem_advise)) < 0 ||
+      rpc_write(conn, &location, sizeof(CUmemLocation)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+#endif
+
 CUresult cuMemRangeGetAttribute(void *data, size_t dataSize,
                                 CUmem_range_attribute attribute,
                                 CUdeviceptr devPtr, size_t count) {
   lupine_route route = lupine_route_for_deviceptr(devPtr);
+  if (data == nullptr || count == 0 ||
+      !lupine_mem_range_attribute_size_valid(attribute, dataSize))
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult advice_result;
+  if (lupine_managed_mem_range_attribute(data, dataSize, attribute, devPtr,
+                                         count, &advice_result))
+    return advice_result;
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemRangeGetAttribute"), data, dataSize,
         attribute, devPtr, count);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t data_null = data == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuMemRangeGetAttribute) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemRangeGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &dataSize, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &data_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &attribute, sizeof(CUmem_range_attribute)) < 0 ||
       rpc_write(conn, &devPtr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &count, sizeof(size_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      (dataSize != 0 && rpc_read(conn, data, dataSize) < 0) ||
+      (!data_null && dataSize != 0 && rpc_read(conn, data, dataSize) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute attribute,
+                               CUdeviceptr ptr) {
+  lupine_route route = lupine_route_for_deviceptr(ptr);
+  size_t value_size = 0;
+  if (value == nullptr ||
+      !lupine_settable_pointer_attribute_size(attribute, &value_size))
+    return CUDA_ERROR_INVALID_VALUE;
+  cuuint64_t staged = 0;
+  memcpy(&staged, value, value_size);
+  value = &staged;
+  ptr = lupine_resolve_pointer_attribute_target(ptr);
+  route = lupine_route_for_deviceptr(ptr);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuPointerSetAttribute"), value, attribute,
+        ptr);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_null = value == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuPointerSetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
+      (!value_null && 8 != 0 && rpc_write(conn, value, 8) < 0) ||
+      rpc_write(conn, &attribute, sizeof(CUpointer_attribute)) < 0 ||
+      rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 || rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2687,15 +3717,51 @@ CUresult cuStreamGetPriority(CUstream hStream, int *priority) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetPriority"), hStream, priority);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t priority_present = priority != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetPriority) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetPriority, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, priority, sizeof(int)) < 0 ||
+      rpc_write(conn, &priority_present, sizeof(uint8_t)) < 0 ||
+      (priority_present && rpc_write(conn, priority, sizeof(int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, priority, sizeof(int)) < 0 ||
+      (priority_present && rpc_read(conn, priority, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  if (device == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_cuda_is_initialized())
+    return CUDA_ERROR_NOT_INITIALIZED;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamGetDevice"), hStream, device);
+    if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS)
+      *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                               *device);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t device_present = device != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetDevice, hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &device_present, sizeof(uint8_t)) < 0 ||
+      (device_present && rpc_write(conn, device, sizeof(CUdevice)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (device_present && rpc_read(conn, device, sizeof(CUdevice)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (!lupine_route_is_local(route) && return_value == CUDA_SUCCESS)
+    *device = lupine_local_device_for_remote(lupine_route_remote_conn(route),
+                                             *device);
   return return_value;
 }
 
@@ -2707,12 +3773,14 @@ CUresult cuStreamGetFlags(CUstream hStream, unsigned int *flags) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuStreamGetFlags"),
                                     hStream, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetFlags) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetFlags, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, flags, sizeof(unsigned int)) < 0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present && rpc_write(conn, flags, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(unsigned int)) < 0 ||
+      (flags_present && rpc_read(conn, flags, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2727,12 +3795,16 @@ CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuStreamGetId"),
                                     hStream, streamId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t streamId_present = streamId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetId) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetId, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, streamId, sizeof(unsigned long long)) < 0 ||
+      rpc_write(conn, &streamId_present, sizeof(uint8_t)) < 0 ||
+      (streamId_present &&
+       rpc_write(conn, streamId, sizeof(unsigned long long)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, streamId, sizeof(unsigned long long)) < 0 ||
+      (streamId_present &&
+       rpc_read(conn, streamId, sizeof(unsigned long long)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2747,12 +3819,184 @@ CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuStreamGetCtx"),
                                     hStream, pctx);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pctx_present = pctx != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetCtx) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetCtx, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write(conn, pctx, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &pctx_present, sizeof(uint8_t)) < 0 ||
+      (pctx_present && rpc_write(conn, pctx, sizeof(CUcontext)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pctx, sizeof(CUcontext)) < 0 ||
+      (pctx_present && rpc_read(conn, pctx, sizeof(CUcontext)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent,
+                           unsigned int Flags) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  if (hEvent != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_event(hEvent)))
+    return cuEventSynchronize(hEvent);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamWaitEvent"), hStream, hEvent, Flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamWaitEvent, hStream) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
+      rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callback,
+                             void *userData, unsigned int flags) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  if (callback == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamAddCallback"), hStream, callback,
+        userData, flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamAddCallback, hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &callback, sizeof(CUstreamCallback)) < 0 ||
+      rpc_write(conn, &userData, sizeof(void *)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  lupine_materialize_host_allocations();
+  lupine_capture_begin_guard capture_guard;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamBeginCapture_v2"), hStream, mode);
+    (void)capture_guard.complete(return_value);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request(conn, RPC_cuStreamBeginCapture_v2) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &mode, sizeof(CUstreamCaptureMode)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  (void)capture_guard.complete(return_value);
+  return return_value;
+}
+
+CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamEndCapture"), hStream, phGraph);
+    if (return_value == CUDA_SUCCESS && phGraph != nullptr) {
+      lupine_note_graph_owner_route(*phGraph, route);
+    }
+    (void)lupine_complete_stream_end_capture(return_value);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraph_present = phGraph != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamEndCapture, hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &phGraph_present, sizeof(uint8_t)) < 0 ||
+      (phGraph_present && rpc_write(conn, phGraph, sizeof(CUgraph)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (phGraph_present && rpc_read(conn, phGraph, sizeof(CUgraph)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phGraph != nullptr) {
+    lupine_note_graph_owner_route(*phGraph, route);
+  }
+  (void)lupine_complete_stream_end_capture(return_value);
+  return return_value;
+}
+
+CUresult cuStreamIsCapturing(CUstream hStream,
+                             CUstreamCaptureStatus *captureStatus) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  if (captureStatus == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_try_cached_stream_is_capturing(hStream, captureStatus))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamIsCapturing"), hStream, captureStatus);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t captureStatus_present = captureStatus != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamIsCapturing, hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &captureStatus_present, sizeof(uint8_t)) < 0 ||
+      (captureStatus_present &&
+       rpc_write(conn, captureStatus, sizeof(CUstreamCaptureStatus)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (captureStatus_present &&
+       rpc_read(conn, captureStatus, sizeof(CUstreamCaptureStatus)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuStreamUpdateCaptureDependencies_v2(
+    CUstream hStream, CUgraphNode *dependencies,
+    const CUgraphEdgeData *dependencyData, size_t numDependencies,
+    unsigned int flags) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamUpdateCaptureDependencies_v2"),
+        hStream, dependencies, dependencyData, numDependencies, flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
+  uint8_t dependencyData_null = dependencyData == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamUpdateCaptureDependencies_v2,
+                                 hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies, numDependencies * sizeof(CUgraphNode)) <
+           0) ||
+      rpc_write(conn, &dependencyData_null, sizeof(uint8_t)) < 0 ||
+      (!dependencyData_null &&
+       numDependencies * sizeof(const CUgraphEdgeData) != 0 &&
+       rpc_write(conn, dependencyData,
+                 numDependencies * sizeof(const CUgraphEdgeData)) < 0) ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2770,15 +4014,15 @@ CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
         length, flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamAttachMemAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamAttachMemAsync, hStream) <
+          0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &length, sizeof(size_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -2795,10 +4039,10 @@ CUresult cuStreamQuery(CUstream hStream) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamQuery) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamQuery, hStream,
+                                 RPC_REQUEST_SOFT) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2820,11 +4064,10 @@ CUresult cuStreamSynchronize(CUstream hStream) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamSynchronize) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
-      lupine_forward_remote_stdout(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2846,12 +4089,11 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamDestroy_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamDestroy_v2, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_forget_stream_owner(hStream);
   return return_value;
@@ -2866,7 +4108,8 @@ CUresult cuStreamCopyAttributes(CUstream dst, CUstream src) {
         LUPINE_REAL_CUDA_SYMBOL("cuStreamCopyAttributes"), dst, src);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamCopyAttributes) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamCopyAttributes, dst) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(src)) < 0 ||
       rpc_write(conn, &dst, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &src, sizeof(CUstream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
@@ -2886,13 +4129,17 @@ CUresult cuStreamGetAttribute(CUstream hStream, CUstreamAttrID attr,
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetAttribute"), hStream, attr,
         value_out);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_out_present = value_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetAttribute) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetAttribute, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &attr, sizeof(CUstreamAttrID)) < 0 ||
-      rpc_write(conn, value_out, sizeof(CUstreamAttrValue)) < 0 ||
+      rpc_write(conn, &value_out_present, sizeof(uint8_t)) < 0 ||
+      (value_out_present &&
+       rpc_write(conn, value_out, sizeof(CUstreamAttrValue)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, value_out, sizeof(CUstreamAttrValue)) < 0 ||
+      (value_out_present &&
+       rpc_read(conn, value_out, sizeof(CUstreamAttrValue)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2908,15 +4155,72 @@ CUresult cuStreamSetAttribute(CUstream hStream, CUstreamAttrID attr,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuStreamSetAttribute"), hStream, attr, value);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_present = value != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamSetAttribute) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamSetAttribute, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &attr, sizeof(CUstreamAttrID)) < 0 ||
-      rpc_write(conn, value, sizeof(const CUstreamAttrValue)) < 0 ||
+      rpc_write(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present &&
+       rpc_write(conn, value, sizeof(const CUstreamAttrValue)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuEventRecord"), hEvent, hStream);
+    if (!lupine_route_is_local(route))
+      lupine_event_recorded(route, hEvent, hStream);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuEventRecord, hStream) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  if (!lupine_route_is_local(route))
+    lupine_event_recorded(route, hEvent, hStream);
+  return return_value;
+}
+
+CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream,
+                                unsigned int flags) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuEventRecordWithFlags"), hEvent, hStream,
+        flags);
+    if (!lupine_route_is_local(route))
+      lupine_event_recorded(route, hEvent, hStream);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuEventRecordWithFlags, hStream) <
+          0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  if (!lupine_route_is_local(route))
+    lupine_event_recorded(route, hEvent, hStream);
   return return_value;
 }
 
@@ -2932,16 +4236,40 @@ CUresult cuEventSynchronize(CUevent hEvent) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuEventSynchronize) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuEventSynchronize,
+                                 reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
       rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      lupine_read_deferred_dtoh_copies(conn) < 0 ||
-      lupine_forward_remote_stdout(conn) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (return_value == CUDA_SUCCESS)
     return_value = lupine_sync_mapped_device_to_host();
+  return return_value;
+}
+
+CUresult cuEventDestroy_v2(CUevent hEvent) {
+  lupine_route route = lupine_route_for_event(hEvent);
+  std::unique_lock<std::shared_mutex> event_lifecycle_lock(
+      lupine_event_lifecycle_mutex());
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuEventDestroy_v2"), hEvent);
+    if (return_value == CUDA_SUCCESS)
+      lupine_forget_event_owner(hEvent);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuEventDestroy_v2,
+                                 reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_event_owner(hEvent);
   return return_value;
 }
 
@@ -2954,13 +4282,19 @@ CUresult cuEventElapsedTime_v2(float *pMilliseconds, CUevent hStart,
         LUPINE_REAL_CUDA_SYMBOL("cuEventElapsedTime_v2"), pMilliseconds, hStart,
         hEnd);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pMilliseconds_present = pMilliseconds != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuEventElapsedTime_v2) < 0 ||
-      rpc_write(conn, pMilliseconds, sizeof(float)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuEventElapsedTime_v2,
+                                 reinterpret_cast<uintptr_t>(hStart)) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEnd)) < 0 ||
+      rpc_write(conn, &pMilliseconds_present, sizeof(uint8_t)) < 0 ||
+      (pMilliseconds_present &&
+       rpc_write(conn, pMilliseconds, sizeof(float)) < 0) ||
       rpc_write(conn, &hStart, sizeof(CUevent)) < 0 ||
       rpc_write(conn, &hEnd, sizeof(CUevent)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pMilliseconds, sizeof(float)) < 0 ||
+      (pMilliseconds_present &&
+       rpc_read(conn, pMilliseconds, sizeof(float)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -2977,13 +4311,21 @@ cuImportExternalMemory(CUexternalMemory *extMem_out,
         LUPINE_REAL_CUDA_SYMBOL("cuImportExternalMemory"), extMem_out,
         memHandleDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t extMem_out_present = extMem_out != nullptr;
+  uint8_t memHandleDesc_present = memHandleDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuImportExternalMemory) < 0 ||
-      rpc_write(conn, extMem_out, sizeof(CUexternalMemory)) < 0 ||
-      rpc_write(conn, memHandleDesc,
-                sizeof(const CUDA_EXTERNAL_MEMORY_HANDLE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuImportExternalMemory,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &extMem_out_present, sizeof(uint8_t)) < 0 ||
+      (extMem_out_present &&
+       rpc_write(conn, extMem_out, sizeof(CUexternalMemory)) < 0) ||
+      rpc_write(conn, &memHandleDesc_present, sizeof(uint8_t)) < 0 ||
+      (memHandleDesc_present &&
+       rpc_write(conn, memHandleDesc,
+                 sizeof(const CUDA_EXTERNAL_MEMORY_HANDLE_DESC)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, extMem_out, sizeof(CUexternalMemory)) < 0 ||
+      (extMem_out_present &&
+       rpc_read(conn, extMem_out, sizeof(CUexternalMemory)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3000,14 +4342,20 @@ CUresult cuExternalMemoryGetMappedBuffer(
         LUPINE_REAL_CUDA_SYMBOL("cuExternalMemoryGetMappedBuffer"), devPtr,
         extMem, bufferDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t devPtr_present = devPtr != nullptr;
+  uint8_t bufferDesc_present = bufferDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuExternalMemoryGetMappedBuffer) < 0 ||
-      rpc_write(conn, devPtr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuExternalMemoryGetMappedBuffer,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &devPtr_present, sizeof(uint8_t)) < 0 ||
+      (devPtr_present && rpc_write(conn, devPtr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &extMem, sizeof(CUexternalMemory)) < 0 ||
-      rpc_write(conn, bufferDesc,
-                sizeof(const CUDA_EXTERNAL_MEMORY_BUFFER_DESC)) < 0 ||
+      rpc_write(conn, &bufferDesc_present, sizeof(uint8_t)) < 0 ||
+      (bufferDesc_present &&
+       rpc_write(conn, bufferDesc,
+                 sizeof(const CUDA_EXTERNAL_MEMORY_BUFFER_DESC)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, devPtr, sizeof(CUdeviceptr)) < 0 ||
+      (devPtr_present && rpc_read(conn, devPtr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3024,15 +4372,24 @@ CUresult cuExternalMemoryGetMappedMipmappedArray(
         LUPINE_REAL_CUDA_SYMBOL("cuExternalMemoryGetMappedMipmappedArray"),
         mipmap, extMem, mipmapDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t mipmap_present = mipmap != nullptr;
+  uint8_t mipmapDesc_present = mipmapDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuExternalMemoryGetMappedMipmappedArray) < 0 ||
-      rpc_write(conn, mipmap, sizeof(CUmipmappedArray)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuExternalMemoryGetMappedMipmappedArray,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &mipmap_present, sizeof(uint8_t)) < 0 ||
+      (mipmap_present &&
+       rpc_write(conn, mipmap, sizeof(CUmipmappedArray)) < 0) ||
       rpc_write(conn, &extMem, sizeof(CUexternalMemory)) < 0 ||
-      rpc_write(conn, mipmapDesc,
-                sizeof(const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC)) < 0 ||
+      rpc_write(conn, &mipmapDesc_present, sizeof(uint8_t)) < 0 ||
+      (mipmapDesc_present &&
+       rpc_write(conn, mipmapDesc,
+                 sizeof(const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC)) <
+           0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, mipmap, sizeof(CUmipmappedArray)) < 0 ||
+      (mipmap_present &&
+       rpc_read(conn, mipmap, sizeof(CUmipmappedArray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3066,13 +4423,21 @@ CUresult cuImportExternalSemaphore(
         LUPINE_REAL_CUDA_SYMBOL("cuImportExternalSemaphore"), extSem_out,
         semHandleDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t extSem_out_present = extSem_out != nullptr;
+  uint8_t semHandleDesc_present = semHandleDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuImportExternalSemaphore) < 0 ||
-      rpc_write(conn, extSem_out, sizeof(CUexternalSemaphore)) < 0 ||
-      rpc_write(conn, semHandleDesc,
-                sizeof(const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuImportExternalSemaphore,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &extSem_out_present, sizeof(uint8_t)) < 0 ||
+      (extSem_out_present &&
+       rpc_write(conn, extSem_out, sizeof(CUexternalSemaphore)) < 0) ||
+      rpc_write(conn, &semHandleDesc_present, sizeof(uint8_t)) < 0 ||
+      (semHandleDesc_present &&
+       rpc_write(conn, semHandleDesc,
+                 sizeof(const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, extSem_out, sizeof(CUexternalSemaphore)) < 0 ||
+      (extSem_out_present &&
+       rpc_read(conn, extSem_out, sizeof(CUexternalSemaphore)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3091,25 +4456,30 @@ CUresult cuSignalExternalSemaphoresAsync(
         LUPINE_REAL_CUDA_SYMBOL("cuSignalExternalSemaphoresAsync"), extSemArray,
         paramsArray, numExtSems, stream);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numExtSems * sizeof(const CUexternalSemaphore) != 0 &&
-      extSemArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (numExtSems * sizeof(const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS) != 0 &&
-      paramsArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t extSemArray_null = extSemArray == nullptr ? 1 : 0;
+  uint8_t paramsArray_null = paramsArray == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSignalExternalSemaphoresAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuSignalExternalSemaphoresAsync,
+                                 stream) < 0 ||
+      lupine_rpc_request_on_each(
+          conn, reinterpret_cast<const void *const *>(extSemArray),
+          numExtSems) < 0 ||
       rpc_write(conn, &numExtSems, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, extSemArray,
-                numExtSems * sizeof(const CUexternalSemaphore)) < 0 ||
-      rpc_write(conn, paramsArray,
-                numExtSems *
-                    sizeof(const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS)) < 0 ||
-      rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &extSemArray_null, sizeof(uint8_t)) < 0 ||
+      (!extSemArray_null &&
+       numExtSems * sizeof(const CUexternalSemaphore) != 0 &&
+       rpc_write(conn, extSemArray,
+                 numExtSems * sizeof(const CUexternalSemaphore)) < 0) ||
+      rpc_write(conn, &paramsArray_null, sizeof(uint8_t)) < 0 ||
+      (!paramsArray_null &&
+       numExtSems * sizeof(const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS) != 0 &&
+       rpc_write(conn, paramsArray,
+                 numExtSems *
+                     sizeof(const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS)) <
+           0) ||
+      rpc_write(conn, &stream, sizeof(CUstream)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3125,25 +4495,29 @@ CUresult cuWaitExternalSemaphoresAsync(
         LUPINE_REAL_CUDA_SYMBOL("cuWaitExternalSemaphoresAsync"), extSemArray,
         paramsArray, numExtSems, stream);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numExtSems * sizeof(const CUexternalSemaphore) != 0 &&
-      extSemArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (numExtSems * sizeof(const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS) != 0 &&
-      paramsArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t extSemArray_null = extSemArray == nullptr ? 1 : 0;
+  uint8_t paramsArray_null = paramsArray == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuWaitExternalSemaphoresAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuWaitExternalSemaphoresAsync,
+                                 stream) < 0 ||
+      lupine_rpc_request_on_each(
+          conn, reinterpret_cast<const void *const *>(extSemArray),
+          numExtSems) < 0 ||
       rpc_write(conn, &numExtSems, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, extSemArray,
-                numExtSems * sizeof(const CUexternalSemaphore)) < 0 ||
-      rpc_write(conn, paramsArray,
-                numExtSems *
-                    sizeof(const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS)) < 0 ||
-      rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &extSemArray_null, sizeof(uint8_t)) < 0 ||
+      (!extSemArray_null &&
+       numExtSems * sizeof(const CUexternalSemaphore) != 0 &&
+       rpc_write(conn, extSemArray,
+                 numExtSems * sizeof(const CUexternalSemaphore)) < 0) ||
+      rpc_write(conn, &paramsArray_null, sizeof(uint8_t)) < 0 ||
+      (!paramsArray_null &&
+       numExtSems * sizeof(const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS) != 0 &&
+       rpc_write(conn, paramsArray,
+                 numExtSems *
+                     sizeof(const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS)) < 0) ||
+      rpc_write(conn, &stream, sizeof(CUstream)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3175,15 +4549,15 @@ CUresult cuStreamWaitValue32_v2(CUstream stream, CUdeviceptr addr,
         flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamWaitValue32_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamWaitValue32_v2, stream) <
+          0 ||
       rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &addr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &value, sizeof(cuuint32_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3198,15 +4572,15 @@ CUresult cuStreamWaitValue64_v2(CUstream stream, CUdeviceptr addr,
         flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamWaitValue64_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamWaitValue64_v2, stream) <
+          0 ||
       rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &addr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &value, sizeof(cuuint64_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3221,15 +4595,15 @@ CUresult cuStreamWriteValue32_v2(CUstream stream, CUdeviceptr addr,
         flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamWriteValue32_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamWriteValue32_v2, stream) <
+          0 ||
       rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &addr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &value, sizeof(cuuint32_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3244,15 +4618,15 @@ CUresult cuStreamWriteValue64_v2(CUstream stream, CUdeviceptr addr,
         flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamWriteValue64_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamWriteValue64_v2, stream) <
+          0 ||
       rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &addr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &value, sizeof(cuuint64_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3267,64 +4641,93 @@ CUresult cuStreamBatchMemOp_v2(CUstream stream, unsigned int count,
         LUPINE_REAL_CUDA_SYMBOL("cuStreamBatchMemOp_v2"), stream, count,
         paramArray, flags);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(CUstreamBatchMemOpParams) != 0 && paramArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t paramArray_null = paramArray == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamBatchMemOp_v2) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamBatchMemOp_v2, stream) < 0 ||
       rpc_write(conn, &stream, sizeof(CUstream)) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, paramArray, count * sizeof(CUstreamBatchMemOpParams)) <
-          0 ||
+      rpc_write(conn, &paramArray_null, sizeof(uint8_t)) < 0 ||
+      (!paramArray_null && count * sizeof(CUstreamBatchMemOpParams) != 0 &&
+       rpc_write(conn, paramArray, count * sizeof(CUstreamBatchMemOpParams)) <
+           0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
+                            CUfunction hfunc) {
+  lupine_route route = lupine_route_for_function(hfunc);
+  if (pi == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  hfunc = lupine_translate_private_function(hfunc);
+  route = lupine_route_for_function(hfunc);
+  lupine_function_attribute_key key{lupine_route_identity(route), hfunc,
+                                    (int)attrib};
+  if (!lupine_route_is_local(route) && lupine_attribute_get(key, *pi))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuFuncGetAttribute"), pi, attrib, hfunc);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_attribute_set(key, *pi);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pi_present = pi != nullptr;
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncGetAttribute, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pi_present, sizeof(uint8_t)) < 0 ||
+      (pi_present && rpc_write(conn, pi, sizeof(int)) < 0) ||
+      rpc_write(conn, &attrib, sizeof(CUfunction_attribute)) < 0 ||
+      rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
+      (pi_present && rpc_read(conn, pi, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_attribute_set(key, *pi);
   return return_value;
 }
 
 CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib,
                             int value) {
   lupine_route route = lupine_route_for_function(hfunc);
+  if (lupine_function_attribute_set_rejected(attrib, value))
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_function_attribute_key key{lupine_route_identity(route),
+                                    lupine_translate_private_function(hfunc),
+                                    (int)attrib};
+  int cached = 0;
+  if (lupine_attribute_get(key, cached, lupine_attribute_source::set) &&
+      cached == value)
+    return CUDA_SUCCESS;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuFuncSetAttribute"), hfunc, attrib, value);
-    if (return_value == CUDA_SUCCESS) {
-      lupine_kernel_attribute_cache_erase_for_function(
-          lupine_route_identity(route),
-          lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-      lupine_function_attribute_cache_erase(
-          lupine_route_identity(route),
-          lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-      lupine_occupancy_cache_erase_function(
-          lupine_route_identity(route),
-          lupine_translate_private_function_for_rpc(hfunc));
-    }
+    if (return_value == CUDA_SUCCESS)
+      lupine_attribute_set(key, value, lupine_attribute_source::set);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncSetAttribute) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncSetAttribute, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &attrib, sizeof(CUfunction_attribute)) < 0 ||
-      rpc_write(conn, &value, sizeof(int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &value, sizeof(int)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS) {
-    lupine_kernel_attribute_cache_erase_for_function(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-    lupine_function_attribute_cache_erase(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc), (int)attrib);
-    lupine_occupancy_cache_erase_function(
-        lupine_route_identity(route),
-        lupine_translate_private_function_for_rpc(hfunc));
-  }
+  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS)
+    lupine_attribute_set(key, value, lupine_attribute_source::set);
   return return_value;
 }
 
@@ -3339,15 +4742,15 @@ CUresult cuFuncSetCacheConfig(CUfunction hfunc, CUfunc_cache config) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncSetCacheConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncSetCacheConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &config, sizeof(CUfunc_cache)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_disable_local_occupancy();
   return return_value;
@@ -3365,13 +4768,16 @@ CUresult cuFuncGetModule(CUmodule *hmod, CUfunction hfunc) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  uint8_t hmod_present = hmod != nullptr;
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncGetModule) < 0 ||
-      rpc_write(conn, hmod, sizeof(CUmodule)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncGetModule, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &hmod_present, sizeof(uint8_t)) < 0 ||
+      (hmod_present && rpc_write(conn, hmod, sizeof(CUmodule)) < 0) ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, hmod, sizeof(CUmodule)) < 0 ||
+      (hmod_present && rpc_read(conn, hmod, sizeof(CUmodule)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3388,29 +4794,51 @@ CUresult cuFuncGetName(const char **name, CUfunction hfunc) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuFuncGetName"),
                                     name, hfunc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t name_present = name != nullptr;
   std::size_t name_len = 0;
-  std::string name_result;
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
-  if (name == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  lupine_scratch_buffer<256> lupine_name_buf;
+  char *name_data = nullptr;
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncGetName) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncGetName, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &name_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &name_len, sizeof(std::size_t)) < 0 ||
-      name_len > (1U << 20) || (name_result.resize(name_len), false) ||
-      (name_len != 0 && rpc_read(conn, name_result.data(), name_len) < 0) ||
+      (name_present &&
+       (rpc_read(conn, &name_len, sizeof(std::size_t)) < 0 ||
+        name_len > (1U << 20) ||
+        lupine_name_buf.read_into(conn, name_data, name_len) < 0)) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS) {
-    const char *name_stored =
-        lupine_retain_returned_string(reinterpret_cast<const void *>(hfunc),
-                                      name_result.data(), name_result.size());
+  if (return_value == CUDA_SUCCESS && name_present) {
+    const char *name_stored = lupine_retain_returned_string(
+        reinterpret_cast<const void *>(hfunc),
+        name_data != nullptr ? name_data : "", name_len);
     if (name_stored == nullptr)
       return CUDA_ERROR_OUT_OF_MEMORY;
     *name = name_stored;
   }
+  return return_value;
+}
+
+CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn, void *userData) {
+  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
+                                           : lupine_route_for_default());
+  if (fn == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuLaunchHostFunc"),
+                                    hStream, fn, userData);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuLaunchHostFunc, hStream) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &fn, sizeof(CUhostFn)) < 0 ||
+      rpc_write(conn, &userData, sizeof(void *)) < 0 || rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3421,16 +4849,16 @@ CUresult cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuFuncSetBlockShape"), hfunc, x, y, z);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncSetBlockShape) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncSetBlockShape,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &x, sizeof(int)) < 0 ||
       rpc_write(conn, &y, sizeof(int)) < 0 ||
-      rpc_write(conn, &z, sizeof(int)) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &z, sizeof(int)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3441,15 +4869,15 @@ CUresult cuFuncSetSharedSize(CUfunction hfunc, unsigned int bytes) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuFuncSetSharedSize"), hfunc, bytes);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncSetSharedSize) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncSetSharedSize,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &bytes, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3460,15 +4888,15 @@ CUresult cuParamSetSize(CUfunction hfunc, unsigned int numbytes) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuParamSetSize"),
                                     hfunc, numbytes);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuParamSetSize) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuParamSetSize, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &numbytes, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3479,16 +4907,15 @@ CUresult cuParamSeti(CUfunction hfunc, int offset, unsigned int value) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuParamSeti"),
                                     hfunc, offset, value);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuParamSeti) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuParamSeti, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &offset, sizeof(int)) < 0 ||
       rpc_write(conn, &value, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3499,16 +4926,14 @@ CUresult cuParamSetf(CUfunction hfunc, int offset, float value) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuParamSetf"),
                                     hfunc, offset, value);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuParamSetf) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuParamSetf, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &offset, sizeof(int)) < 0 ||
-      rpc_write(conn, &value, sizeof(float)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &value, sizeof(float)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3520,18 +4945,18 @@ CUresult cuParamSetv(CUfunction hfunc, int offset, void *ptr,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuParamSetv"),
                                     hfunc, offset, ptr, numbytes);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
-  if (numbytes != 0 && ptr == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
+  uint8_t ptr_null = ptr == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuParamSetv) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuParamSetv, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &offset, sizeof(int)) < 0 ||
       rpc_write(conn, &numbytes, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, ptr, numbytes) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &ptr_null, sizeof(uint8_t)) < 0 ||
+      (!ptr_null && numbytes != 0 && rpc_write(conn, ptr, numbytes) < 0) ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3541,14 +4966,13 @@ CUresult cuLaunch(CUfunction f) {
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuLaunch"), f);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction f_rpc = lupine_translate_private_function_for_rpc(f);
+  CUfunction f_rpc = lupine_translate_private_function(f);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLaunch) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuLaunch, nullptr) < 0 ||
       rpc_write(conn, &f_rpc, sizeof(CUfunction)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3559,16 +4983,14 @@ CUresult cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuLaunchGrid"), f,
                                     grid_width, grid_height);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction f_rpc = lupine_translate_private_function_for_rpc(f);
+  CUfunction f_rpc = lupine_translate_private_function(f);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLaunchGrid) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuLaunchGrid, nullptr) < 0 ||
       rpc_write(conn, &f_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &grid_width, sizeof(int)) < 0 ||
-      rpc_write(conn, &grid_height, sizeof(int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &grid_height, sizeof(int)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3581,17 +5003,16 @@ CUresult cuLaunchGridAsync(CUfunction f, int grid_width, int grid_height,
         LUPINE_REAL_CUDA_SYMBOL("cuLaunchGridAsync"), f, grid_width,
         grid_height, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction f_rpc = lupine_translate_private_function_for_rpc(f);
+  CUfunction f_rpc = lupine_translate_private_function(f);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLaunchGridAsync) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuLaunchGridAsync, hStream) < 0 ||
       rpc_write(conn, &f_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &grid_width, sizeof(int)) < 0 ||
       rpc_write(conn, &grid_height, sizeof(int)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3612,16 +5033,16 @@ CUresult cuParamSetTexRef(CUfunction hfunc, int texunit, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuParamSetTexRef"),
                                     hfunc, texunit, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuParamSetTexRef) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuParamSetTexRef, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &texunit, sizeof(int)) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3632,15 +5053,15 @@ CUresult cuFuncSetSharedMemConfig(CUfunction hfunc, CUsharedconfig config) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuFuncSetSharedMemConfig"), hfunc, config);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction hfunc_rpc = lupine_translate_private_function_for_rpc(hfunc);
+  CUfunction hfunc_rpc = lupine_translate_private_function(hfunc);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuFuncSetSharedMemConfig) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuFuncSetSharedMemConfig,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hfunc_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &config, sizeof(CUsharedconfig)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3656,12 +5077,14 @@ CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraph_present = phGraph != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphCreate) < 0 ||
-      rpc_write(conn, phGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphCreate, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraph_present, sizeof(uint8_t)) < 0 ||
+      (phGraph_present && rpc_write(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraph, sizeof(CUgraph)) < 0 ||
+      (phGraph_present && rpc_read(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3680,12 +5103,17 @@ CUresult cuGraphMemcpyNodeGetParams(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphMemcpyNodeGetParams"), hNode,
         nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeParams_present = nodeParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemcpyNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemcpyNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(CUDA_MEMCPY3D)) < 0 ||
+      rpc_write(conn, &nodeParams_present, sizeof(uint8_t)) < 0 ||
+      (nodeParams_present &&
+       rpc_write(conn, nodeParams, sizeof(CUDA_MEMCPY3D)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, nodeParams, sizeof(CUDA_MEMCPY3D)) < 0 ||
+      (nodeParams_present &&
+       rpc_read(conn, nodeParams, sizeof(CUDA_MEMCPY3D)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3701,14 +5129,66 @@ CUresult cuGraphMemcpyNodeSetParams(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphMemcpyNodeSetParams"), hNode,
         nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  if (nodeParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemcpyNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemcpyNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(const CUDA_MEMCPY3D)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                              const CUgraphNode *dependencies,
+                              size_t numDependencies,
+                              const CUDA_MEMSET_NODE_PARAMS *memsetParams,
+                              CUcontext ctx) {
+  lupine_route route = lupine_route_for_graph(hGraph);
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphAddMemsetNode"), phGraphNode, hGraph,
+        dependencies, numDependencies, memsetParams, ctx);
+    if (return_value == CUDA_SUCCESS && phGraphNode != nullptr) {
+      lupine_note_graph_node_owner_route(*phGraphNode, route);
+    }
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
+  uint8_t memsetParams_present = memsetParams != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddMemsetNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
+      rpc_write(conn, &memsetParams_present, sizeof(uint8_t)) < 0 ||
+      (memsetParams_present &&
+       rpc_write(conn, memsetParams, sizeof(const CUDA_MEMSET_NODE_PARAMS)) <
+           0) ||
+      rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phGraphNode != nullptr) {
+    lupine_note_graph_node_owner_route(*phGraphNode, route);
+  }
   return return_value;
 }
 
@@ -3721,12 +5201,17 @@ CUresult cuGraphMemsetNodeGetParams(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphMemsetNodeGetParams"), hNode,
         nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeParams_present = nodeParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemsetNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemsetNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(CUDA_MEMSET_NODE_PARAMS)) < 0 ||
+      rpc_write(conn, &nodeParams_present, sizeof(uint8_t)) < 0 ||
+      (nodeParams_present &&
+       rpc_write(conn, nodeParams, sizeof(CUDA_MEMSET_NODE_PARAMS)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, nodeParams, sizeof(CUDA_MEMSET_NODE_PARAMS)) < 0 ||
+      (nodeParams_present &&
+       rpc_read(conn, nodeParams, sizeof(CUDA_MEMSET_NODE_PARAMS)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3742,10 +5227,104 @@ CUresult cuGraphMemsetNodeSetParams(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphMemsetNodeSetParams"), hNode,
         nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeParams_present = nodeParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemsetNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemsetNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(const CUDA_MEMSET_NODE_PARAMS)) < 0 ||
+      rpc_write(conn, &nodeParams_present, sizeof(uint8_t)) < 0 ||
+      (nodeParams_present &&
+       rpc_write(conn, nodeParams, sizeof(const CUDA_MEMSET_NODE_PARAMS)) <
+           0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                            const CUgraphNode *dependencies,
+                            size_t numDependencies,
+                            const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  lupine_route route = lupine_route_for_graph(hGraph);
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphAddHostNode"), phGraphNode, hGraph,
+        dependencies, numDependencies, nodeParams);
+    if (return_value == CUDA_SUCCESS && phGraphNode != nullptr) {
+      lupine_note_graph_node_owner_route(*phGraphNode, route);
+    }
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (phGraphNode == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
+      dependencies == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (nodeParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddHostNode, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
+      (numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
+      rpc_write(conn, nodeParams, sizeof(const CUDA_HOST_NODE_PARAMS)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phGraphNode != nullptr) {
+    lupine_note_graph_node_owner_route(*phGraphNode, route);
+  }
+  return return_value;
+}
+
+CUresult cuGraphHostNodeGetParams(CUgraphNode hNode,
+                                  CUDA_HOST_NODE_PARAMS *nodeParams) {
+  lupine_route route = lupine_route_for_graph_node(hNode);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphHostNodeGetParams"), hNode, nodeParams);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (nodeParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphHostNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, nodeParams, sizeof(CUDA_HOST_NODE_PARAMS)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, nodeParams, sizeof(CUDA_HOST_NODE_PARAMS)) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphHostNodeSetParams(CUgraphNode hNode,
+                                  const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  lupine_route route = lupine_route_for_graph_node(hNode);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphHostNodeSetParams"), hNode, nodeParams);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (nodeParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphHostNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, nodeParams, sizeof(const CUDA_HOST_NODE_PARAMS)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
@@ -3768,19 +5347,24 @@ CUresult cuGraphAddChildGraphNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddChildGraphNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddChildGraphNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, &childGraph, sizeof(CUgraph)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3803,12 +5387,15 @@ CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode hNode, CUgraph *phGraph) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraph_present = phGraph != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphChildGraphNodeGetGraph) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphChildGraphNodeGetGraph,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, phGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &phGraph_present, sizeof(uint8_t)) < 0 ||
+      (phGraph_present && rpc_write(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraph, sizeof(CUgraph)) < 0 ||
+      (phGraph_present && rpc_read(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3833,18 +5420,23 @@ CUresult cuGraphAddEmptyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddEmptyNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddEmptyNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3869,19 +5461,24 @@ CUresult cuGraphAddEventRecordNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddEventRecordNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddEventRecordNode,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3899,12 +5496,15 @@ CUresult cuGraphEventRecordNodeGetEvent(CUgraphNode hNode, CUevent *event_out) {
         LUPINE_REAL_CUDA_SYMBOL("cuGraphEventRecordNodeGetEvent"), hNode,
         event_out);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t event_out_present = event_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphEventRecordNodeGetEvent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphEventRecordNodeGetEvent,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, event_out, sizeof(CUevent)) < 0 ||
+      rpc_write(conn, &event_out_present, sizeof(uint8_t)) < 0 ||
+      (event_out_present && rpc_write(conn, event_out, sizeof(CUevent)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, event_out, sizeof(CUevent)) < 0 ||
+      (event_out_present && rpc_read(conn, event_out, sizeof(CUevent)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3920,13 +5520,12 @@ CUresult cuGraphEventRecordNodeSetEvent(CUgraphNode hNode, CUevent event) {
         event);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphEventRecordNodeSetEvent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphEventRecordNodeSetEvent,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &event, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -3945,19 +5544,24 @@ CUresult cuGraphAddEventWaitNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddEventWaitNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddEventWaitNode,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3975,12 +5579,15 @@ CUresult cuGraphEventWaitNodeGetEvent(CUgraphNode hNode, CUevent *event_out) {
         LUPINE_REAL_CUDA_SYMBOL("cuGraphEventWaitNodeGetEvent"), hNode,
         event_out);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t event_out_present = event_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphEventWaitNodeGetEvent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphEventWaitNodeGetEvent,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, event_out, sizeof(CUevent)) < 0 ||
+      rpc_write(conn, &event_out_present, sizeof(uint8_t)) < 0 ||
+      (event_out_present && rpc_write(conn, event_out, sizeof(CUevent)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, event_out, sizeof(CUevent)) < 0 ||
+      (event_out_present && rpc_read(conn, event_out, sizeof(CUevent)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -3995,13 +5602,12 @@ CUresult cuGraphEventWaitNodeSetEvent(CUgraphNode hNode, CUevent event) {
         LUPINE_REAL_CUDA_SYMBOL("cuGraphEventWaitNodeSetEvent"), hNode, event);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphEventWaitNodeSetEvent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphEventWaitNodeSetEvent,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &event, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -4020,6 +5626,8 @@ CUresult cuGraphAddExternalSemaphoresSignalNode(
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (nodeParams == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (nodeParams->numExtSems > SIZE_MAX / sizeof(*nodeParams->extSemArray) ||
@@ -4028,17 +5636,19 @@ CUresult cuGraphAddExternalSemaphoresSignalNode(
   if (nodeParams->numExtSems > SIZE_MAX / sizeof(*nodeParams->paramsArray) ||
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn,
-                              RPC_cuGraphAddExternalSemaphoresSignalNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuGraphAddExternalSemaphoresSignalNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->extSemArray,
                 nodeParams->numExtSems * sizeof(*nodeParams->extSemArray)) <
@@ -4047,7 +5657,8 @@ CUresult cuGraphAddExternalSemaphoresSignalNode(
                 nodeParams->numExtSems * sizeof(*nodeParams->paramsArray)) <
           0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4069,8 +5680,9 @@ CUresult cuGraphExternalSemaphoresSignalNodeGetParams(
   if (params_out == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExternalSemaphoresSignalNodeGetParams) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuGraphExternalSemaphoresSignalNodeGetParams,
+          RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, params_out, sizeof(*params_out)) < 0 ||
@@ -4126,8 +5738,9 @@ CUresult cuGraphExternalSemaphoresSignalNodeSetParams(
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExternalSemaphoresSignalNodeSetParams) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuGraphExternalSemaphoresSignalNodeSetParams,
+          RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->extSemArray,
@@ -4136,10 +5749,9 @@ CUresult cuGraphExternalSemaphoresSignalNodeSetParams(
       rpc_write(conn, nodeParams->paramsArray,
                 nodeParams->numExtSems * sizeof(*nodeParams->paramsArray)) <
           0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -4158,6 +5770,8 @@ CUresult cuGraphAddExternalSemaphoresWaitNode(
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (nodeParams == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (nodeParams->numExtSems > SIZE_MAX / sizeof(*nodeParams->extSemArray) ||
@@ -4166,17 +5780,18 @@ CUresult cuGraphAddExternalSemaphoresWaitNode(
   if (nodeParams->numExtSems > SIZE_MAX / sizeof(*nodeParams->paramsArray) ||
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddExternalSemaphoresWaitNode) <
-          0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddExternalSemaphoresWaitNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->extSemArray,
                 nodeParams->numExtSems * sizeof(*nodeParams->extSemArray)) <
@@ -4185,7 +5800,8 @@ CUresult cuGraphAddExternalSemaphoresWaitNode(
                 nodeParams->numExtSems * sizeof(*nodeParams->paramsArray)) <
           0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4207,8 +5823,9 @@ CUresult cuGraphExternalSemaphoresWaitNodeGetParams(
   if (params_out == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExternalSemaphoresWaitNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuGraphExternalSemaphoresWaitNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, params_out, sizeof(*params_out)) < 0 ||
@@ -4264,8 +5881,9 @@ CUresult cuGraphExternalSemaphoresWaitNodeSetParams(
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExternalSemaphoresWaitNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuGraphExternalSemaphoresWaitNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->extSemArray,
@@ -4274,10 +5892,9 @@ CUresult cuGraphExternalSemaphoresWaitNodeSetParams(
       rpc_write(conn, nodeParams->paramsArray,
                 nodeParams->numExtSems * sizeof(*nodeParams->paramsArray)) <
           0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -4296,26 +5913,31 @@ CUresult cuGraphAddBatchMemOpNode(
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (nodeParams == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (nodeParams->count > SIZE_MAX / sizeof(*nodeParams->paramArray) ||
       (nodeParams->count != 0 && nodeParams->paramArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddBatchMemOpNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddBatchMemOpNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->paramArray,
                 nodeParams->count * sizeof(*nodeParams->paramArray)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4338,7 +5960,8 @@ cuGraphBatchMemOpNodeGetParams(CUgraphNode hNode,
   if (nodeParams_out == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphBatchMemOpNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphBatchMemOpNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, nodeParams_out, sizeof(*nodeParams_out)) < 0 ||
@@ -4377,15 +6000,15 @@ CUresult cuGraphBatchMemOpNodeSetParams(
       (nodeParams->count != 0 && nodeParams->paramArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphBatchMemOpNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphBatchMemOpNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->paramArray,
                 nodeParams->count * sizeof(*nodeParams->paramArray)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -4405,8 +6028,8 @@ CUresult cuGraphExecBatchMemOpNodeSetParams(
       (nodeParams->count != 0 && nodeParams->paramArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecBatchMemOpNodeSetParams) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecBatchMemOpNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
@@ -4462,6 +6085,8 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (nodeParams == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (nodeParams->accessDescCount >
@@ -4469,22 +6094,25 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
       (nodeParams->accessDescCount != 0 && nodeParams->accessDescs == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   auto nodeParams_accessDescs_input = nodeParams->accessDescs;
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddMemAllocNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddMemAllocNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       rpc_write(conn, nodeParams->accessDescs,
                 nodeParams->accessDescCount *
                     sizeof(*nodeParams->accessDescs)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
       ((nodeParams->accessDescs = nodeParams_accessDescs_input), false) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -4501,8 +6129,6 @@ CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph,
 CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode,
                                       CUDA_MEM_ALLOC_NODE_PARAMS *params_out) {
   lupine_route route = lupine_route_for_graph_node(hNode);
-  if (params_out == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -4532,7 +6158,8 @@ CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode,
   if (params_out == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemAllocNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemAllocNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, params_out, sizeof(*params_out)) < 0 ||
@@ -4590,19 +6217,24 @@ CUresult cuGraphAddMemFreeNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
-  if (numDependencies * sizeof(const CUgraphNode) != 0 &&
-      dependencies == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t phGraphNode_present = phGraphNode != nullptr;
+  uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphAddMemFreeNode) < 0 ||
-      rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddMemFreeNode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phGraphNode_present, sizeof(uint8_t)) < 0 ||
+      (phGraphNode_present &&
+       rpc_write(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
-      rpc_write(conn, dependencies,
-                numDependencies * sizeof(const CUgraphNode)) < 0 ||
+      rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
+      (!dependencies_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, dependencies,
+                 numDependencies * sizeof(const CUgraphNode)) < 0) ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0 ||
+      (phGraphNode_present &&
+       rpc_read(conn, phGraphNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4620,12 +6252,16 @@ CUresult cuGraphMemFreeNodeGetParams(CUgraphNode hNode, CUdeviceptr *dptr_out) {
         LUPINE_REAL_CUDA_SYMBOL("cuGraphMemFreeNodeGetParams"), hNode,
         dptr_out);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t dptr_out_present = dptr_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphMemFreeNodeGetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphMemFreeNodeGetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, dptr_out, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write(conn, &dptr_out_present, sizeof(uint8_t)) < 0 ||
+      (dptr_out_present &&
+       rpc_write(conn, dptr_out, sizeof(CUdeviceptr)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dptr_out, sizeof(CUdeviceptr)) < 0 ||
+      (dptr_out_present && rpc_read(conn, dptr_out, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4642,8 +6278,59 @@ CUresult cuDeviceGraphMemTrim(CUdevice device) {
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGraphMemTrim"), device);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGraphMemTrim) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGraphMemTrim,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &device, sizeof(CUdevice)) < 0 || rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuDeviceGetGraphMemAttribute(CUdevice device,
+                                      CUgraphMem_attribute attr, void *value) {
+  lupine_route route = lupine_route_for_device(&device);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetGraphMemAttribute"), device, attr,
+        value);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_null = value == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetGraphMemAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &device, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &attr, sizeof(CUgraphMem_attribute)) < 0 ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (!value_null && 8 != 0 && rpc_read(conn, value, 8) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDeviceSetGraphMemAttribute(CUdevice device,
+                                      CUgraphMem_attribute attr, void *value) {
+  lupine_route route = lupine_route_for_device(&device);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceSetGraphMemAttribute"), device, attr,
+        value);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_null = value == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceSetGraphMemAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &device, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &attr, sizeof(CUgraphMem_attribute)) < 0 ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
+      (!value_null && 8 != 0 && rpc_write(conn, value, 8) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
@@ -4663,8 +6350,10 @@ CUresult cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  if (phGraphClone == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphClone) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphClone, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, phGraphClone, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &originalGraph, sizeof(CUgraph)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
@@ -4692,13 +6381,16 @@ CUresult cuGraphNodeFindInClone(CUgraphNode *phNode, CUgraphNode hOriginalNode,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phNode_present = phNode != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeFindInClone) < 0 ||
-      rpc_write(conn, phNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeFindInClone,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phNode_present, sizeof(uint8_t)) < 0 ||
+      (phNode_present && rpc_write(conn, phNode, sizeof(CUgraphNode)) < 0) ||
       rpc_write(conn, &hOriginalNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &hClonedGraph, sizeof(CUgraph)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phNode, sizeof(CUgraphNode)) < 0 ||
+      (phNode_present && rpc_read(conn, phNode, sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4715,12 +6407,15 @@ CUresult cuGraphNodeGetType(CUgraphNode hNode, CUgraphNodeType *type) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetType"), hNode, type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t type_present = type != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetType) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetType, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, type, sizeof(CUgraphNodeType)) < 0 ||
+      rpc_write(conn, &type_present, sizeof(uint8_t)) < 0 ||
+      (type_present && rpc_write(conn, type, sizeof(CUgraphNodeType)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, type, sizeof(CUgraphNodeType)) < 0 ||
+      (type_present && rpc_read(conn, type, sizeof(CUgraphNodeType)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4741,11 +6436,15 @@ CUresult cuGraphNodeGetContainingGraph(CUgraphNode hNode, CUgraph *phGraph) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phGraph_present = phGraph != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetContainingGraph) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetContainingGraph,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &phGraph_present, sizeof(uint8_t)) < 0 ||
+      (phGraph_present && rpc_write(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phGraph, sizeof(CUgraph)) < 0 ||
+      (phGraph_present && rpc_read(conn, phGraph, sizeof(CUgraph)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4765,11 +6464,15 @@ CUresult cuGraphNodeGetLocalId(CUgraphNode hNode, unsigned int *nodeId) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetLocalId"), hNode, nodeId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeId_present = nodeId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetLocalId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetLocalId,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &nodeId_present, sizeof(uint8_t)) < 0 ||
+      (nodeId_present && rpc_write(conn, nodeId, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, nodeId, sizeof(unsigned int)) < 0 ||
+      (nodeId_present && rpc_read(conn, nodeId, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4787,11 +6490,17 @@ CUresult cuGraphNodeGetToolsId(CUgraphNode hNode,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetToolsId"), hNode, toolsNodeId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t toolsNodeId_present = toolsNodeId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetToolsId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetToolsId,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &toolsNodeId_present, sizeof(uint8_t)) < 0 ||
+      (toolsNodeId_present &&
+       rpc_write(conn, toolsNodeId, sizeof(unsigned long long)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, toolsNodeId, sizeof(unsigned long long)) < 0 ||
+      (toolsNodeId_present &&
+       rpc_read(conn, toolsNodeId, sizeof(unsigned long long)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4808,11 +6517,14 @@ CUresult cuGraphGetId(CUgraph hGraph, unsigned int *graphId) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGraphGetId"),
                                     hGraph, graphId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t graphId_present = graphId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphGetId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphGetId, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &graphId_present, sizeof(uint8_t)) < 0 ||
+      (graphId_present && rpc_write(conn, graphId, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, graphId, sizeof(unsigned int)) < 0 ||
+      (graphId_present && rpc_read(conn, graphId, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4829,11 +6541,15 @@ CUresult cuGraphExecGetId(CUgraphExec hGraphExec, unsigned int *graphId) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGraphExecGetId"),
                                     hGraphExec, graphId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t graphId_present = graphId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecGetId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecGetId,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
+      rpc_write(conn, &graphId_present, sizeof(uint8_t)) < 0 ||
+      (graphId_present && rpc_write(conn, graphId, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, graphId, sizeof(unsigned int)) < 0 ||
+      (graphId_present && rpc_read(conn, graphId, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4849,20 +6565,26 @@ CUresult cuGraphGetNodes(CUgraph hGraph, CUgraphNode *nodes, size_t *numNodes) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGraphGetNodes"),
                                     hGraph, nodes, numNodes);
   conn_t *conn = lupine_route_remote_conn(route);
-  size_t numNodes_requested = (nodes != nullptr) ? *numNodes : 0;
+  uint8_t numNodes_present = numNodes != nullptr;
+  size_t numNodes_requested =
+      (numNodes_present && nodes != nullptr) ? *numNodes : 0;
   uint8_t nodes_null = nodes == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphGetNodes) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphGetNodes, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numNodes_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &numNodes_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &nodes_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numNodes, sizeof(size_t)) < 0 ||
-      (nodes != nullptr && numNodes_requested != 0 && *numNodes != 0 &&
-       rpc_read(
-           conn, nodes,
-           (*numNodes < numNodes_requested ? *numNodes : numNodes_requested) *
-               sizeof(CUgraphNode)) < 0) ||
+      (numNodes_present && rpc_read(conn, numNodes, sizeof(size_t)) < 0) ||
+      (nodes != nullptr && numNodes_requested != 0 && numNodes_present &&
+       *numNodes != 0 &&
+       rpc_read(conn, nodes,
+                ((numNodes_present ? *numNodes : 0) < numNodes_requested
+                     ? (numNodes_present ? *numNodes : 0)
+                     : numNodes_requested) *
+                    sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4878,22 +6600,28 @@ CUresult cuGraphGetRootNodes(CUgraph hGraph, CUgraphNode *rootNodes,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphGetRootNodes"), hGraph, rootNodes,
         numRootNodes);
   conn_t *conn = lupine_route_remote_conn(route);
-  size_t numRootNodes_requested = (rootNodes != nullptr) ? *numRootNodes : 0;
+  uint8_t numRootNodes_present = numRootNodes != nullptr;
+  size_t numRootNodes_requested =
+      (numRootNodes_present && rootNodes != nullptr) ? *numRootNodes : 0;
   uint8_t rootNodes_null = rootNodes == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphGetRootNodes) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphGetRootNodes,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numRootNodes_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &numRootNodes_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &rootNodes_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numRootNodes, sizeof(size_t)) < 0 ||
+      (numRootNodes_present &&
+       rpc_read(conn, numRootNodes, sizeof(size_t)) < 0) ||
       (rootNodes != nullptr && numRootNodes_requested != 0 &&
-       *numRootNodes != 0 &&
-       rpc_read(conn, rootNodes,
-                (*numRootNodes < numRootNodes_requested
-                     ? *numRootNodes
-                     : numRootNodes_requested) *
-                    sizeof(CUgraphNode)) < 0) ||
+       numRootNodes_present && *numRootNodes != 0 &&
+       rpc_read(
+           conn, rootNodes,
+           ((numRootNodes_present ? *numRootNodes : 0) < numRootNodes_requested
+                ? (numRootNodes_present ? *numRootNodes : 0)
+                : numRootNodes_requested) *
+               sizeof(CUgraphNode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4909,34 +6637,44 @@ CUresult cuGraphGetEdges_v2(CUgraph hGraph, CUgraphNode *from, CUgraphNode *to,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphGetEdges_v2"), hGraph, from, to,
         edgeData, numEdges);
   conn_t *conn = lupine_route_remote_conn(route);
-  size_t numEdges_requested = (from != nullptr) ? *numEdges : 0;
+  uint8_t numEdges_present = numEdges != nullptr;
+  size_t numEdges_requested =
+      (numEdges_present && from != nullptr) ? *numEdges : 0;
   uint8_t from_null = from == nullptr ? 1 : 0;
   uint8_t to_null = to == nullptr ? 1 : 0;
   uint8_t edgeData_null = edgeData == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphGetEdges_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphGetEdges_v2, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numEdges_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &numEdges_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &from_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &to_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &edgeData_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numEdges, sizeof(size_t)) < 0 ||
-      (from != nullptr && numEdges_requested != 0 && *numEdges != 0 &&
-       rpc_read(
-           conn, from,
-           (*numEdges < numEdges_requested ? *numEdges : numEdges_requested) *
-               sizeof(CUgraphNode)) < 0) ||
-      (to != nullptr && numEdges_requested != 0 && *numEdges != 0 &&
-       rpc_read(
-           conn, to,
-           (*numEdges < numEdges_requested ? *numEdges : numEdges_requested) *
-               sizeof(CUgraphNode)) < 0) ||
-      (edgeData != nullptr && numEdges_requested != 0 && *numEdges != 0 &&
-       rpc_read(
-           conn, edgeData,
-           (*numEdges < numEdges_requested ? *numEdges : numEdges_requested) *
-               sizeof(CUgraphEdgeData)) < 0) ||
+      (numEdges_present && rpc_read(conn, numEdges, sizeof(size_t)) < 0) ||
+      (from != nullptr && numEdges_requested != 0 && numEdges_present &&
+       *numEdges != 0 &&
+       rpc_read(conn, from,
+                ((numEdges_present ? *numEdges : 0) < numEdges_requested
+                     ? (numEdges_present ? *numEdges : 0)
+                     : numEdges_requested) *
+                    sizeof(CUgraphNode)) < 0) ||
+      (to != nullptr && numEdges_requested != 0 && numEdges_present &&
+       *numEdges != 0 &&
+       rpc_read(conn, to,
+                ((numEdges_present ? *numEdges : 0) < numEdges_requested
+                     ? (numEdges_present ? *numEdges : 0)
+                     : numEdges_requested) *
+                    sizeof(CUgraphNode)) < 0) ||
+      (edgeData != nullptr && numEdges_requested != 0 && numEdges_present &&
+       *numEdges != 0 &&
+       rpc_read(conn, edgeData,
+                ((numEdges_present ? *numEdges : 0) < numEdges_requested
+                     ? (numEdges_present ? *numEdges : 0)
+                     : numEdges_requested) *
+                    sizeof(CUgraphEdgeData)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -4954,30 +6692,37 @@ CUresult cuGraphNodeGetDependencies_v2(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetDependencies_v2"), hNode,
         dependencies, edgeData, numDependencies);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t numDependencies_present = numDependencies != nullptr;
   size_t numDependencies_requested =
-      (dependencies != nullptr) ? *numDependencies : 0;
+      (numDependencies_present && dependencies != nullptr) ? *numDependencies
+                                                           : 0;
   uint8_t dependencies_null = dependencies == nullptr ? 1 : 0;
   uint8_t edgeData_null = edgeData == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetDependencies_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetDependencies_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &numDependencies_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &numDependencies_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &dependencies_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &edgeData_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numDependencies, sizeof(size_t)) < 0 ||
+      (numDependencies_present &&
+       rpc_read(conn, numDependencies, sizeof(size_t)) < 0) ||
       (dependencies != nullptr && numDependencies_requested != 0 &&
-       *numDependencies != 0 &&
+       numDependencies_present && *numDependencies != 0 &&
        rpc_read(conn, dependencies,
-                (*numDependencies < numDependencies_requested
-                     ? *numDependencies
+                ((numDependencies_present ? *numDependencies : 0) <
+                         numDependencies_requested
+                     ? (numDependencies_present ? *numDependencies : 0)
                      : numDependencies_requested) *
                     sizeof(CUgraphNode)) < 0) ||
       (edgeData != nullptr && numDependencies_requested != 0 &&
-       *numDependencies != 0 &&
+       numDependencies_present && *numDependencies != 0 &&
        rpc_read(conn, edgeData,
-                (*numDependencies < numDependencies_requested
-                     ? *numDependencies
+                ((numDependencies_present ? *numDependencies : 0) <
+                         numDependencies_requested
+                     ? (numDependencies_present ? *numDependencies : 0)
                      : numDependencies_requested) *
                     sizeof(CUgraphEdgeData)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -4997,32 +6742,114 @@ CUresult cuGraphNodeGetDependentNodes_v2(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetDependentNodes_v2"), hNode,
         dependentNodes, edgeData, numDependentNodes);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t numDependentNodes_present = numDependentNodes != nullptr;
   size_t numDependentNodes_requested =
-      (dependentNodes != nullptr) ? *numDependentNodes : 0;
+      (numDependentNodes_present && dependentNodes != nullptr)
+          ? *numDependentNodes
+          : 0;
   uint8_t dependentNodes_null = dependentNodes == nullptr ? 1 : 0;
   uint8_t edgeData_null = edgeData == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetDependentNodes_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetDependentNodes_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, &numDependentNodes_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &numDependentNodes_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &dependentNodes_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &edgeData_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numDependentNodes, sizeof(size_t)) < 0 ||
+      (numDependentNodes_present &&
+       rpc_read(conn, numDependentNodes, sizeof(size_t)) < 0) ||
       (dependentNodes != nullptr && numDependentNodes_requested != 0 &&
-       *numDependentNodes != 0 &&
+       numDependentNodes_present && *numDependentNodes != 0 &&
        rpc_read(conn, dependentNodes,
-                (*numDependentNodes < numDependentNodes_requested
-                     ? *numDependentNodes
+                ((numDependentNodes_present ? *numDependentNodes : 0) <
+                         numDependentNodes_requested
+                     ? (numDependentNodes_present ? *numDependentNodes : 0)
                      : numDependentNodes_requested) *
                     sizeof(CUgraphNode)) < 0) ||
       (edgeData != nullptr && numDependentNodes_requested != 0 &&
-       *numDependentNodes != 0 &&
+       numDependentNodes_present && *numDependentNodes != 0 &&
        rpc_read(conn, edgeData,
-                (*numDependentNodes < numDependentNodes_requested
-                     ? *numDependentNodes
+                ((numDependentNodes_present ? *numDependentNodes : 0) <
+                         numDependentNodes_requested
+                     ? (numDependentNodes_present ? *numDependentNodes : 0)
                      : numDependentNodes_requested) *
                     sizeof(CUgraphEdgeData)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphAddDependencies_v2(CUgraph hGraph, const CUgraphNode *from,
+                                   const CUgraphNode *to,
+                                   const CUgraphEdgeData *edgeData,
+                                   size_t numDependencies) {
+  lupine_route route = lupine_route_for_graph(hGraph);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphAddDependencies_v2"), hGraph, from, to,
+        edgeData, numDependencies);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t from_null = from == nullptr ? 1 : 0;
+  uint8_t to_null = to == nullptr ? 1 : 0;
+  uint8_t edgeData_null = edgeData == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphAddDependencies_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &from_null, sizeof(uint8_t)) < 0 ||
+      (!from_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, from, numDependencies * sizeof(const CUgraphNode)) <
+           0) ||
+      rpc_write(conn, &to_null, sizeof(uint8_t)) < 0 ||
+      (!to_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, to, numDependencies * sizeof(const CUgraphNode)) < 0) ||
+      rpc_write(conn, &edgeData_null, sizeof(uint8_t)) < 0 ||
+      (!edgeData_null && numDependencies * sizeof(const CUgraphEdgeData) != 0 &&
+       rpc_write(conn, edgeData,
+                 numDependencies * sizeof(const CUgraphEdgeData)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphRemoveDependencies_v2(CUgraph hGraph, const CUgraphNode *from,
+                                      const CUgraphNode *to,
+                                      const CUgraphEdgeData *edgeData,
+                                      size_t numDependencies) {
+  lupine_route route = lupine_route_for_graph(hGraph);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphRemoveDependencies_v2"), hGraph, from,
+        to, edgeData, numDependencies);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t from_null = from == nullptr ? 1 : 0;
+  uint8_t to_null = to == nullptr ? 1 : 0;
+  uint8_t edgeData_null = edgeData == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphRemoveDependencies_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &numDependencies, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &from_null, sizeof(uint8_t)) < 0 ||
+      (!from_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, from, numDependencies * sizeof(const CUgraphNode)) <
+           0) ||
+      rpc_write(conn, &to_null, sizeof(uint8_t)) < 0 ||
+      (!to_null && numDependencies * sizeof(const CUgraphNode) != 0 &&
+       rpc_write(conn, to, numDependencies * sizeof(const CUgraphNode)) < 0) ||
+      rpc_write(conn, &edgeData_null, sizeof(uint8_t)) < 0 ||
+      (!edgeData_null && numDependencies * sizeof(const CUgraphEdgeData) != 0 &&
+       rpc_write(conn, edgeData,
+                 numDependencies * sizeof(const CUgraphEdgeData)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5041,12 +6868,12 @@ CUresult cuGraphDestroyNode(CUgraphNode hNode) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphDestroyNode) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphDestroyNode, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
     lupine_deep_node_cache_reset(hNode);
   return return_value;
@@ -5066,8 +6893,11 @@ CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  if (phGraphExec == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphInstantiateWithFlags) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphInstantiateWithFlags,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, phGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
@@ -5097,8 +6927,13 @@ cuGraphInstantiateWithParams(CUgraphExec *phGraphExec, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  if (phGraphExec == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (instantiateParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphInstantiateWithParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphInstantiateWithParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, phGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, instantiateParams,
@@ -5123,12 +6958,15 @@ CUresult cuGraphExecGetFlags(CUgraphExec hGraphExec, cuuint64_t *flags) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecGetFlags"), hGraphExec, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t flags_present = flags != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecGetFlags) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecGetFlags,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
-      rpc_write(conn, flags, sizeof(cuuint64_t)) < 0 ||
+      rpc_write(conn, &flags_present, sizeof(uint8_t)) < 0 ||
+      (flags_present && rpc_write(conn, flags, sizeof(cuuint64_t)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, flags, sizeof(cuuint64_t)) < 0 ||
+      (flags_present && rpc_read(conn, flags, sizeof(cuuint64_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5146,8 +6984,11 @@ CUresult cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecMemcpyNodeSetParams"), hGraphExec,
         hNode, copyParams, ctx);
   conn_t *conn = lupine_route_remote_conn(route);
+  if (copyParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecMemcpyNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecMemcpyNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, copyParams, sizeof(const CUDA_MEMCPY3D)) < 0 ||
@@ -5170,13 +7011,41 @@ cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecMemsetNodeSetParams"), hGraphExec,
         hNode, memsetParams, ctx);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t memsetParams_present = memsetParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecMemsetNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecMemsetNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, memsetParams, sizeof(const CUDA_MEMSET_NODE_PARAMS)) <
-          0 ||
+      rpc_write(conn, &memsetParams_present, sizeof(uint8_t)) < 0 ||
+      (memsetParams_present &&
+       rpc_write(conn, memsetParams, sizeof(const CUDA_MEMSET_NODE_PARAMS)) <
+           0) ||
       rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuGraphExecHostNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
+                                      const CUDA_HOST_NODE_PARAMS *nodeParams) {
+  lupine_route route = lupine_route_for_graph_exec(hGraphExec);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphExecHostNodeSetParams"), hGraphExec,
+        hNode, nodeParams);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (nodeParams == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecHostNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
+      rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
+      rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
+      rpc_write(conn, nodeParams, sizeof(const CUDA_HOST_NODE_PARAMS)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
@@ -5195,8 +7064,8 @@ CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec,
         hGraphExec, hNode, childGraph);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecChildGraphNodeSetParams) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecChildGraphNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &childGraph, sizeof(CUgraph)) < 0 ||
@@ -5217,8 +7086,9 @@ CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec hGraphExec,
         hGraphExec, hNode, event);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecEventRecordNodeSetEvent) <
-          0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecEventRecordNodeSetEvent,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
@@ -5239,7 +7109,9 @@ CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec,
         hNode, event);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecEventWaitNodeSetEvent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecEventWaitNodeSetEvent,
+                                 reinterpret_cast<uintptr_t>(event)) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &event, sizeof(CUevent)) < 0 ||
@@ -5270,8 +7142,9 @@ CUresult cuGraphExecExternalSemaphoresSignalNodeSetParams(
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExecExternalSemaphoresSignalNodeSetParams) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuGraphExecExternalSemaphoresSignalNodeSetParams,
+          reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
@@ -5308,8 +7181,9 @@ CUresult cuGraphExecExternalSemaphoresWaitNodeSetParams(
       (nodeParams->numExtSems != 0 && nodeParams->paramsArray == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphExecExternalSemaphoresWaitNodeSetParams) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuGraphExecExternalSemaphoresWaitNodeSetParams,
+          reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, nodeParams, sizeof(*nodeParams)) < 0 ||
@@ -5336,7 +7210,8 @@ CUresult cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode,
         isEnabled);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeSetEnabled) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeSetEnabled,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &isEnabled, sizeof(unsigned int)) < 0 ||
@@ -5356,13 +7231,18 @@ CUresult cuGraphNodeGetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeGetEnabled"), hGraphExec, hNode,
         isEnabled);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t isEnabled_present = isEnabled != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeGetEnabled) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeGetEnabled,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, isEnabled, sizeof(unsigned int)) < 0 ||
+      rpc_write(conn, &isEnabled_present, sizeof(uint8_t)) < 0 ||
+      (isEnabled_present &&
+       rpc_write(conn, isEnabled, sizeof(unsigned int)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, isEnabled, sizeof(unsigned int)) < 0 ||
+      (isEnabled_present &&
+       rpc_read(conn, isEnabled, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5377,50 +7257,64 @@ CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream) {
                                     hGraphExec, hStream);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphUpload) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuGraphUpload, hStream) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
 CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
   lupine_route route = lupine_route_for_graph_exec(hGraphExec);
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGraphLaunch"),
-                                    hGraphExec, hStream);
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphLaunch"), hGraphExec, hStream);
+    // The graph may re-record events it does not name here, so no cached
+    // completion can be trusted past the launch.
+    lupine_event_invalidate_all_completions(&lupine_events);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
-  uint64_t async_sequence = 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_async_request(conn, RPC_cuGraphLaunch, &async_sequence) <
-          0 ||
-      rpc_write(conn, &async_sequence, sizeof(async_sequence)) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuGraphLaunch, hStream,
+                                 RPC_REQUEST_PUBLISH_CONNECTION) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_write_end(conn) < 0) {
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  return_value = CUDA_SUCCESS;
+  // The graph may re-record events it does not name here, so no cached
+  // completion can be trusted past the launch.
+  lupine_event_invalidate_all_completions(&lupine_events);
+  return return_value;
 }
 
 CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
   lupine_route route = lupine_route_for_graph_exec(hGraphExec);
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecDestroy"), hGraphExec);
+    if (return_value == CUDA_SUCCESS)
+      lupine_forget_graph_exec_owner(hGraphExec);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecDestroy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecDestroy,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_graph_exec_owner(hGraphExec);
   return return_value;
 }
 
@@ -5439,12 +7333,11 @@ CUresult cuGraphDestroy(CUgraph hGraph) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphDestroy) < 0 ||
-      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_start_request_on(conn, RPC_cuGraphDestroy, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS) {
     for (CUgraphNode node : cached_nodes)
       lupine_deep_node_cache_reset(node);
@@ -5461,13 +7354,18 @@ CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecUpdate_v2"), hGraphExec, hGraph,
         resultInfo);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t resultInfo_present = resultInfo != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecUpdate_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecUpdate_v2,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
-      rpc_write(conn, resultInfo, sizeof(CUgraphExecUpdateResultInfo)) < 0 ||
+      rpc_write(conn, &resultInfo_present, sizeof(uint8_t)) < 0 ||
+      (resultInfo_present &&
+       rpc_write(conn, resultInfo, sizeof(CUgraphExecUpdateResultInfo)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, resultInfo, sizeof(CUgraphExecUpdateResultInfo)) < 0 ||
+      (resultInfo_present &&
+       rpc_read(conn, resultInfo, sizeof(CUgraphExecUpdateResultInfo)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5482,13 +7380,12 @@ CUresult cuGraphKernelNodeCopyAttributes(CUgraphNode dst, CUgraphNode src) {
         LUPINE_REAL_CUDA_SYMBOL("cuGraphKernelNodeCopyAttributes"), dst, src);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphKernelNodeCopyAttributes) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphKernelNodeCopyAttributes,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &dst, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, &src, sizeof(CUgraphNode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &src, sizeof(CUgraphNode)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5502,13 +7399,18 @@ CUresult cuGraphKernelNodeGetAttribute(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphKernelNodeGetAttribute"), hNode, attr,
         value_out);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_out_present = value_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphKernelNodeGetAttribute) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphKernelNodeGetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &attr, sizeof(CUkernelNodeAttrID)) < 0 ||
-      rpc_write(conn, value_out, sizeof(CUkernelNodeAttrValue)) < 0 ||
+      rpc_write(conn, &value_out_present, sizeof(uint8_t)) < 0 ||
+      (value_out_present &&
+       rpc_write(conn, value_out, sizeof(CUkernelNodeAttrValue)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, value_out, sizeof(CUkernelNodeAttrValue)) < 0 ||
+      (value_out_present &&
+       rpc_read(conn, value_out, sizeof(CUkernelNodeAttrValue)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5525,15 +7427,18 @@ CUresult cuGraphKernelNodeSetAttribute(CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphKernelNodeSetAttribute"), hNode, attr,
         value);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_present = value != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphKernelNodeSetAttribute) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphKernelNodeSetAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
       rpc_write(conn, &attr, sizeof(CUkernelNodeAttrID)) < 0 ||
-      rpc_write(conn, value, sizeof(const CUkernelNodeAttrValue)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present &&
+       rpc_write(conn, value, sizeof(const CUkernelNodeAttrValue)) < 0) ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5545,12 +7450,14 @@ CUresult cuGraphDebugDotPrint(CUgraph hGraph, const char *path,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphDebugDotPrint"), hGraph, path, flags);
   conn_t *conn = lupine_route_remote_conn(route);
-  std::size_t path_len = std::strlen(path) + 1;
+  std::size_t path_len =
+      path == nullptr ? 0 : static_cast<std::size_t>(std::strlen(path) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphDebugDotPrint) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphDebugDotPrint,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &path_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, path, path_len) < 0 ||
+      (path_len != 0 && rpc_write(conn, path, path_len) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -5567,13 +7474,13 @@ CUresult cuUserObjectRetain(CUuserObject object, unsigned int count) {
         LUPINE_REAL_CUDA_SYMBOL("cuUserObjectRetain"), object, count);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuUserObjectRetain) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuUserObjectRetain, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &object, sizeof(CUuserObject)) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5585,13 +7492,13 @@ CUresult cuUserObjectRelease(CUuserObject object, unsigned int count) {
         LUPINE_REAL_CUDA_SYMBOL("cuUserObjectRelease"), object, count);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuUserObjectRelease) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuUserObjectRelease,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &object, sizeof(CUuserObject)) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5605,15 +7512,15 @@ CUresult cuGraphRetainUserObject(CUgraph graph, CUuserObject object,
         count, flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphRetainUserObject) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphRetainUserObject,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &graph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &object, sizeof(CUuserObject)) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5627,14 +7534,14 @@ CUresult cuGraphReleaseUserObject(CUgraph graph, CUuserObject object,
         count);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphReleaseUserObject) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphReleaseUserObject,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &graph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &object, sizeof(CUuserObject)) < 0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5647,10 +7554,14 @@ CUresult cuGraphNodeSetParams(CUgraphNode hNode,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphNodeSetParams"), hNode, nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeParams_present = nodeParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphNodeSetParams,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(CUgraphNodeParams)) < 0 ||
+      rpc_write(conn, &nodeParams_present, sizeof(uint8_t)) < 0 ||
+      (nodeParams_present &&
+       rpc_write(conn, nodeParams, sizeof(CUgraphNodeParams)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
@@ -5670,11 +7581,15 @@ CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphExecNodeSetParams"), hGraphExec, hNode,
         nodeParams);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t nodeParams_present = nodeParams != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecNodeSetParams) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecNodeSetParams,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hNode, sizeof(CUgraphNode)) < 0 ||
-      rpc_write(conn, nodeParams, sizeof(CUgraphNodeParams)) < 0 ||
+      rpc_write(conn, &nodeParams_present, sizeof(uint8_t)) < 0 ||
+      (nodeParams_present &&
+       rpc_write(conn, nodeParams, sizeof(CUgraphNodeParams)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
@@ -5683,6 +7598,210 @@ CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
 }
 
 #endif
+
+CUresult cuGraphConditionalHandleCreate(CUgraphConditionalHandle *pHandle_out,
+                                        CUgraph hGraph, CUcontext ctx,
+                                        unsigned int defaultLaunchValue,
+                                        unsigned int flags) {
+  lupine_route route = (hGraph != nullptr ? lupine_route_for_graph(hGraph)
+                                          : lupine_route_for_context(ctx));
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphConditionalHandleCreate"), pHandle_out,
+        hGraph, ctx, defaultLaunchValue, flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pHandle_out_present = pHandle_out != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphConditionalHandleCreate,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pHandle_out_present, sizeof(uint8_t)) < 0 ||
+      (pHandle_out_present &&
+       rpc_write(conn, pHandle_out, sizeof(CUgraphConditionalHandle)) < 0) ||
+      rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
+      rpc_write(conn, &ctx, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &defaultLaunchValue, sizeof(unsigned int)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (pHandle_out_present &&
+       rpc_read(conn, pHandle_out, sizeof(CUgraphConditionalHandle)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks,
+                                                     CUfunction func,
+                                                     int blockSize,
+                                                     size_t dynamicSMemSize) {
+  lupine_route route = lupine_route_for_function(func);
+  if (numBlocks == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  func = lupine_translate_private_function(func);
+  route = lupine_route_for_function(func);
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_occupancy(route, func, blockSize, dynamicSMemSize, 0,
+                                  false, numBlocks))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuOccupancyMaxActiveBlocksPerMultiprocessor"),
+        numBlocks, func, blockSize, dynamicSMemSize);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize, 0,
+                                    false, *numBlocks);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t numBlocks_present = numBlocks != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuOccupancyMaxActiveBlocksPerMultiprocessor,
+          RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &numBlocks_present, sizeof(uint8_t)) < 0 ||
+      (numBlocks_present && rpc_write(conn, numBlocks, sizeof(int)) < 0) ||
+      rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
+      rpc_write(conn, &blockSize, sizeof(int)) < 0 ||
+      rpc_write(conn, &dynamicSMemSize, sizeof(size_t)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (numBlocks_present && rpc_read(conn, numBlocks, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize, 0,
+                                  false, *numBlocks);
+  return return_value;
+}
+
+CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+    int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize,
+    unsigned int flags) {
+  lupine_route route = lupine_route_for_function(func);
+  if (numBlocks == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  func = lupine_translate_private_function(func);
+  route = lupine_route_for_function(func);
+  if (!lupine_route_is_local(route) &&
+      lupine_try_cached_occupancy(route, func, blockSize, dynamicSMemSize,
+                                  flags, true, numBlocks))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL(
+            "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags"),
+        numBlocks, func, blockSize, dynamicSMemSize, flags);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize,
+                                    flags, true, *numBlocks);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t numBlocks_present = numBlocks != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(
+          conn, RPC_cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags,
+          RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &numBlocks_present, sizeof(uint8_t)) < 0 ||
+      (numBlocks_present && rpc_write(conn, numBlocks, sizeof(int)) < 0) ||
+      rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
+      rpc_write(conn, &blockSize, sizeof(int)) < 0 ||
+      rpc_write(conn, &dynamicSMemSize, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (numBlocks_present && rpc_read(conn, numBlocks, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_store_cached_occupancy(route, func, blockSize, dynamicSMemSize,
+                                  flags, true, *numBlocks);
+  return return_value;
+}
+
+CUresult
+cuOccupancyMaxPotentialBlockSize(int *minGridSize, int *blockSize,
+                                 CUfunction func,
+                                 CUoccupancyB2DSize blockSizeToDynamicSMemSize,
+                                 size_t dynamicSMemSize, int blockSizeLimit) {
+  lupine_route route = lupine_route_for_function(func);
+  if (minGridSize == nullptr || blockSize == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (blockSizeToDynamicSMemSize != nullptr)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuOccupancyMaxPotentialBlockSize"),
+        minGridSize, blockSize, func, blockSizeToDynamicSMemSize,
+        dynamicSMemSize, blockSizeLimit);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t minGridSize_present = minGridSize != nullptr;
+  uint8_t blockSize_present = blockSize != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuOccupancyMaxPotentialBlockSize,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &minGridSize_present, sizeof(uint8_t)) < 0 ||
+      (minGridSize_present && rpc_write(conn, minGridSize, sizeof(int)) < 0) ||
+      rpc_write(conn, &blockSize_present, sizeof(uint8_t)) < 0 ||
+      (blockSize_present && rpc_write(conn, blockSize, sizeof(int)) < 0) ||
+      rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
+      rpc_write(conn, &dynamicSMemSize, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &blockSizeLimit, sizeof(int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (minGridSize_present && rpc_read(conn, minGridSize, sizeof(int)) < 0) ||
+      (blockSize_present && rpc_read(conn, blockSize, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(
+    int *minGridSize, int *blockSize, CUfunction func,
+    CUoccupancyB2DSize blockSizeToDynamicSMemSize, size_t dynamicSMemSize,
+    int blockSizeLimit, unsigned int flags) {
+  lupine_route route = lupine_route_for_function(func);
+  if (minGridSize == nullptr || blockSize == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (blockSizeToDynamicSMemSize != nullptr)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuOccupancyMaxPotentialBlockSizeWithFlags"),
+        minGridSize, blockSize, func, blockSizeToDynamicSMemSize,
+        dynamicSMemSize, blockSizeLimit, flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t minGridSize_present = minGridSize != nullptr;
+  uint8_t blockSize_present = blockSize != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuOccupancyMaxPotentialBlockSizeWithFlags,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &minGridSize_present, sizeof(uint8_t)) < 0 ||
+      (minGridSize_present && rpc_write(conn, minGridSize, sizeof(int)) < 0) ||
+      rpc_write(conn, &blockSize_present, sizeof(uint8_t)) < 0 ||
+      (blockSize_present && rpc_write(conn, blockSize, sizeof(int)) < 0) ||
+      rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
+      rpc_write(conn, &dynamicSMemSize, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &blockSizeLimit, sizeof(int)) < 0 ||
+      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (minGridSize_present && rpc_read(conn, minGridSize, sizeof(int)) < 0) ||
+      (blockSize_present && rpc_read(conn, blockSize, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
 
 CUresult cuOccupancyAvailableDynamicSMemPerBlock(size_t *dynamicSmemSize,
                                                  CUfunction func, int numBlocks,
@@ -5694,16 +7813,21 @@ CUresult cuOccupancyAvailableDynamicSMemPerBlock(size_t *dynamicSmemSize,
         LUPINE_REAL_CUDA_SYMBOL("cuOccupancyAvailableDynamicSMemPerBlock"),
         dynamicSmemSize, func, numBlocks, blockSize);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction func_rpc = lupine_translate_private_function_for_rpc(func);
+  uint8_t dynamicSmemSize_present = dynamicSmemSize != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuOccupancyAvailableDynamicSMemPerBlock) < 0 ||
-      rpc_write(conn, dynamicSmemSize, sizeof(size_t)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuOccupancyAvailableDynamicSMemPerBlock,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &dynamicSmemSize_present, sizeof(uint8_t)) < 0 ||
+      (dynamicSmemSize_present &&
+       rpc_write(conn, dynamicSmemSize, sizeof(size_t)) < 0) ||
       rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, &numBlocks, sizeof(int)) < 0 ||
       rpc_write(conn, &blockSize, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, dynamicSmemSize, sizeof(size_t)) < 0 ||
+      (dynamicSmemSize_present &&
+       rpc_read(conn, dynamicSmemSize, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5719,22 +7843,24 @@ CUresult cuOccupancyMaxPotentialClusterSize(int *clusterSize, CUfunction func,
         LUPINE_REAL_CUDA_SYMBOL("cuOccupancyMaxPotentialClusterSize"),
         clusterSize, func, config);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction func_rpc = lupine_translate_private_function_for_rpc(func);
+  uint8_t clusterSize_present = clusterSize != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
   if (config == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (config->numAttrs > SIZE_MAX / sizeof(*config->attrs) ||
       (config->numAttrs != 0 && config->attrs == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuOccupancyMaxPotentialClusterSize) <
-          0 ||
-      rpc_write(conn, clusterSize, sizeof(int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuOccupancyMaxPotentialClusterSize,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &clusterSize_present, sizeof(uint8_t)) < 0 ||
+      (clusterSize_present && rpc_write(conn, clusterSize, sizeof(int)) < 0) ||
       rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, config, sizeof(*config)) < 0 ||
       rpc_write(conn, config->attrs,
                 config->numAttrs * sizeof(*config->attrs)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, clusterSize, sizeof(int)) < 0 ||
+      (clusterSize_present && rpc_read(conn, clusterSize, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5750,21 +7876,24 @@ CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction func,
         LUPINE_REAL_CUDA_SYMBOL("cuOccupancyMaxActiveClusters"), numClusters,
         func, config);
   conn_t *conn = lupine_route_remote_conn(route);
-  CUfunction func_rpc = lupine_translate_private_function_for_rpc(func);
+  uint8_t numClusters_present = numClusters != nullptr;
+  CUfunction func_rpc = lupine_translate_private_function(func);
   if (config == nullptr)
     return CUDA_ERROR_INVALID_VALUE;
   if (config->numAttrs > SIZE_MAX / sizeof(*config->attrs) ||
       (config->numAttrs != 0 && config->attrs == nullptr))
     return CUDA_ERROR_INVALID_VALUE;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuOccupancyMaxActiveClusters) < 0 ||
-      rpc_write(conn, numClusters, sizeof(int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuOccupancyMaxActiveClusters,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &numClusters_present, sizeof(uint8_t)) < 0 ||
+      (numClusters_present && rpc_write(conn, numClusters, sizeof(int)) < 0) ||
       rpc_write(conn, &func_rpc, sizeof(CUfunction)) < 0 ||
       rpc_write(conn, config, sizeof(*config)) < 0 ||
       rpc_write(conn, config->attrs,
                 config->numAttrs * sizeof(*config->attrs)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, numClusters, sizeof(int)) < 0 ||
+      (numClusters_present && rpc_read(conn, numClusters, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5780,14 +7909,14 @@ CUresult cuTexRefSetArray(CUtexref hTexRef, CUarray hArray,
                                     hTexRef, hArray, Flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetArray) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetArray, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &hArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5802,14 +7931,14 @@ CUresult cuTexRefSetMipmappedArray(CUtexref hTexRef,
         hMipmappedArray, Flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetMipmappedArray) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetMipmappedArray,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &hMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
       rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5822,14 +7951,17 @@ CUresult cuTexRefSetAddress_v2(size_t *ByteOffset, CUtexref hTexRef,
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetAddress_v2"), ByteOffset, hTexRef,
         dptr, bytes);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t ByteOffset_present = ByteOffset != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetAddress_v2) < 0 ||
-      rpc_write(conn, ByteOffset, sizeof(size_t)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetAddress_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &ByteOffset_present, sizeof(uint8_t)) < 0 ||
+      (ByteOffset_present && rpc_write(conn, ByteOffset, sizeof(size_t)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
       rpc_write(conn, &bytes, sizeof(size_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, ByteOffset, sizeof(size_t)) < 0 ||
+      (ByteOffset_present && rpc_read(conn, ByteOffset, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5846,16 +7978,18 @@ CUresult cuTexRefSetAddress2D_v3(CUtexref hTexRef,
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetAddress2D_v3"), hTexRef, desc, dptr,
         Pitch);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t desc_present = desc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetAddress2D_v3) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetAddress2D_v3,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
-      rpc_write(conn, desc, sizeof(const CUDA_ARRAY_DESCRIPTOR)) < 0 ||
+      rpc_write(conn, &desc_present, sizeof(uint8_t)) < 0 ||
+      (desc_present &&
+       rpc_write(conn, desc, sizeof(const CUDA_ARRAY_DESCRIPTOR)) < 0) ||
       rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, &Pitch, sizeof(size_t)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &Pitch, sizeof(size_t)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5869,14 +8003,14 @@ CUresult cuTexRefSetFormat(CUtexref hTexRef, CUarray_format fmt,
         NumPackedComponents);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetFormat) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetFormat, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &fmt, sizeof(CUarray_format)) < 0 ||
       rpc_write(conn, &NumPackedComponents, sizeof(int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5888,14 +8022,14 @@ CUresult cuTexRefSetAddressMode(CUtexref hTexRef, int dim, CUaddress_mode am) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetAddressMode"), hTexRef, dim, am);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetAddressMode) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetAddressMode,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &dim, sizeof(int)) < 0 ||
       rpc_write(conn, &am, sizeof(CUaddress_mode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5907,13 +8041,13 @@ CUresult cuTexRefSetFilterMode(CUtexref hTexRef, CUfilter_mode fm) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetFilterMode"), hTexRef, fm);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetFilterMode) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetFilterMode,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &fm, sizeof(CUfilter_mode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5925,13 +8059,13 @@ CUresult cuTexRefSetMipmapFilterMode(CUtexref hTexRef, CUfilter_mode fm) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetMipmapFilterMode"), hTexRef, fm);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetMipmapFilterMode) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetMipmapFilterMode,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &fm, sizeof(CUfilter_mode)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5943,13 +8077,12 @@ CUresult cuTexRefSetMipmapLevelBias(CUtexref hTexRef, float bias) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetMipmapLevelBias"), hTexRef, bias);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetMipmapLevelBias) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetMipmapLevelBias,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
-      rpc_write(conn, &bias, sizeof(float)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &bias, sizeof(float)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5964,14 +8097,14 @@ CUresult cuTexRefSetMipmapLevelClamp(CUtexref hTexRef,
         minMipmapLevelClamp, maxMipmapLevelClamp);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetMipmapLevelClamp) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetMipmapLevelClamp,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &minMipmapLevelClamp, sizeof(float)) < 0 ||
       rpc_write(conn, &maxMipmapLevelClamp, sizeof(float)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -5983,13 +8116,13 @@ CUresult cuTexRefSetMaxAnisotropy(CUtexref hTexRef, unsigned int maxAniso) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetMaxAnisotropy"), hTexRef, maxAniso);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetMaxAnisotropy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetMaxAnisotropy,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &maxAniso, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6001,14 +8134,17 @@ CUresult cuTexRefSetBorderColor(CUtexref hTexRef, float *pBorderColor) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefSetBorderColor"), hTexRef,
         pBorderColor);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pBorderColor_null = pBorderColor == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetBorderColor) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetBorderColor,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
-      rpc_write(conn, pBorderColor, 16) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &pBorderColor_null, sizeof(uint8_t)) < 0 ||
+      (!pBorderColor_null && 16 != 0 &&
+       rpc_write(conn, pBorderColor, 16) < 0) ||
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6020,13 +8156,13 @@ CUresult cuTexRefSetFlags(CUtexref hTexRef, unsigned int Flags) {
                                     hTexRef, Flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefSetFlags) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefSetFlags, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6037,12 +8173,15 @@ CUresult cuTexRefGetAddress_v2(CUdeviceptr *pdptr, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetAddress_v2"), pdptr, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pdptr_present = pdptr != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetAddress_v2) < 0 ||
-      rpc_write(conn, pdptr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetAddress_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pdptr_present, sizeof(uint8_t)) < 0 ||
+      (pdptr_present && rpc_write(conn, pdptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pdptr, sizeof(CUdeviceptr)) < 0 ||
+      (pdptr_present && rpc_read(conn, pdptr, sizeof(CUdeviceptr)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6056,12 +8195,15 @@ CUresult cuTexRefGetArray(CUarray *phArray, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetArray"),
                                     phArray, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phArray_present = phArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetArray) < 0 ||
-      rpc_write(conn, phArray, sizeof(CUarray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetArray, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &phArray_present, sizeof(uint8_t)) < 0 ||
+      (phArray_present && rpc_write(conn, phArray, sizeof(CUarray)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phArray, sizeof(CUarray)) < 0 ||
+      (phArray_present && rpc_read(conn, phArray, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6077,12 +8219,17 @@ CUresult cuTexRefGetMipmappedArray(CUmipmappedArray *phMipmappedArray,
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetMipmappedArray"), phMipmappedArray,
         hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phMipmappedArray_present = phMipmappedArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetMipmappedArray) < 0 ||
-      rpc_write(conn, phMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetMipmappedArray,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phMipmappedArray_present, sizeof(uint8_t)) < 0 ||
+      (phMipmappedArray_present &&
+       rpc_write(conn, phMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
+      (phMipmappedArray_present &&
+       rpc_read(conn, phMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6097,13 +8244,16 @@ CUresult cuTexRefGetAddressMode(CUaddress_mode *pam, CUtexref hTexRef,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetAddressMode"), pam, hTexRef, dim);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pam_present = pam != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetAddressMode) < 0 ||
-      rpc_write(conn, pam, sizeof(CUaddress_mode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetAddressMode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pam_present, sizeof(uint8_t)) < 0 ||
+      (pam_present && rpc_write(conn, pam, sizeof(CUaddress_mode)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_write(conn, &dim, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pam, sizeof(CUaddress_mode)) < 0 ||
+      (pam_present && rpc_read(conn, pam, sizeof(CUaddress_mode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6117,12 +8267,15 @@ CUresult cuTexRefGetFilterMode(CUfilter_mode *pfm, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetFilterMode"), pfm, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pfm_present = pfm != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetFilterMode) < 0 ||
-      rpc_write(conn, pfm, sizeof(CUfilter_mode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetFilterMode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pfm_present, sizeof(uint8_t)) < 0 ||
+      (pfm_present && rpc_write(conn, pfm, sizeof(CUfilter_mode)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pfm, sizeof(CUfilter_mode)) < 0 ||
+      (pfm_present && rpc_read(conn, pfm, sizeof(CUfilter_mode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6138,14 +8291,22 @@ CUresult cuTexRefGetFormat(CUarray_format *pFormat, int *pNumChannels,
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetFormat"), pFormat, pNumChannels,
         hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pFormat_present = pFormat != nullptr;
+  uint8_t pNumChannels_present = pNumChannels != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetFormat) < 0 ||
-      rpc_write(conn, pFormat, sizeof(CUarray_format)) < 0 ||
-      rpc_write(conn, pNumChannels, sizeof(int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetFormat, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pFormat_present, sizeof(uint8_t)) < 0 ||
+      (pFormat_present &&
+       rpc_write(conn, pFormat, sizeof(CUarray_format)) < 0) ||
+      rpc_write(conn, &pNumChannels_present, sizeof(uint8_t)) < 0 ||
+      (pNumChannels_present &&
+       rpc_write(conn, pNumChannels, sizeof(int)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pFormat, sizeof(CUarray_format)) < 0 ||
-      rpc_read(conn, pNumChannels, sizeof(int)) < 0 ||
+      (pFormat_present &&
+       rpc_read(conn, pFormat, sizeof(CUarray_format)) < 0) ||
+      (pNumChannels_present && rpc_read(conn, pNumChannels, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6159,12 +8320,15 @@ CUresult cuTexRefGetMipmapFilterMode(CUfilter_mode *pfm, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetMipmapFilterMode"), pfm, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pfm_present = pfm != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetMipmapFilterMode) < 0 ||
-      rpc_write(conn, pfm, sizeof(CUfilter_mode)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetMipmapFilterMode,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pfm_present, sizeof(uint8_t)) < 0 ||
+      (pfm_present && rpc_write(conn, pfm, sizeof(CUfilter_mode)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pfm, sizeof(CUfilter_mode)) < 0 ||
+      (pfm_present && rpc_read(conn, pfm, sizeof(CUfilter_mode)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6178,12 +8342,15 @@ CUresult cuTexRefGetMipmapLevelBias(float *pbias, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetMipmapLevelBias"), pbias, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pbias_present = pbias != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetMipmapLevelBias) < 0 ||
-      rpc_write(conn, pbias, sizeof(float)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetMipmapLevelBias,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pbias_present, sizeof(uint8_t)) < 0 ||
+      (pbias_present && rpc_write(conn, pbias, sizeof(float)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pbias, sizeof(float)) < 0 ||
+      (pbias_present && rpc_read(conn, pbias, sizeof(float)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6200,14 +8367,23 @@ CUresult cuTexRefGetMipmapLevelClamp(float *pminMipmapLevelClamp,
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetMipmapLevelClamp"),
         pminMipmapLevelClamp, pmaxMipmapLevelClamp, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pminMipmapLevelClamp_present = pminMipmapLevelClamp != nullptr;
+  uint8_t pmaxMipmapLevelClamp_present = pmaxMipmapLevelClamp != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetMipmapLevelClamp) < 0 ||
-      rpc_write(conn, pminMipmapLevelClamp, sizeof(float)) < 0 ||
-      rpc_write(conn, pmaxMipmapLevelClamp, sizeof(float)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetMipmapLevelClamp,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pminMipmapLevelClamp_present, sizeof(uint8_t)) < 0 ||
+      (pminMipmapLevelClamp_present &&
+       rpc_write(conn, pminMipmapLevelClamp, sizeof(float)) < 0) ||
+      rpc_write(conn, &pmaxMipmapLevelClamp_present, sizeof(uint8_t)) < 0 ||
+      (pmaxMipmapLevelClamp_present &&
+       rpc_write(conn, pmaxMipmapLevelClamp, sizeof(float)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pminMipmapLevelClamp, sizeof(float)) < 0 ||
-      rpc_read(conn, pmaxMipmapLevelClamp, sizeof(float)) < 0 ||
+      (pminMipmapLevelClamp_present &&
+       rpc_read(conn, pminMipmapLevelClamp, sizeof(float)) < 0) ||
+      (pmaxMipmapLevelClamp_present &&
+       rpc_read(conn, pmaxMipmapLevelClamp, sizeof(float)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6222,12 +8398,15 @@ CUresult cuTexRefGetMaxAnisotropy(int *pmaxAniso, CUtexref hTexRef) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetMaxAnisotropy"), pmaxAniso,
         hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pmaxAniso_present = pmaxAniso != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetMaxAnisotropy) < 0 ||
-      rpc_write(conn, pmaxAniso, sizeof(int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetMaxAnisotropy,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pmaxAniso_present, sizeof(uint8_t)) < 0 ||
+      (pmaxAniso_present && rpc_write(conn, pmaxAniso, sizeof(int)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pmaxAniso, sizeof(int)) < 0 ||
+      (pmaxAniso_present && rpc_read(conn, pmaxAniso, sizeof(int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6242,11 +8421,14 @@ CUresult cuTexRefGetBorderColor(float *pBorderColor, CUtexref hTexRef) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetBorderColor"), pBorderColor,
         hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pBorderColor_null = pBorderColor == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetBorderColor) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetBorderColor,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pBorderColor_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      (16 != 0 && rpc_read(conn, pBorderColor, 16) < 0) ||
+      (!pBorderColor_null && 16 != 0 && rpc_read(conn, pBorderColor, 16) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6260,12 +8442,15 @@ CUresult cuTexRefGetFlags(unsigned int *pFlags, CUtexref hTexRef) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuTexRefGetFlags"),
                                     pFlags, hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pFlags_present = pFlags != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefGetFlags) < 0 ||
-      rpc_write(conn, pFlags, sizeof(unsigned int)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefGetFlags, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pFlags_present, sizeof(uint8_t)) < 0 ||
+      (pFlags_present && rpc_write(conn, pFlags, sizeof(unsigned int)) < 0) ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pFlags, sizeof(unsigned int)) < 0 ||
+      (pFlags_present && rpc_read(conn, pFlags, sizeof(unsigned int)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6279,11 +8464,14 @@ CUresult cuTexRefCreate(CUtexref *pTexRef) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuTexRefCreate"),
                                     pTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pTexRef_present = pTexRef != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefCreate) < 0 ||
-      rpc_write(conn, pTexRef, sizeof(CUtexref)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefCreate, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pTexRef_present, sizeof(uint8_t)) < 0 ||
+      (pTexRef_present && rpc_write(conn, pTexRef, sizeof(CUtexref)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pTexRef, sizeof(CUtexref)) < 0 ||
+      (pTexRef_present && rpc_read(conn, pTexRef, sizeof(CUtexref)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6298,12 +8486,12 @@ CUresult cuTexRefDestroy(CUtexref hTexRef) {
                                     hTexRef);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexRefDestroy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexRefDestroy, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hTexRef, sizeof(CUtexref)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6316,14 +8504,14 @@ CUresult cuSurfRefSetArray(CUsurfref hSurfRef, CUarray hArray,
         LUPINE_REAL_CUDA_SYMBOL("cuSurfRefSetArray"), hSurfRef, hArray, Flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSurfRefSetArray) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuSurfRefSetArray, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &hSurfRef, sizeof(CUsurfref)) < 0 ||
       rpc_write(conn, &hArray, sizeof(CUarray)) < 0 ||
       rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6334,12 +8522,15 @@ CUresult cuSurfRefGetArray(CUarray *phArray, CUsurfref hSurfRef) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuSurfRefGetArray"), phArray, hSurfRef);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phArray_present = phArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSurfRefGetArray) < 0 ||
-      rpc_write(conn, phArray, sizeof(CUarray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuSurfRefGetArray, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &phArray_present, sizeof(uint8_t)) < 0 ||
+      (phArray_present && rpc_write(conn, phArray, sizeof(CUarray)) < 0) ||
       rpc_write(conn, &hSurfRef, sizeof(CUsurfref)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phArray, sizeof(CUarray)) < 0 ||
+      (phArray_present && rpc_read(conn, phArray, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6357,12 +8548,19 @@ CUresult cuTexObjectCreate(CUtexObject *pTexObject,
         LUPINE_REAL_CUDA_SYMBOL("cuTexObjectCreate"), pTexObject, pResDesc,
         pTexDesc, pResViewDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pTexObject_present = pTexObject != nullptr;
+  uint8_t pResDesc_present = pResDesc != nullptr;
   uint8_t pTexDesc_present = pTexDesc != nullptr;
   uint8_t pResViewDesc_present = pResViewDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexObjectCreate) < 0 ||
-      rpc_write(conn, pTexObject, sizeof(CUtexObject)) < 0 ||
-      rpc_write(conn, pResDesc, sizeof(const CUDA_RESOURCE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexObjectCreate, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pTexObject_present, sizeof(uint8_t)) < 0 ||
+      (pTexObject_present &&
+       rpc_write(conn, pTexObject, sizeof(CUtexObject)) < 0) ||
+      rpc_write(conn, &pResDesc_present, sizeof(uint8_t)) < 0 ||
+      (pResDesc_present &&
+       rpc_write(conn, pResDesc, sizeof(const CUDA_RESOURCE_DESC)) < 0) ||
       rpc_write(conn, &pTexDesc_present, sizeof(uint8_t)) < 0 ||
       (pTexDesc_present &&
        rpc_write(conn, pTexDesc, sizeof(const CUDA_TEXTURE_DESC)) < 0) ||
@@ -6371,7 +8569,8 @@ CUresult cuTexObjectCreate(CUtexObject *pTexObject,
        rpc_write(conn, pResViewDesc, sizeof(const CUDA_RESOURCE_VIEW_DESC)) <
            0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pTexObject, sizeof(CUtexObject)) < 0 ||
+      (pTexObject_present &&
+       rpc_read(conn, pTexObject, sizeof(CUtexObject)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6386,12 +8585,12 @@ CUresult cuTexObjectDestroy(CUtexObject texObject) {
         LUPINE_REAL_CUDA_SYMBOL("cuTexObjectDestroy"), texObject);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexObjectDestroy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexObjectDestroy, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &texObject, sizeof(CUtexObject)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6404,12 +8603,17 @@ CUresult cuTexObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
         LUPINE_REAL_CUDA_SYMBOL("cuTexObjectGetResourceDesc"), pResDesc,
         texObject);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pResDesc_present = pResDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexObjectGetResourceDesc) < 0 ||
-      rpc_write(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexObjectGetResourceDesc,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pResDesc_present, sizeof(uint8_t)) < 0 ||
+      (pResDesc_present &&
+       rpc_write(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0) ||
       rpc_write(conn, &texObject, sizeof(CUtexObject)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0 ||
+      (pResDesc_present &&
+       rpc_read(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6425,12 +8629,17 @@ CUresult cuTexObjectGetTextureDesc(CUDA_TEXTURE_DESC *pTexDesc,
         LUPINE_REAL_CUDA_SYMBOL("cuTexObjectGetTextureDesc"), pTexDesc,
         texObject);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pTexDesc_present = pTexDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexObjectGetTextureDesc) < 0 ||
-      rpc_write(conn, pTexDesc, sizeof(CUDA_TEXTURE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexObjectGetTextureDesc,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pTexDesc_present, sizeof(uint8_t)) < 0 ||
+      (pTexDesc_present &&
+       rpc_write(conn, pTexDesc, sizeof(CUDA_TEXTURE_DESC)) < 0) ||
       rpc_write(conn, &texObject, sizeof(CUtexObject)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pTexDesc, sizeof(CUDA_TEXTURE_DESC)) < 0 ||
+      (pTexDesc_present &&
+       rpc_read(conn, pTexDesc, sizeof(CUDA_TEXTURE_DESC)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6446,12 +8655,17 @@ CUresult cuTexObjectGetResourceViewDesc(CUDA_RESOURCE_VIEW_DESC *pResViewDesc,
         LUPINE_REAL_CUDA_SYMBOL("cuTexObjectGetResourceViewDesc"), pResViewDesc,
         texObject);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pResViewDesc_present = pResViewDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTexObjectGetResourceViewDesc) < 0 ||
-      rpc_write(conn, pResViewDesc, sizeof(CUDA_RESOURCE_VIEW_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTexObjectGetResourceViewDesc,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pResViewDesc_present, sizeof(uint8_t)) < 0 ||
+      (pResViewDesc_present &&
+       rpc_write(conn, pResViewDesc, sizeof(CUDA_RESOURCE_VIEW_DESC)) < 0) ||
       rpc_write(conn, &texObject, sizeof(CUtexObject)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pResViewDesc, sizeof(CUDA_RESOURCE_VIEW_DESC)) < 0 ||
+      (pResViewDesc_present &&
+       rpc_read(conn, pResViewDesc, sizeof(CUDA_RESOURCE_VIEW_DESC)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6466,12 +8680,20 @@ CUresult cuSurfObjectCreate(CUsurfObject *pSurfObject,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuSurfObjectCreate"), pSurfObject, pResDesc);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pSurfObject_present = pSurfObject != nullptr;
+  uint8_t pResDesc_present = pResDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSurfObjectCreate) < 0 ||
-      rpc_write(conn, pSurfObject, sizeof(CUsurfObject)) < 0 ||
-      rpc_write(conn, pResDesc, sizeof(const CUDA_RESOURCE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuSurfObjectCreate, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pSurfObject_present, sizeof(uint8_t)) < 0 ||
+      (pSurfObject_present &&
+       rpc_write(conn, pSurfObject, sizeof(CUsurfObject)) < 0) ||
+      rpc_write(conn, &pResDesc_present, sizeof(uint8_t)) < 0 ||
+      (pResDesc_present &&
+       rpc_write(conn, pResDesc, sizeof(const CUDA_RESOURCE_DESC)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pSurfObject, sizeof(CUsurfObject)) < 0 ||
+      (pSurfObject_present &&
+       rpc_read(conn, pSurfObject, sizeof(CUsurfObject)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6486,12 +8708,12 @@ CUresult cuSurfObjectDestroy(CUsurfObject surfObject) {
         LUPINE_REAL_CUDA_SYMBOL("cuSurfObjectDestroy"), surfObject);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSurfObjectDestroy) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuSurfObjectDestroy,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &surfObject, sizeof(CUsurfObject)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6504,17 +8726,189 @@ CUresult cuSurfObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
         LUPINE_REAL_CUDA_SYMBOL("cuSurfObjectGetResourceDesc"), pResDesc,
         surfObject);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pResDesc_present = pResDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuSurfObjectGetResourceDesc) < 0 ||
-      rpc_write(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuSurfObjectGetResourceDesc,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pResDesc_present, sizeof(uint8_t)) < 0 ||
+      (pResDesc_present &&
+       rpc_write(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0) ||
       rpc_write(conn, &surfObject, sizeof(CUsurfObject)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0 ||
+      (pResDesc_present &&
+       rpc_read(conn, pResDesc, sizeof(CUDA_RESOURCE_DESC)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   return return_value;
 }
+
+#if CUDA_VERSION >= 12000
+CUresult cuTensorMapEncodeTiled(
+    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
+    const cuuint64_t *globalStrides, const cuuint32_t *boxDim,
+    const cuuint32_t *elementStrides, CUtensorMapInterleave interleave,
+    CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2Promotion,
+    CUtensorMapFloatOOBfill oobFill) {
+  lupine_route route =
+      lupine_route_for_deviceptr(reinterpret_cast<CUdeviceptr>(globalAddress));
+  if (tensorMap == nullptr || tensorRank == 0 || tensorRank > 5 ||
+      globalAddress == nullptr || globalDim == nullptr ||
+      globalStrides == nullptr || boxDim == nullptr ||
+      elementStrides == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  std::string key;
+  uint64_t generation = 0;
+  if (!lupine_route_is_local(route) &&
+      lupine_tensor_map_cache_lookup(
+          route, tensorDataType, tensorRank, globalAddress, globalDim,
+          globalStrides, boxDim, elementStrides, interleave, swizzle,
+          l2Promotion, oobFill, &key, &generation, tensorMap))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuTensorMapEncodeTiled"), tensorMap,
+        tensorDataType, tensorRank, globalAddress, globalDim, globalStrides,
+        boxDim, elementStrides, interleave, swizzle, l2Promotion, oobFill);
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+      lupine_tensor_map_cache_insert(std::move(key), generation, *tensorMap);
+    return return_value;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t tensorMap_present = tensorMap != nullptr;
+  uint8_t globalDim_null = globalDim == nullptr ? 1 : 0;
+  uint8_t globalStrides_null = globalStrides == nullptr ? 1 : 0;
+  uint8_t boxDim_null = boxDim == nullptr ? 1 : 0;
+  uint8_t elementStrides_null = elementStrides == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTensorMapEncodeTiled,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &tensorMap_present, sizeof(uint8_t)) < 0 ||
+      (tensorMap_present &&
+       rpc_write(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
+      rpc_write(conn, &tensorDataType, sizeof(CUtensorMapDataType)) < 0 ||
+      rpc_write(conn, &tensorRank, sizeof(cuuint32_t)) < 0 ||
+      rpc_write(conn, &globalAddress, sizeof(void *)) < 0 ||
+      rpc_write(conn, &globalDim_null, sizeof(uint8_t)) < 0 ||
+      (!globalDim_null && tensorRank * sizeof(const cuuint64_t) != 0 &&
+       rpc_write(conn, globalDim, tensorRank * sizeof(const cuuint64_t)) < 0) ||
+      rpc_write(conn, &globalStrides_null, sizeof(uint8_t)) < 0 ||
+      (!globalStrides_null &&
+       (tensorRank <= 1 ? 0 : (tensorRank - 1) * sizeof(const cuuint64_t)) !=
+           0 &&
+       rpc_write(conn, globalStrides,
+                 (tensorRank <= 1
+                      ? 0
+                      : (tensorRank - 1) * sizeof(const cuuint64_t))) < 0) ||
+      rpc_write(conn, &boxDim_null, sizeof(uint8_t)) < 0 ||
+      (!boxDim_null && tensorRank * sizeof(const cuuint32_t) != 0 &&
+       rpc_write(conn, boxDim, tensorRank * sizeof(const cuuint32_t)) < 0) ||
+      rpc_write(conn, &elementStrides_null, sizeof(uint8_t)) < 0 ||
+      (!elementStrides_null && tensorRank * sizeof(const cuuint32_t) != 0 &&
+       rpc_write(conn, elementStrides, tensorRank * sizeof(const cuuint32_t)) <
+           0) ||
+      rpc_write(conn, &interleave, sizeof(CUtensorMapInterleave)) < 0 ||
+      rpc_write(conn, &swizzle, sizeof(CUtensorMapSwizzle)) < 0 ||
+      rpc_write(conn, &l2Promotion, sizeof(CUtensorMapL2promotion)) < 0 ||
+      rpc_write(conn, &oobFill, sizeof(CUtensorMapFloatOOBfill)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (tensorMap_present &&
+       rpc_read(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    lupine_tensor_map_cache_insert(std::move(key), generation, *tensorMap);
+  return return_value;
+}
+
+#endif
+
+#if CUDA_VERSION >= 12000
+CUresult cuTensorMapEncodeIm2col(
+    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
+    const cuuint64_t *globalStrides, const int *pixelBoxLowerCorner,
+    const int *pixelBoxUpperCorner, cuuint32_t channelsPerPixel,
+    cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
+    CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
+    CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill) {
+  lupine_route route =
+      lupine_route_for_deviceptr(reinterpret_cast<CUdeviceptr>(globalAddress));
+  if (tensorMap == nullptr || tensorRank < 3 || tensorRank > 5 ||
+      globalAddress == nullptr || globalDim == nullptr ||
+      globalStrides == nullptr || pixelBoxLowerCorner == nullptr ||
+      pixelBoxUpperCorner == nullptr || elementStrides == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuTensorMapEncodeIm2col"), tensorMap,
+        tensorDataType, tensorRank, globalAddress, globalDim, globalStrides,
+        pixelBoxLowerCorner, pixelBoxUpperCorner, channelsPerPixel,
+        pixelsPerColumn, elementStrides, interleave, swizzle, l2Promotion,
+        oobFill);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t tensorMap_present = tensorMap != nullptr;
+  uint8_t globalDim_null = globalDim == nullptr ? 1 : 0;
+  uint8_t globalStrides_null = globalStrides == nullptr ? 1 : 0;
+  uint8_t pixelBoxLowerCorner_null = pixelBoxLowerCorner == nullptr ? 1 : 0;
+  uint8_t pixelBoxUpperCorner_null = pixelBoxUpperCorner == nullptr ? 1 : 0;
+  uint8_t elementStrides_null = elementStrides == nullptr ? 1 : 0;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTensorMapEncodeIm2col,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &tensorMap_present, sizeof(uint8_t)) < 0 ||
+      (tensorMap_present &&
+       rpc_write(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
+      rpc_write(conn, &tensorDataType, sizeof(CUtensorMapDataType)) < 0 ||
+      rpc_write(conn, &tensorRank, sizeof(cuuint32_t)) < 0 ||
+      rpc_write(conn, &globalAddress, sizeof(void *)) < 0 ||
+      rpc_write(conn, &globalDim_null, sizeof(uint8_t)) < 0 ||
+      (!globalDim_null && tensorRank * sizeof(const cuuint64_t) != 0 &&
+       rpc_write(conn, globalDim, tensorRank * sizeof(const cuuint64_t)) < 0) ||
+      rpc_write(conn, &globalStrides_null, sizeof(uint8_t)) < 0 ||
+      (!globalStrides_null &&
+       (tensorRank <= 1 ? 0 : (tensorRank - 1) * sizeof(const cuuint64_t)) !=
+           0 &&
+       rpc_write(conn, globalStrides,
+                 (tensorRank <= 1
+                      ? 0
+                      : (tensorRank - 1) * sizeof(const cuuint64_t))) < 0) ||
+      rpc_write(conn, &pixelBoxLowerCorner_null, sizeof(uint8_t)) < 0 ||
+      (!pixelBoxLowerCorner_null &&
+       (tensorRank <= 2 ? 0 : (tensorRank - 2) * sizeof(const int)) != 0 &&
+       rpc_write(conn, pixelBoxLowerCorner,
+                 (tensorRank <= 2 ? 0 : (tensorRank - 2) * sizeof(const int))) <
+           0) ||
+      rpc_write(conn, &pixelBoxUpperCorner_null, sizeof(uint8_t)) < 0 ||
+      (!pixelBoxUpperCorner_null &&
+       (tensorRank <= 2 ? 0 : (tensorRank - 2) * sizeof(const int)) != 0 &&
+       rpc_write(conn, pixelBoxUpperCorner,
+                 (tensorRank <= 2 ? 0 : (tensorRank - 2) * sizeof(const int))) <
+           0) ||
+      rpc_write(conn, &channelsPerPixel, sizeof(cuuint32_t)) < 0 ||
+      rpc_write(conn, &pixelsPerColumn, sizeof(cuuint32_t)) < 0 ||
+      rpc_write(conn, &elementStrides_null, sizeof(uint8_t)) < 0 ||
+      (!elementStrides_null && tensorRank * sizeof(const cuuint32_t) != 0 &&
+       rpc_write(conn, elementStrides, tensorRank * sizeof(const cuuint32_t)) <
+           0) ||
+      rpc_write(conn, &interleave, sizeof(CUtensorMapInterleave)) < 0 ||
+      rpc_write(conn, &swizzle, sizeof(CUtensorMapSwizzle)) < 0 ||
+      rpc_write(conn, &l2Promotion, sizeof(CUtensorMapL2promotion)) < 0 ||
+      rpc_write(conn, &oobFill, sizeof(CUtensorMapFloatOOBfill)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (tensorMap_present &&
+       rpc_read(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+#endif
 
 #if CUDA_VERSION >= 12000
 CUresult cuTensorMapReplaceAddress(CUtensorMap *tensorMap,
@@ -6527,12 +8921,17 @@ CUresult cuTensorMapReplaceAddress(CUtensorMap *tensorMap,
         LUPINE_REAL_CUDA_SYMBOL("cuTensorMapReplaceAddress"), tensorMap,
         globalAddress);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t tensorMap_present = tensorMap != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuTensorMapReplaceAddress) < 0 ||
-      rpc_write(conn, tensorMap, sizeof(CUtensorMap)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuTensorMapReplaceAddress,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &tensorMap_present, sizeof(uint8_t)) < 0 ||
+      (tensorMap_present &&
+       rpc_write(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
       rpc_write(conn, &globalAddress, sizeof(void *)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, tensorMap, sizeof(CUtensorMap)) < 0 ||
+      (tensorMap_present &&
+       rpc_read(conn, tensorMap, sizeof(CUtensorMap)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6540,6 +8939,127 @@ CUresult cuTensorMapReplaceAddress(CUtensorMap *tensorMap,
 }
 
 #endif
+
+CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev,
+                               CUdevice peerDev) {
+  lupine_route route = lupine_route_for_default();
+  if (canAccessPeer == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  lupine_route peer_route = lupine_route_for_device(&peerDev);
+  route = lupine_route_for_device(&dev);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
+      peer_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (!lupine_routes_share_server(route, peer_route)) {
+    *canAccessPeer = 0;
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceCanAccessPeer"), canAccessPeer, dev,
+        peerDev);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t canAccessPeer_present = canAccessPeer != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceCanAccessPeer,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &canAccessPeer_present, sizeof(uint8_t)) < 0 ||
+      (canAccessPeer_present &&
+       rpc_write(conn, canAccessPeer, sizeof(int)) < 0) ||
+      rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &peerDev, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (canAccessPeer_present &&
+       rpc_read(conn, canAccessPeer, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuCtxEnablePeerAccess(CUcontext peerContext, unsigned int Flags) {
+  lupine_route route = lupine_route_for_current_context();
+  if (lupine_route_identity(route) !=
+      lupine_route_identity(lupine_route_for_context(peerContext)))
+    return CUDA_ERROR_PEER_ACCESS_UNSUPPORTED;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuCtxEnablePeerAccess"), peerContext, Flags);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request(conn, RPC_cuCtxEnablePeerAccess) < 0 ||
+      rpc_write(conn, &peerContext, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &Flags, sizeof(unsigned int)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
+  lupine_route route = lupine_route_for_current_context();
+  if (lupine_route_identity(route) !=
+      lupine_route_identity(lupine_route_for_context(peerContext)))
+    return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuCtxDisablePeerAccess"), peerContext);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request(conn, RPC_cuCtxDisablePeerAccess) < 0 ||
+      rpc_write(conn, &peerContext, sizeof(CUcontext)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
+
+CUresult cuDeviceGetP2PAttribute(int *value, CUdevice_P2PAttribute attrib,
+                                 CUdevice srcDevice, CUdevice dstDevice) {
+  lupine_route route = lupine_route_for_default();
+  if (value == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (srcDevice == dstDevice)
+    return CUDA_ERROR_INVALID_DEVICE;
+  lupine_route dst_route = lupine_route_for_device(&dstDevice);
+  route = lupine_route_for_device(&srcDevice);
+  if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE ||
+      dst_route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+    return CUDA_ERROR_INVALID_DEVICE;
+  if (route.kind == LUPINE_ROUTE_INVALID ||
+      dst_route.kind == LUPINE_ROUTE_INVALID)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (!lupine_routes_share_server(route, dst_route)) {
+    *value = 0;
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetP2PAttribute"), value, attrib,
+        srcDevice, dstDevice);
+  conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t value_present = value != nullptr;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetP2PAttribute,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &value_present, sizeof(uint8_t)) < 0 ||
+      (value_present && rpc_write(conn, value, sizeof(int)) < 0) ||
+      rpc_write(conn, &attrib, sizeof(CUdevice_P2PAttribute)) < 0 ||
+      rpc_write(conn, &srcDevice, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &dstDevice, sizeof(CUdevice)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      (value_present && rpc_read(conn, value, sizeof(int)) < 0) ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return return_value;
+}
 
 CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource) {
   lupine_route route = lupine_route_for_default();
@@ -6569,15 +9089,17 @@ CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsSubResourceGetMappedArray"), pArray,
         resource, arrayIndex, mipLevel);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pArray_present = pArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsSubResourceGetMappedArray) <
-          0 ||
-      rpc_write(conn, pArray, sizeof(CUarray)) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphicsSubResourceGetMappedArray,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pArray_present, sizeof(uint8_t)) < 0 ||
+      (pArray_present && rpc_write(conn, pArray, sizeof(CUarray)) < 0) ||
       rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
       rpc_write(conn, &arrayIndex, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &mipLevel, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pArray, sizeof(CUarray)) < 0 ||
+      (pArray_present && rpc_read(conn, pArray, sizeof(CUarray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6594,13 +9116,18 @@ cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedMipmappedArray"),
         pMipmappedArray, resource);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pMipmappedArray_present = pMipmappedArray != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(
-          conn, RPC_cuGraphicsResourceGetMappedMipmappedArray) < 0 ||
-      rpc_write(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuGraphicsResourceGetMappedMipmappedArray,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pMipmappedArray_present, sizeof(uint8_t)) < 0 ||
+      (pMipmappedArray_present &&
+       rpc_write(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
       rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0 ||
+      (pMipmappedArray_present &&
+       rpc_read(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6617,15 +9144,20 @@ CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedPointer_v2"),
         pDevPtr, pSize, resource);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pDevPtr_present = pDevPtr != nullptr;
+  uint8_t pSize_present = pSize != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsResourceGetMappedPointer_v2) <
-          0 ||
-      rpc_write(conn, pDevPtr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, pSize, sizeof(size_t)) < 0 ||
+      rpc_write_start_request_on(conn,
+                                 RPC_cuGraphicsResourceGetMappedPointer_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &pDevPtr_present, sizeof(uint8_t)) < 0 ||
+      (pDevPtr_present && rpc_write(conn, pDevPtr, sizeof(CUdeviceptr)) < 0) ||
+      rpc_write(conn, &pSize_present, sizeof(uint8_t)) < 0 ||
+      (pSize_present && rpc_write(conn, pSize, sizeof(size_t)) < 0) ||
       rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pDevPtr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_read(conn, pSize, sizeof(size_t)) < 0 ||
+      (pDevPtr_present && rpc_read(conn, pDevPtr, sizeof(CUdeviceptr)) < 0) ||
+      (pSize_present && rpc_read(conn, pSize, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6642,13 +9174,13 @@ CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
         flags);
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsResourceSetMapFlags_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphicsResourceSetMapFlags_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -6663,12 +9195,14 @@ CUresult cuGraphicsMapResources(unsigned int count,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsMapResources"), count, resources,
         hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(CUgraphicsResource) != 0 && resources == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t resources_null = resources == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsMapResources) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuGraphicsMapResources, hStream) <
+          0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0 ||
+      rpc_write(conn, &resources_null, sizeof(uint8_t)) < 0 ||
+      (!resources_null && count * sizeof(CUgraphicsResource) != 0 &&
+       rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0) ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -6688,12 +9222,14 @@ CUresult cuGraphicsUnmapResources(unsigned int count,
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsUnmapResources"), count, resources,
         hStream);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (count * sizeof(CUgraphicsResource) != 0 && resources == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t resources_null = resources == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsUnmapResources) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuGraphicsUnmapResources, hStream) <
+          0 ||
       rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0 ||
+      rpc_write(conn, &resources_null, sizeof(uint8_t)) < 0 ||
+      (!resources_null && count * sizeof(CUgraphicsResource) != 0 &&
+       rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0) ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -6712,13 +9248,19 @@ CUresult cuCoredumpGetAttributeGlobal(CUcoredumpSettings attrib, void *value,
         LUPINE_REAL_CUDA_SYMBOL("cuCoredumpGetAttributeGlobal"), attrib, value,
         size);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t size_present = size != nullptr;
+  uint8_t value_null = value == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCoredumpGetAttributeGlobal) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCoredumpGetAttributeGlobal,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &attrib, sizeof(CUcoredumpSettings)) < 0 ||
-      rpc_write(conn, size, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &size_present, sizeof(uint8_t)) < 0 ||
+      (size_present && rpc_write(conn, size, sizeof(size_t)) < 0) ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, size, sizeof(size_t)) < 0 ||
-      (*size != 0 && rpc_read(conn, value, *size) < 0) ||
+      (size_present && rpc_read(conn, size, sizeof(size_t)) < 0) ||
+      (!value_null && (size != nullptr ? *size : 0) != 0 &&
+       rpc_read(conn, value, (size != nullptr ? *size : 0)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6737,14 +9279,19 @@ CUresult cuCoredumpSetAttributeGlobal(CUcoredumpSettings attrib, void *value,
         LUPINE_REAL_CUDA_SYMBOL("cuCoredumpSetAttributeGlobal"), attrib, value,
         size);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (*size != 0 && value == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t size_present = size != nullptr;
+  uint8_t value_null = value == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCoredumpSetAttributeGlobal) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCoredumpSetAttributeGlobal,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &attrib, sizeof(CUcoredumpSettings)) < 0 ||
-      rpc_write(conn, size, sizeof(size_t)) < 0 ||
-      rpc_write(conn, value, *size) < 0 || rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, size, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &size_present, sizeof(uint8_t)) < 0 ||
+      (size_present && rpc_write(conn, size, sizeof(size_t)) < 0) ||
+      rpc_write(conn, &value_null, sizeof(uint8_t)) < 0 ||
+      (!value_null && (size != nullptr ? *size : 0) != 0 &&
+       rpc_write(conn, value, (size != nullptr ? *size : 0)) < 0) ||
+      rpc_wait_for_response(conn) < 0 ||
+      (size_present && rpc_read(conn, size, sizeof(size_t)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6764,13 +9311,17 @@ CUresult cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGreenCtxCreate"),
                                     phCtx, desc, dev, flags);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phCtx_present = phCtx != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGreenCtxCreate) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGreenCtxCreate, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &phCtx_present, sizeof(uint8_t)) < 0 ||
+      (phCtx_present && rpc_write(conn, phCtx, sizeof(CUgreenCtx)) < 0) ||
       rpc_write(conn, &desc, sizeof(CUdevResourceDesc)) < 0 ||
       rpc_write(conn, &dev, sizeof(CUdevice)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phCtx, sizeof(CUgreenCtx)) < 0 ||
+      (phCtx_present && rpc_read(conn, phCtx, sizeof(CUgreenCtx)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6820,11 +9371,15 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t pContext_present = pContext != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxFromGreenCtx) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxFromGreenCtx, RPC_SCOPE_NONE) <
+          0 ||
+      rpc_write(conn, &pContext_present, sizeof(uint8_t)) < 0 ||
+      (pContext_present && rpc_write(conn, pContext, sizeof(CUcontext)) < 0) ||
       rpc_write(conn, &hCtx, sizeof(CUgreenCtx)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, pContext, sizeof(CUcontext)) < 0 ||
+      (pContext_present && rpc_read(conn, pContext, sizeof(CUcontext)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6850,12 +9405,18 @@ CUresult cuDeviceGetDevResource(CUdevice device, CUdevResource *resource,
         LUPINE_REAL_CUDA_SYMBOL("cuDeviceGetDevResource"), device, resource,
         type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t resource_present = resource != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDeviceGetDevResource) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDeviceGetDevResource,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &device, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &resource_present, sizeof(uint8_t)) < 0 ||
+      (resource_present &&
+       rpc_write(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &type, sizeof(CUdevResourceType)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, resource, sizeof(CUdevResource)) < 0 ||
+      (resource_present &&
+       rpc_read(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6873,12 +9434,18 @@ CUresult cuCtxGetDevResource(CUcontext hCtx, CUdevResource *resource,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxGetDevResource"), hCtx, resource, type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t resource_present = resource != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuCtxGetDevResource) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuCtxGetDevResource,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUcontext)) < 0 ||
+      rpc_write(conn, &resource_present, sizeof(uint8_t)) < 0 ||
+      (resource_present &&
+       rpc_write(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &type, sizeof(CUdevResourceType)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, resource, sizeof(CUdevResource)) < 0 ||
+      (resource_present &&
+       rpc_read(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6897,12 +9464,18 @@ CUresult cuGreenCtxGetDevResource(CUgreenCtx hCtx, CUdevResource *resource,
         LUPINE_REAL_CUDA_SYMBOL("cuGreenCtxGetDevResource"), hCtx, resource,
         type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t resource_present = resource != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGreenCtxGetDevResource) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGreenCtxGetDevResource,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUgreenCtx)) < 0 ||
+      rpc_write(conn, &resource_present, sizeof(uint8_t)) < 0 ||
+      (resource_present &&
+       rpc_write(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &type, sizeof(CUdevResourceType)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, resource, sizeof(CUdevResource)) < 0 ||
+      (resource_present &&
+       rpc_read(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -6922,26 +9495,36 @@ CUresult cuDevSmResourceSplitByCount(
         LUPINE_REAL_CUDA_SYMBOL("cuDevSmResourceSplitByCount"), result,
         nbGroups, input, remainder, flags, minCount);
   conn_t *conn = lupine_route_remote_conn(route);
-  unsigned int nbGroups_requested = (result != nullptr) ? *nbGroups : 0;
+  uint8_t nbGroups_present = nbGroups != nullptr;
+  unsigned int nbGroups_requested =
+      (nbGroups_present && result != nullptr) ? *nbGroups : 0;
   uint8_t result_null = result == nullptr ? 1 : 0;
+  uint8_t input_present = input != nullptr;
   uint8_t remainder_present = remainder != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDevSmResourceSplitByCount) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDevSmResourceSplitByCount,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &nbGroups_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &nbGroups_requested, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &result_null, sizeof(uint8_t)) < 0 ||
-      rpc_write(conn, input, sizeof(const CUdevResource)) < 0 ||
+      rpc_write(conn, &input_present, sizeof(uint8_t)) < 0 ||
+      (input_present &&
+       rpc_write(conn, input, sizeof(const CUdevResource)) < 0) ||
       rpc_write(conn, &remainder_present, sizeof(uint8_t)) < 0 ||
       (remainder_present &&
        rpc_write(conn, remainder, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &minCount, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, nbGroups, sizeof(unsigned int)) < 0 ||
-      (result != nullptr && nbGroups_requested != 0 && *nbGroups != 0 &&
-       rpc_read(
-           conn, result,
-           (*nbGroups < nbGroups_requested ? *nbGroups : nbGroups_requested) *
-               sizeof(CUdevResource)) < 0) ||
+      (nbGroups_present &&
+       rpc_read(conn, nbGroups, sizeof(unsigned int)) < 0) ||
+      (result != nullptr && nbGroups_requested != 0 && nbGroups_present &&
+       *nbGroups != 0 &&
+       rpc_read(conn, result,
+                ((nbGroups_present ? *nbGroups : 0) < nbGroups_requested
+                     ? (nbGroups_present ? *nbGroups : 0)
+                     : nbGroups_requested) *
+                    sizeof(CUdevResource)) < 0) ||
       (remainder_present &&
        rpc_read(conn, remainder, sizeof(CUdevResource)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -6965,27 +9548,33 @@ CUresult cuDevSmResourceSplit(CUdevResource *result, unsigned int nbGroups,
         input, remainder, flags, groupParams);
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t result_null = result == nullptr ? 1 : 0;
+  uint8_t input_present = input != nullptr;
   uint8_t remainder_present = remainder != nullptr;
-  if (nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS) != 0 &&
-      groupParams == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t groupParams_null = groupParams == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDevSmResourceSplit) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDevSmResourceSplit,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &nbGroups, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &result_null, sizeof(uint8_t)) < 0 ||
-      rpc_write(conn, input, sizeof(const CUdevResource)) < 0 ||
+      rpc_write(conn, &input_present, sizeof(uint8_t)) < 0 ||
+      (input_present &&
+       rpc_write(conn, input, sizeof(const CUdevResource)) < 0) ||
       rpc_write(conn, &remainder_present, sizeof(uint8_t)) < 0 ||
       (remainder_present &&
        rpc_write(conn, remainder, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, groupParams,
-                nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS)) < 0 ||
+      rpc_write(conn, &groupParams_null, sizeof(uint8_t)) < 0 ||
+      (!groupParams_null &&
+       nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS) != 0 &&
+       rpc_write(conn, groupParams,
+                 nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
       (result != nullptr && nbGroups != 0 &&
        rpc_read(conn, result, nbGroups * sizeof(CUdevResource)) < 0) ||
       (remainder_present &&
        rpc_read(conn, remainder, sizeof(CUdevResource)) < 0) ||
-      (nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS) != 0 &&
+      (!groupParams_null &&
+       nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS) != 0 &&
        rpc_read(conn, groupParams,
                 nbGroups * sizeof(CU_DEV_SM_RESOURCE_GROUP_PARAMS)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -7007,14 +9596,21 @@ CUresult cuDevResourceGenerateDesc(CUdevResourceDesc *phDesc,
         LUPINE_REAL_CUDA_SYMBOL("cuDevResourceGenerateDesc"), phDesc, resources,
         nbResources);
   conn_t *conn = lupine_route_remote_conn(route);
-  if (nbResources * sizeof(CUdevResource) != 0 && resources == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
+  uint8_t resources_null = resources == nullptr ? 1 : 0;
+  uint8_t phDesc_present = phDesc != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuDevResourceGenerateDesc) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuDevResourceGenerateDesc,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &nbResources, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, resources, nbResources * sizeof(CUdevResource)) < 0 ||
+      rpc_write(conn, &resources_null, sizeof(uint8_t)) < 0 ||
+      (!resources_null && nbResources * sizeof(CUdevResource) != 0 &&
+       rpc_write(conn, resources, nbResources * sizeof(CUdevResource)) < 0) ||
+      rpc_write(conn, &phDesc_present, sizeof(uint8_t)) < 0 ||
+      (phDesc_present &&
+       rpc_write(conn, phDesc, sizeof(CUdevResourceDesc)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phDesc, sizeof(CUdevResourceDesc)) < 0 ||
+      (phDesc_present &&
+       rpc_read(conn, phDesc, sizeof(CUdevResourceDesc)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7027,18 +9623,25 @@ CUresult cuDevResourceGenerateDesc(CUdevResourceDesc *phDesc,
 CUresult cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent) {
   lupine_route route = lupine_route_for_current_context();
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGreenCtxRecordEvent"), hCtx, hEvent);
+    // Re-recording re-arms the event, so its cached completion is stale.
+    // Invalidate after enqueue so an overlapping query cannot retain old state.
+    lupine_event_invalidate_completion(&lupine_events, hEvent);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuGreenCtxRecordEvent) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUgreenCtx)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  // Re-recording re-arms the event, so its cached completion is stale.
+  // Invalidate after enqueue so an overlapping query cannot retain old state.
+  lupine_event_invalidate_completion(&lupine_events, hEvent);
   return return_value;
 }
 
@@ -7054,12 +9657,11 @@ CUresult cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuGreenCtxWaitEvent) < 0 ||
+      rpc_request_on(conn, reinterpret_cast<uintptr_t>(hEvent)) < 0 ||
       rpc_write(conn, &hCtx, sizeof(CUgreenCtx)) < 0 ||
-      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
+      rpc_write(conn, &hEvent, sizeof(CUevent)) < 0 || rpc_write_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
   return return_value;
 }
 
@@ -7074,11 +9676,14 @@ CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetGreenCtx"), hStream, phCtx);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phCtx_present = phCtx != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetGreenCtx) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetGreenCtx, hStream) < 0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &phCtx_present, sizeof(uint8_t)) < 0 ||
+      (phCtx_present && rpc_write(conn, phCtx, sizeof(CUgreenCtx)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phCtx, sizeof(CUgreenCtx)) < 0 ||
+      (phCtx_present && rpc_read(conn, phCtx, sizeof(CUgreenCtx)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7102,13 +9707,17 @@ CUresult cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t phStream_present = phStream != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGreenCtxStreamCreate) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGreenCtxStreamCreate,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &phStream_present, sizeof(uint8_t)) < 0 ||
+      (phStream_present && rpc_write(conn, phStream, sizeof(CUstream)) < 0) ||
       rpc_write(conn, &greenCtx, sizeof(CUgreenCtx)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_write(conn, &priority, sizeof(int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, phStream, sizeof(CUstream)) < 0 ||
+      (phStream_present && rpc_read(conn, phStream, sizeof(CUstream)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7128,11 +9737,17 @@ CUresult cuGreenCtxGetId(CUgreenCtx greenCtx, unsigned long long *greenCtxId) {
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuGreenCtxGetId"),
                                     greenCtx, greenCtxId);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t greenCtxId_present = greenCtxId != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGreenCtxGetId) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGreenCtxGetId, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &greenCtx, sizeof(CUgreenCtx)) < 0 ||
+      rpc_write(conn, &greenCtxId_present, sizeof(uint8_t)) < 0 ||
+      (greenCtxId_present &&
+       rpc_write(conn, greenCtxId, sizeof(unsigned long long)) < 0) ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, greenCtxId, sizeof(unsigned long long)) < 0 ||
+      (greenCtxId_present &&
+       rpc_read(conn, greenCtxId, sizeof(unsigned long long)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7152,12 +9767,18 @@ CUresult cuStreamGetDevResource(CUstream hStream, CUdevResource *resource,
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetDevResource"), hStream, resource,
         type);
   conn_t *conn = lupine_route_remote_conn(route);
+  uint8_t resource_present = resource != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuStreamGetDevResource) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamGetDevResource, hStream) <
+          0 ||
       rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write(conn, &resource_present, sizeof(uint8_t)) < 0 ||
+      (resource_present &&
+       rpc_write(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_write(conn, &type, sizeof(CUdevResourceType)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, resource, sizeof(CUdevResource)) < 0 ||
+      (resource_present &&
+       rpc_read(conn, resource, sizeof(CUdevResource)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -7176,7 +9797,7 @@ CUresult cuLogsCurrent(CUlogIterator *iterator_out, unsigned int flags) {
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t iterator_out_present = iterator_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLogsCurrent) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLogsCurrent, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &iterator_out_present, sizeof(uint8_t)) < 0 ||
       (iterator_out_present &&
        rpc_write(conn, iterator_out, sizeof(CUlogIterator)) < 0) ||
@@ -7196,22 +9817,25 @@ CUresult cuLogsCurrent(CUlogIterator *iterator_out, unsigned int flags) {
 CUresult cuLogsDumpToFile(CUlogIterator *iterator, const char *pathToFile,
                           unsigned int flags) {
   lupine_route route = lupine_route_for_default();
-  if (pathToFile == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuLogsDumpToFile"),
                                     iterator, pathToFile, flags);
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t iterator_present = iterator != nullptr;
-  std::size_t pathToFile_len = std::strlen(pathToFile) + 1;
+  std::size_t pathToFile_len =
+      pathToFile == nullptr
+          ? 0
+          : static_cast<std::size_t>(std::strlen(pathToFile) + 1);
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLogsDumpToFile) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLogsDumpToFile, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &iterator_present, sizeof(uint8_t)) < 0 ||
       (iterator_present &&
        rpc_write(conn, iterator, sizeof(CUlogIterator)) < 0) ||
       rpc_write(conn, &pathToFile_len, sizeof(std::size_t)) < 0 ||
-      rpc_write(conn, pathToFile, pathToFile_len) < 0 ||
+      (pathToFile_len != 0 &&
+       rpc_write(conn, pathToFile, pathToFile_len) < 0) ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       (iterator_present &&
@@ -7228,49 +9852,112 @@ CUresult cuLogsDumpToFile(CUlogIterator *iterator, const char *pathToFile,
 CUresult cuLogsDumpToMemory(CUlogIterator *iterator, char *buffer, size_t *size,
                             unsigned int flags) {
   lupine_route route = lupine_route_for_default();
-  if (size == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  size_t buffer_capacity = *size;
+  size_t buffer_capacity = size != nullptr ? *size : 0;
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
         lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuLogsDumpToMemory"),
                                  iterator, buffer, size, flags);
-    if (return_value == CUDA_SUCCESS && buffer != nullptr &&
+    if (return_value == CUDA_SUCCESS && buffer != nullptr && size != nullptr &&
         buffer_capacity > *size)
       buffer[*size] = '\0';
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t iterator_present = iterator != nullptr;
-  size_t size_requested = (buffer != nullptr) ? *size : 0;
+  uint8_t size_present = size != nullptr;
+  size_t size_requested = (size_present && buffer != nullptr) ? *size : 0;
   uint8_t buffer_null = buffer == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuLogsDumpToMemory) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuLogsDumpToMemory, RPC_SCOPE_NONE) <
+          0 ||
       rpc_write(conn, &iterator_present, sizeof(uint8_t)) < 0 ||
       (iterator_present &&
        rpc_write(conn, iterator, sizeof(CUlogIterator)) < 0) ||
+      rpc_write(conn, &size_present, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &size_requested, sizeof(size_t)) < 0 ||
       rpc_write(conn, &buffer_null, sizeof(uint8_t)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
       (iterator_present &&
        rpc_read(conn, iterator, sizeof(CUlogIterator)) < 0) ||
-      rpc_read(conn, size, sizeof(size_t)) < 0 ||
-      (buffer != nullptr && size_requested != 0 && *size != 0 &&
+      (size_present && rpc_read(conn, size, sizeof(size_t)) < 0) ||
+      (buffer != nullptr && size_requested != 0 && size_present && *size != 0 &&
        rpc_read(conn, buffer,
-                (*size < size_requested ? *size : size_requested) *
+                ((size_present ? *size : 0) < size_requested
+                     ? (size_present ? *size : 0)
+                     : size_requested) *
                     sizeof(char)) < 0) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS && buffer != nullptr &&
+  if (return_value == CUDA_SUCCESS && buffer != nullptr && size != nullptr &&
       buffer_capacity > *size)
     buffer[*size] = '\0';
   return return_value;
 }
 
 #endif
+
+CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
+                            CUdevice dstDevice, CUstream hStream) {
+  lupine_route route = lupine_route_for_deviceptr(devPtr);
+  if (dstDevice != CU_DEVICE_CPU) {
+    route = lupine_route_for_device(&dstDevice);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+  } else if (hStream != nullptr) {
+    route = lupine_route_for_stream(hStream);
+  }
+  if (hStream != nullptr &&
+      !lupine_routes_share_server(route, lupine_route_for_stream(hStream)))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return CUDA_SUCCESS;
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemPrefetchAsync"), devPtr, count, dstDevice,
+        hStream);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemPrefetchAsync, hStream) < 0 ||
+      rpc_write(conn, &devPtr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write(conn, &count, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &dstDevice, sizeof(CUdevice)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
+      rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
+
+CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count, CUmem_advise advice,
+                     CUdevice device) {
+  lupine_route route = lupine_route_for_deviceptr(devPtr);
+  CUdevice virtual_device = device;
+  if (device != CU_DEVICE_CPU) {
+    route = lupine_route_for_device(&device);
+    if (route.kind == LUPINE_ROUTE_UNKNOWN_DEVICE)
+      return CUDA_ERROR_INVALID_DEVICE;
+  }
+  if (!lupine_route_is_local(route) && lupine_is_managed_host_alias(devPtr))
+    return lupine_managed_mem_advise(devPtr, count, advice, virtual_device);
+  CUresult return_value;
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemAdvise"),
+                                    devPtr, count, advice, device);
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuMemAdvise, RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &devPtr, sizeof(CUdeviceptr)) < 0 ||
+      rpc_write(conn, &count, sizeof(size_t)) < 0 ||
+      rpc_write(conn, &advice, sizeof(CUmem_advise)) < 0 ||
+      rpc_write(conn, &device, sizeof(CUdevice)) < 0 || rpc_write_end(conn) < 0)
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  return_value = CUDA_SUCCESS;
+  return return_value;
+}
 
 CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
                                CUgraphNode *phErrorNode, char *logBuffer,
@@ -7287,10 +9974,13 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
+  if (phGraphExec == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
   uint8_t phErrorNode_present = phErrorNode != nullptr;
   uint8_t logBuffer_null = logBuffer == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphInstantiate_v2) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphInstantiate_v2,
+                                 RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &phErrorNode_present, sizeof(uint8_t)) < 0 ||
       (phErrorNode_present &&
@@ -7305,7 +9995,14 @@ CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
         uint8_t logBuffer_has_data = 0;
         if (rpc_read(conn, &logBuffer_has_data, sizeof(uint8_t)) < 0)
           return true;
-        return logBuffer_has_data != 0 && bufferSize != 0 &&
+        if (logBuffer_has_data == 0)
+          return false;
+        if (logBuffer_has_data != 1 || logBuffer == nullptr ||
+            bufferSize > size_t(-1) / sizeof(char)) {
+          rpc_close_transport_socket(conn);
+          return true;
+        }
+        return bufferSize != 0 &&
                rpc_read(conn, logBuffer, bufferSize * sizeof(char)) < 0;
       }()) ||
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
@@ -7330,7 +10027,8 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
   uint8_t hErrorNode_out_present = hErrorNode_out != nullptr;
   uint8_t updateResult_out_present = updateResult_out != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphExecUpdate) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuGraphExecUpdate,
+                                 reinterpret_cast<uintptr_t>(hGraphExec)) < 0 ||
       rpc_write(conn, &hGraphExec, sizeof(CUgraphExec)) < 0 ||
       rpc_write(conn, &hGraph, sizeof(CUgraph)) < 0 ||
       rpc_write(conn, &hErrorNode_out_present, sizeof(uint8_t)) < 0 ||
@@ -7351,10 +10049,60 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
   return return_value;
 }
 
+#ifdef cuDeviceTotalMem
+#undef cuDeviceTotalMem
+#endif
+extern "C" CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
+  return cuDeviceTotalMem_v2(bytes, dev);
+}
+
+#ifdef cuDeviceGetUuid
+#undef cuDeviceGetUuid
+#endif
+extern "C" CUresult cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+  return cuDeviceGetUuid_v2(uuid, dev);
+}
+
+#ifdef cuDevicePrimaryCtxRelease
+#undef cuDevicePrimaryCtxRelease
+#endif
+extern "C" CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+  return cuDevicePrimaryCtxRelease_v2(dev);
+}
+
+#ifdef cuDevicePrimaryCtxSetFlags
+#undef cuDevicePrimaryCtxSetFlags
+#endif
+extern "C" CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev,
+                                               unsigned int flags) {
+  return cuDevicePrimaryCtxSetFlags_v2(dev, flags);
+}
+
+#ifdef cuDevicePrimaryCtxReset
+#undef cuDevicePrimaryCtxReset
+#endif
+extern "C" CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
+  return cuDevicePrimaryCtxReset_v2(dev);
+}
+
 #ifdef cuCtxDestroy
 #undef cuCtxDestroy
 #endif
 extern "C" CUresult cuCtxDestroy(CUcontext ctx) { return cuCtxDestroy_v2(ctx); }
+
+#ifdef cuCtxPopCurrent
+#undef cuCtxPopCurrent
+#endif
+extern "C" CUresult cuCtxPopCurrent(CUcontext *pctx) {
+  return cuCtxPopCurrent_v2(pctx);
+}
+
+#ifdef cuCtxPushCurrent
+#undef cuCtxPushCurrent
+#endif
+extern "C" CUresult cuCtxPushCurrent(CUcontext ctx) {
+  return cuCtxPushCurrent_v2(ctx);
+}
 
 #ifdef cuModuleGetGlobal
 #undef cuModuleGetGlobal
@@ -7379,6 +10127,39 @@ extern "C" CUresult cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch,
                                     unsigned int ElementSizeBytes) {
   return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
                             ElementSizeBytes);
+}
+
+#ifdef cuMemcpyHtoD
+#undef cuMemcpyHtoD
+#endif
+extern "C" CUresult cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost,
+                                 size_t ByteCount) {
+  return cuMemcpyHtoD_v2(dstDevice, srcHost, ByteCount);
+}
+
+#ifdef cuMemcpyHtoDAsync
+#undef cuMemcpyHtoDAsync
+#endif
+extern "C" CUresult cuMemcpyHtoDAsync(CUdeviceptr dstDevice,
+                                      const void *srcHost, size_t ByteCount,
+                                      CUstream hStream) {
+  return cuMemcpyHtoDAsync_v2(dstDevice, srcHost, ByteCount, hStream);
+}
+
+#ifdef cuMemcpyDtoH
+#undef cuMemcpyDtoH
+#endif
+extern "C" CUresult cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice,
+                                 size_t ByteCount) {
+  return cuMemcpyDtoH_v2(dstHost, srcDevice, ByteCount);
+}
+
+#ifdef cuMemcpyDtoHAsync
+#undef cuMemcpyDtoHAsync
+#endif
+extern "C" CUresult cuMemcpyDtoHAsync(void *dstHost, CUdeviceptr srcDevice,
+                                      size_t ByteCount, CUstream hStream) {
+  return cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, hStream);
 }
 
 #ifdef cuMemcpyDtoD
@@ -7442,6 +10223,374 @@ extern "C" CUresult cuIpcOpenMemHandle(CUdeviceptr *pdptr,
   return cuIpcOpenMemHandle_v2(pdptr, handle, Flags);
 }
 
+#ifdef cuStreamBeginCapture
+#undef cuStreamBeginCapture
+#endif
+extern "C" CUresult cuStreamBeginCapture(CUstream hStream,
+                                         CUstreamCaptureMode mode) {
+  return cuStreamBeginCapture_v2(hStream, mode);
+}
+
+#ifdef cuStreamDestroy
+#undef cuStreamDestroy
+#endif
+extern "C" CUresult cuStreamDestroy(CUstream hStream) {
+  return cuStreamDestroy_v2(hStream);
+}
+
+#ifdef cuEventDestroy
+#undef cuEventDestroy
+#endif
+extern "C" CUresult cuEventDestroy(CUevent hEvent) {
+  return cuEventDestroy_v2(hEvent);
+}
+
+#ifdef cuEventElapsedTime
+#undef cuEventElapsedTime
+#endif
+extern "C" CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
+                                       CUevent hEnd) {
+  return cuEventElapsedTime_v2(pMilliseconds, hStart, hEnd);
+}
+
+#ifdef cuStreamGetDevice_ptsz
+#undef cuStreamGetDevice_ptsz
+#endif
+extern "C" CUresult cuStreamGetDevice_ptsz(CUstream hStream, CUdevice *device) {
+  return cuStreamGetDevice(hStream, device);
+}
+
+#ifdef cuMemGetAddressRange
+#undef cuMemGetAddressRange
+#endif
+extern "C" CUresult cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize,
+                                         CUdeviceptr dptr) {
+  return cuMemGetAddressRange_v2(pbase, psize, dptr);
+}
+
+#ifdef cuMemGetInfo
+#undef cuMemGetInfo
+#endif
+extern "C" CUresult cuMemGetInfo(size_t *free, size_t *total) {
+  return cuMemGetInfo_v2(free, total);
+}
+
+#ifdef cuLinkCreate
+#undef cuLinkCreate
+#endif
+extern "C" CUresult cuLinkCreate(unsigned int numOptions, CUjit_option *options,
+                                 void **optionValues, CUlinkState *stateOut) {
+  return cuLinkCreate_v2(numOptions, options, optionValues, stateOut);
+}
+
+#ifdef cuLinkAddData
+#undef cuLinkAddData
+#endif
+extern "C" CUresult cuLinkAddData(CUlinkState state, CUjitInputType type,
+                                  void *data, size_t size, const char *name,
+                                  unsigned int numOptions,
+                                  CUjit_option *options, void **optionValues) {
+  return cuLinkAddData_v2(state, type, data, size, name, numOptions, options,
+                          optionValues);
+}
+
+#ifdef cuLinkAddFile
+#undef cuLinkAddFile
+#endif
+extern "C" CUresult cuLinkAddFile(CUlinkState state, CUjitInputType type,
+                                  const char *path, unsigned int numOptions,
+                                  CUjit_option *options, void **optionValues) {
+  return cuLinkAddFile_v2(state, type, path, numOptions, options, optionValues);
+}
+
+#ifdef cuLaunchCooperativeKernel_ptsz
+#undef cuLaunchCooperativeKernel_ptsz
+#endif
+extern "C" CUresult cuLaunchCooperativeKernel_ptsz(
+    CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+    unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+    void **kernelParams) {
+  return cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX,
+                                   blockDimY, blockDimZ, sharedMemBytes,
+                                   hStream, kernelParams);
+}
+
+#ifdef cuGraphKernelNodeGetParams
+#undef cuGraphKernelNodeGetParams
+#endif
+extern "C" CUresult
+cuGraphKernelNodeGetParams(CUgraphNode hNode,
+                           CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  return cuGraphKernelNodeGetParams_v2(hNode, nodeParams);
+}
+
+#ifdef cuGraphKernelNodeSetParams
+#undef cuGraphKernelNodeSetParams
+#endif
+extern "C" CUresult
+cuGraphKernelNodeSetParams(CUgraphNode hNode,
+                           const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  return cuGraphKernelNodeSetParams_v2(hNode, nodeParams);
+}
+
+#ifdef cuGraphAddKernelNode
+#undef cuGraphAddKernelNode
+#endif
+extern "C" CUresult
+cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                     const CUgraphNode *dependencies, size_t numDependencies,
+                     const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  return cuGraphAddKernelNode_v2(phGraphNode, hGraph, dependencies,
+                                 numDependencies, nodeParams);
+}
+
+#ifdef cuGraphExecKernelNodeSetParams
+#undef cuGraphExecKernelNodeSetParams
+#endif
+extern "C" CUresult
+cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode,
+                               const CUDA_KERNEL_NODE_PARAMS *nodeParams) {
+  return cuGraphExecKernelNodeSetParams_v2(hGraphExec, hNode, nodeParams);
+}
+
+#ifdef cuStreamWaitValue32
+#undef cuStreamWaitValue32
+#endif
+extern "C" CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr,
+                                        cuuint32_t value, unsigned int flags) {
+  return cuStreamWaitValue32_v2(stream, addr, value, flags);
+}
+
+#ifdef cuStreamWaitValue64
+#undef cuStreamWaitValue64
+#endif
+extern "C" CUresult cuStreamWaitValue64(CUstream stream, CUdeviceptr addr,
+                                        cuuint64_t value, unsigned int flags) {
+  return cuStreamWaitValue64_v2(stream, addr, value, flags);
+}
+
+#ifdef cuStreamWriteValue32
+#undef cuStreamWriteValue32
+#endif
+extern "C" CUresult cuStreamWriteValue32(CUstream stream, CUdeviceptr addr,
+                                         cuuint32_t value, unsigned int flags) {
+  return cuStreamWriteValue32_v2(stream, addr, value, flags);
+}
+
+#ifdef cuStreamWriteValue64
+#undef cuStreamWriteValue64
+#endif
+extern "C" CUresult cuStreamWriteValue64(CUstream stream, CUdeviceptr addr,
+                                         cuuint64_t value, unsigned int flags) {
+  return cuStreamWriteValue64_v2(stream, addr, value, flags);
+}
+
+#ifdef cuStreamBatchMemOp
+#undef cuStreamBatchMemOp
+#endif
+extern "C" CUresult cuStreamBatchMemOp(CUstream stream, unsigned int count,
+                                       CUstreamBatchMemOpParams *paramArray,
+                                       unsigned int flags) {
+  return cuStreamBatchMemOp_v2(stream, count, paramArray, flags);
+}
+
+#ifdef cuArrayCreate
+#undef cuArrayCreate
+#endif
+extern "C" CUresult cuArrayCreate(CUarray *pHandle,
+                                  const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
+  return cuArrayCreate_v2(pHandle, pAllocateArray);
+}
+
+#ifdef cuArray3DCreate
+#undef cuArray3DCreate
+#endif
+extern "C" CUresult
+cuArray3DCreate(CUarray *pHandle,
+                const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
+  return cuArray3DCreate_v2(pHandle, pAllocateArray);
+}
+
+#ifdef cuArray3DGetDescriptor
+#undef cuArray3DGetDescriptor
+#endif
+extern "C" CUresult
+cuArray3DGetDescriptor(CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor,
+                       CUarray hArray) {
+  return cuArray3DGetDescriptor_v2(pArrayDescriptor, hArray);
+}
+
+#ifdef cuMemAllocHost
+#undef cuMemAllocHost
+#endif
+extern "C" CUresult cuMemAllocHost(void **pp, size_t bytesize) {
+  return cuMemAllocHost_v2(pp, bytesize);
+}
+
+#ifdef cuMemHostGetDevicePointer
+#undef cuMemHostGetDevicePointer
+#endif
+extern "C" CUresult cuMemHostGetDevicePointer(CUdeviceptr *pdptr, void *p,
+                                              unsigned int Flags) {
+  return cuMemHostGetDevicePointer_v2(pdptr, p, Flags);
+}
+
+#ifdef cuMemFree
+#undef cuMemFree
+#endif
+extern "C" CUresult cuMemFree(CUdeviceptr dptr) { return cuMemFree_v2(dptr); }
+
+#ifdef cuMemcpyDtoA
+#undef cuMemcpyDtoA
+#endif
+extern "C" CUresult cuMemcpyDtoA(CUarray dstArray, size_t dstOffset,
+                                 CUdeviceptr srcDevice, size_t ByteCount) {
+  return cuMemcpyDtoA_v2(dstArray, dstOffset, srcDevice, ByteCount);
+}
+
+#ifdef cuMemcpyAtoD
+#undef cuMemcpyAtoD
+#endif
+extern "C" CUresult cuMemcpyAtoD(CUdeviceptr dstDevice, CUarray srcArray,
+                                 size_t srcOffset, size_t ByteCount) {
+  return cuMemcpyAtoD_v2(dstDevice, srcArray, srcOffset, ByteCount);
+}
+
+#ifdef cuMemcpyAtoA
+#undef cuMemcpyAtoA
+#endif
+extern "C" CUresult cuMemcpyAtoA(CUarray dstArray, size_t dstOffset,
+                                 CUarray srcArray, size_t srcOffset,
+                                 size_t ByteCount) {
+  return cuMemcpyAtoA_v2(dstArray, dstOffset, srcArray, srcOffset, ByteCount);
+}
+
+#ifdef cuMemcpyHtoA
+#undef cuMemcpyHtoA
+#endif
+extern "C" CUresult cuMemcpyHtoA(CUarray dstArray, size_t dstOffset,
+                                 const void *srcHost, size_t ByteCount) {
+  return cuMemcpyHtoA_v2(dstArray, dstOffset, srcHost, ByteCount);
+}
+
+#ifdef cuMemcpyHtoA_v2_ptds
+#undef cuMemcpyHtoA_v2_ptds
+#endif
+extern "C" CUresult cuMemcpyHtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
+                                         const void *srcHost,
+                                         size_t ByteCount) {
+  return cuMemcpyHtoA_v2(dstArray, dstOffset, srcHost, ByteCount);
+}
+
+#ifdef cuMemcpyHtoAAsync
+#undef cuMemcpyHtoAAsync
+#endif
+extern "C" CUresult cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
+                                      const void *srcHost, size_t ByteCount,
+                                      CUstream hStream) {
+  return cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost, ByteCount, hStream);
+}
+
+#ifdef cuMemcpyHtoAAsync_v2_ptsz
+#undef cuMemcpyHtoAAsync_v2_ptsz
+#endif
+extern "C" CUresult cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray,
+                                              size_t dstOffset,
+                                              const void *srcHost,
+                                              size_t ByteCount,
+                                              CUstream hStream) {
+  return cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost, ByteCount, hStream);
+}
+
+#ifdef cuMemcpyAtoH
+#undef cuMemcpyAtoH
+#endif
+extern "C" CUresult cuMemcpyAtoH(void *dstHost, CUarray srcArray,
+                                 size_t srcOffset, size_t ByteCount) {
+  return cuMemcpyAtoH_v2(dstHost, srcArray, srcOffset, ByteCount);
+}
+
+#ifdef cuMemcpyAtoH_v2_ptds
+#undef cuMemcpyAtoH_v2_ptds
+#endif
+extern "C" CUresult cuMemcpyAtoH_v2_ptds(void *dstHost, CUarray srcArray,
+                                         size_t srcOffset, size_t ByteCount) {
+  return cuMemcpyAtoH_v2(dstHost, srcArray, srcOffset, ByteCount);
+}
+
+#ifdef cuMemcpyAtoHAsync
+#undef cuMemcpyAtoHAsync
+#endif
+extern "C" CUresult cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray,
+                                      size_t srcOffset, size_t ByteCount,
+                                      CUstream hStream) {
+  return cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset, ByteCount, hStream);
+}
+
+#ifdef cuMemcpyAtoHAsync_v2_ptsz
+#undef cuMemcpyAtoHAsync_v2_ptsz
+#endif
+extern "C" CUresult cuMemcpyAtoHAsync_v2_ptsz(void *dstHost, CUarray srcArray,
+                                              size_t srcOffset,
+                                              size_t ByteCount,
+                                              CUstream hStream) {
+  return cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset, ByteCount, hStream);
+}
+
+#ifdef cuMemcpy2D
+#undef cuMemcpy2D
+#endif
+extern "C" CUresult cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
+  return cuMemcpy2D_v2(pCopy);
+}
+
+#ifdef cuMemcpy2DUnaligned
+#undef cuMemcpy2DUnaligned
+#endif
+extern "C" CUresult cuMemcpy2DUnaligned(const CUDA_MEMCPY2D *pCopy) {
+  return cuMemcpy2DUnaligned_v2(pCopy);
+}
+
+#ifdef cuMemcpy2DAsync
+#undef cuMemcpy2DAsync
+#endif
+extern "C" CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy,
+                                    CUstream hStream) {
+  return cuMemcpy2DAsync_v2(pCopy, hStream);
+}
+
+#ifdef cuMemcpy2DAsync_ptsz
+#undef cuMemcpy2DAsync_ptsz
+#endif
+extern "C" CUresult cuMemcpy2DAsync_ptsz(const CUDA_MEMCPY2D *pCopy,
+                                         CUstream hStream) {
+  return cuMemcpy2DAsync_v2(pCopy, hStream);
+}
+
+#ifdef cuMemcpy3D
+#undef cuMemcpy3D
+#endif
+extern "C" CUresult cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
+  return cuMemcpy3D_v2(pCopy);
+}
+
+#ifdef cuMemcpy3DAsync
+#undef cuMemcpy3DAsync
+#endif
+extern "C" CUresult cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy,
+                                    CUstream hStream) {
+  return cuMemcpy3DAsync_v2(pCopy, hStream);
+}
+
+#ifdef cuMemcpy3DAsync_ptsz
+#undef cuMemcpy3DAsync_ptsz
+#endif
+extern "C" CUresult cuMemcpy3DAsync_ptsz(const CUDA_MEMCPY3D *pCopy,
+                                         CUstream hStream) {
+  return cuMemcpy3DAsync_v2(pCopy, hStream);
+}
+
 #ifdef cuMemcpyPeer_ptds
 #undef cuMemcpyPeer_ptds
 #endif
@@ -7462,6 +10611,21 @@ extern "C" CUresult cuMemcpyPeerAsync_ptsz(CUdeviceptr dstDevice,
                                            size_t ByteCount, CUstream hStream) {
   return cuMemcpyPeerAsync(dstDevice, dstContext, srcDevice, srcContext,
                            ByteCount, hStream);
+}
+
+#ifdef cuMemcpy3DPeer_ptds
+#undef cuMemcpy3DPeer_ptds
+#endif
+extern "C" CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
+  return cuMemcpy3DPeer(pCopy);
+}
+
+#ifdef cuMemcpy3DPeerAsync_ptsz
+#undef cuMemcpy3DPeerAsync_ptsz
+#endif
+extern "C" CUresult cuMemcpy3DPeerAsync_ptsz(const CUDA_MEMCPY3D_PEER *pCopy,
+                                             CUstream hStream) {
+  return cuMemcpy3DPeerAsync(pCopy, hStream);
 }
 
 #ifdef cuMemsetD8Async_ptsz
@@ -7551,6 +10715,41 @@ extern "C" CUresult cuStreamGetCtx_ptsz(CUstream hStream, CUcontext *pctx) {
   return cuStreamGetCtx(hStream, pctx);
 }
 
+#ifdef cuStreamWaitEvent_ptsz
+#undef cuStreamWaitEvent_ptsz
+#endif
+extern "C" CUresult cuStreamWaitEvent_ptsz(CUstream hStream, CUevent hEvent,
+                                           unsigned int Flags) {
+  return cuStreamWaitEvent(hStream, hEvent, Flags);
+}
+
+#ifdef cuStreamEndCapture_ptsz
+#undef cuStreamEndCapture_ptsz
+#endif
+extern "C" CUresult cuStreamEndCapture_ptsz(CUstream hStream,
+                                            CUgraph *phGraph) {
+  return cuStreamEndCapture(hStream, phGraph);
+}
+
+#ifdef cuStreamIsCapturing_ptsz
+#undef cuStreamIsCapturing_ptsz
+#endif
+extern "C" CUresult
+cuStreamIsCapturing_ptsz(CUstream hStream,
+                         CUstreamCaptureStatus *captureStatus) {
+  return cuStreamIsCapturing(hStream, captureStatus);
+}
+
+#ifdef cuStreamAddCallback_ptsz
+#undef cuStreamAddCallback_ptsz
+#endif
+extern "C" CUresult cuStreamAddCallback_ptsz(CUstream hStream,
+                                             CUstreamCallback callback,
+                                             void *userData,
+                                             unsigned int flags) {
+  return cuStreamAddCallback(hStream, callback, userData, flags);
+}
+
 #ifdef cuStreamAttachMemAsync_ptsz
 #undef cuStreamAttachMemAsync_ptsz
 #endif
@@ -7572,6 +10771,53 @@ extern "C" CUresult cuStreamQuery_ptsz(CUstream hStream) {
 #endif
 extern "C" CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
   return cuStreamSynchronize(hStream);
+}
+
+#ifdef cuEventRecord_ptsz
+#undef cuEventRecord_ptsz
+#endif
+extern "C" CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream) {
+  return cuEventRecord(hEvent, hStream);
+}
+
+#ifdef cuEventRecordWithFlags_ptsz
+#undef cuEventRecordWithFlags_ptsz
+#endif
+extern "C" CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent,
+                                                CUstream hStream,
+                                                unsigned int flags) {
+  return cuEventRecordWithFlags(hEvent, hStream, flags);
+}
+
+#ifdef cuLaunchKernel_ptsz
+#undef cuLaunchKernel_ptsz
+#endif
+extern "C" CUresult
+cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+                    unsigned int gridDimZ, unsigned int blockDimX,
+                    unsigned int blockDimY, unsigned int blockDimZ,
+                    unsigned int sharedMemBytes, CUstream hStream,
+                    void **kernelParams, void **extra) {
+  return cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
+                        blockDimZ, sharedMemBytes, hStream, kernelParams,
+                        extra);
+}
+
+#ifdef cuLaunchKernelEx_ptsz
+#undef cuLaunchKernelEx_ptsz
+#endif
+extern "C" CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig *config,
+                                          CUfunction f, void **kernelParams,
+                                          void **extra) {
+  return cuLaunchKernelEx(config, f, kernelParams, extra);
+}
+
+#ifdef cuLaunchHostFunc_ptsz
+#undef cuLaunchHostFunc_ptsz
+#endif
+extern "C" CUresult cuLaunchHostFunc_ptsz(CUstream hStream, CUhostFn fn,
+                                          void *userData) {
+  return cuLaunchHostFunc(hStream, fn, userData);
 }
 
 #ifdef cuGraphicsMapResources_ptsz
@@ -7698,350 +10944,196 @@ extern "C" CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr,
   return cuMemAllocFromPoolAsync(dptr, bytesize, pool, hStream);
 }
 
-std::unordered_map<std::string, void *> functionMap = {
-    {"cuGetErrorString", (void *)cuGetErrorString},
-    {"cuGetErrorName", (void *)cuGetErrorName},
-    {"cuInit", (void *)cuInit},
-    {"cuDriverGetVersion", (void *)cuDriverGetVersion},
-    {"cuDeviceGet", (void *)cuDeviceGet},
-    {"cuDeviceGetCount", (void *)cuDeviceGetCount},
-    {"cuDeviceGetName", (void *)cuDeviceGetName},
-    {"cuDeviceGetUuid_v2", (void *)cuDeviceGetUuid_v2},
-    {"cuDeviceGetLuid", (void *)cuDeviceGetLuid},
-    {"cuDeviceTotalMem_v2", (void *)cuDeviceTotalMem_v2},
-    {"cuDeviceGetTexture1DLinearMaxWidth",
-     (void *)cuDeviceGetTexture1DLinearMaxWidth},
-    {"cuDeviceGetAttribute", (void *)cuDeviceGetAttribute},
-    {"cuDeviceSetMemPool", (void *)cuDeviceSetMemPool},
-    {"cuDeviceGetMemPool", (void *)cuDeviceGetMemPool},
-    {"cuDeviceGetDefaultMemPool", (void *)cuDeviceGetDefaultMemPool},
-    {"cuDeviceGetExecAffinitySupport", (void *)cuDeviceGetExecAffinitySupport},
-    {"cuFlushGPUDirectRDMAWrites", (void *)cuFlushGPUDirectRDMAWrites},
-    {"cuDeviceGetProperties", (void *)cuDeviceGetProperties},
-    {"cuDeviceComputeCapability", (void *)cuDeviceComputeCapability},
-    {"cuDevicePrimaryCtxRetain", (void *)cuDevicePrimaryCtxRetain},
-    {"cuDevicePrimaryCtxRelease_v2", (void *)cuDevicePrimaryCtxRelease_v2},
-    {"cuDevicePrimaryCtxSetFlags_v2", (void *)cuDevicePrimaryCtxSetFlags_v2},
-    {"cuDevicePrimaryCtxGetState", (void *)cuDevicePrimaryCtxGetState},
-    {"cuDevicePrimaryCtxReset_v2", (void *)cuDevicePrimaryCtxReset_v2},
+#ifdef cuStreamUpdateCaptureDependencies_v2_ptsz
+#undef cuStreamUpdateCaptureDependencies_v2_ptsz
+#endif
+extern "C" CUresult cuStreamUpdateCaptureDependencies_v2_ptsz(
+    CUstream hStream, CUgraphNode *dependencies,
+    const CUgraphEdgeData *dependencyData, size_t numDependencies,
+    unsigned int flags) {
+  return cuStreamUpdateCaptureDependencies_v2(
+      hStream, dependencies, dependencyData, numDependencies, flags);
+}
+
+namespace {
+struct lupine_cuda_function_entry {
+  const char *name;
+  void *pointer;
+};
+const lupine_cuda_function_entry kFunctionMap[] = {
+    {"cuArray3DCreate", (void *)cuArray3DCreate_v2},
+    {"cuArray3DCreate_v2", (void *)cuArray3DCreate_v2},
+    {"cuArray3DGetDescriptor", (void *)cuArray3DGetDescriptor_v2},
+    {"cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2},
+    {"cuArrayCreate", (void *)cuArrayCreate_v2},
+    {"cuArrayCreate_v2", (void *)cuArrayCreate_v2},
+    {"cuArrayDestroy", (void *)cuArrayDestroy},
+    {"cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2},
+    {"cuArrayGetMemoryRequirements", (void *)cuArrayGetMemoryRequirements},
+    {"cuArrayGetPlane", (void *)cuArrayGetPlane},
+    {"cuArrayGetSparseProperties", (void *)cuArrayGetSparseProperties},
+#if CUDA_VERSION >= 12010
+    {"cuCoredumpGetAttributeGlobal", (void *)cuCoredumpGetAttributeGlobal},
+#endif
+#if CUDA_VERSION >= 12010
+    {"cuCoredumpSetAttributeGlobal", (void *)cuCoredumpSetAttributeGlobal},
+#endif
+    {"cuCtxAttach", (void *)cuCtxAttach},
+    {"cuCtxDestroy", (void *)cuCtxDestroy_v2},
     {"cuCtxDestroy_v2", (void *)cuCtxDestroy_v2},
-    {"cuCtxPushCurrent_v2", (void *)cuCtxPushCurrent_v2},
-    {"cuCtxPopCurrent_v2", (void *)cuCtxPopCurrent_v2},
-    {"cuCtxSetCurrent", (void *)cuCtxSetCurrent},
+    {"cuCtxDetach", (void *)cuCtxDetach},
+    {"cuCtxDisablePeerAccess", (void *)cuCtxDisablePeerAccess},
+    {"cuCtxEnablePeerAccess", (void *)cuCtxEnablePeerAccess},
+#if CUDA_VERSION >= 12040
+    {"cuCtxFromGreenCtx", (void *)cuCtxFromGreenCtx},
+#endif
+    {"cuCtxGetApiVersion", (void *)cuCtxGetApiVersion},
+    {"cuCtxGetCacheConfig", (void *)cuCtxGetCacheConfig},
     {"cuCtxGetCurrent", (void *)cuCtxGetCurrent},
+#if CUDA_VERSION >= 12040
+    {"cuCtxGetDevResource", (void *)cuCtxGetDevResource},
+#endif
     {"cuCtxGetDevice", (void *)cuCtxGetDevice},
 #if CUDA_VERSION >= 13000
     {"cuCtxGetDevice_v2", (void *)cuCtxGetDevice_v2},
 #endif
+    {"cuCtxGetExecAffinity", (void *)cuCtxGetExecAffinity},
     {"cuCtxGetFlags", (void *)cuCtxGetFlags},
     {"cuCtxGetId", (void *)cuCtxGetId},
+    {"cuCtxGetLimit", (void *)cuCtxGetLimit},
+    {"cuCtxGetSharedMemConfig", (void *)cuCtxGetSharedMemConfig},
+    {"cuCtxGetStreamPriorityRange", (void *)cuCtxGetStreamPriorityRange},
+    {"cuCtxPopCurrent", (void *)cuCtxPopCurrent_v2},
+    {"cuCtxPopCurrent_v2", (void *)cuCtxPopCurrent_v2},
+    {"cuCtxPushCurrent", (void *)cuCtxPushCurrent_v2},
+    {"cuCtxPushCurrent_v2", (void *)cuCtxPushCurrent_v2},
+#if CUDA_VERSION >= 12050
+    {"cuCtxRecordEvent", (void *)cuCtxRecordEvent},
+#endif
+    {"cuCtxResetPersistingL2Cache", (void *)cuCtxResetPersistingL2Cache},
+    {"cuCtxSetCacheConfig", (void *)cuCtxSetCacheConfig},
+    {"cuCtxSetCurrent", (void *)cuCtxSetCurrent},
+    {"cuCtxSetLimit", (void *)cuCtxSetLimit},
+    {"cuCtxSetSharedMemConfig", (void *)cuCtxSetSharedMemConfig},
     {"cuCtxSynchronize", (void *)cuCtxSynchronize},
 #if CUDA_VERSION >= 13000
     {"cuCtxSynchronize_v2", (void *)cuCtxSynchronize_v2},
 #endif
-    {"cuCtxSetLimit", (void *)cuCtxSetLimit},
-    {"cuCtxGetLimit", (void *)cuCtxGetLimit},
-    {"cuCtxGetCacheConfig", (void *)cuCtxGetCacheConfig},
-    {"cuCtxSetCacheConfig", (void *)cuCtxSetCacheConfig},
-    {"cuCtxGetApiVersion", (void *)cuCtxGetApiVersion},
-    {"cuCtxGetStreamPriorityRange", (void *)cuCtxGetStreamPriorityRange},
-    {"cuCtxResetPersistingL2Cache", (void *)cuCtxResetPersistingL2Cache},
-    {"cuCtxGetExecAffinity", (void *)cuCtxGetExecAffinity},
-#if CUDA_VERSION >= 12050
-    {"cuCtxRecordEvent", (void *)cuCtxRecordEvent},
-#endif
 #if CUDA_VERSION >= 12050
     {"cuCtxWaitEvent", (void *)cuCtxWaitEvent},
 #endif
-    {"cuCtxAttach", (void *)cuCtxAttach},
-    {"cuCtxDetach", (void *)cuCtxDetach},
-    {"cuCtxGetSharedMemConfig", (void *)cuCtxGetSharedMemConfig},
-    {"cuCtxSetSharedMemConfig", (void *)cuCtxSetSharedMemConfig},
-    {"cuModuleLoad", (void *)cuModuleLoad},
-    {"cuModuleLoadData", (void *)cuModuleLoadData},
-    {"cuModuleLoadDataEx", (void *)cuModuleLoadDataEx},
-    {"cuModuleUnload", (void *)cuModuleUnload},
-    {"cuModuleGetLoadingMode", (void *)cuModuleGetLoadingMode},
-    {"cuModuleGetFunction", (void *)cuModuleGetFunction},
-    {"cuModuleGetGlobal_v2", (void *)cuModuleGetGlobal_v2},
-    {"cuLinkCreate_v2", (void *)cuLinkCreate_v2},
-    {"cuLinkAddData_v2", (void *)cuLinkAddData_v2},
-    {"cuLinkAddFile_v2", (void *)cuLinkAddFile_v2},
-    {"cuLinkComplete", (void *)cuLinkComplete},
-    {"cuLinkDestroy", (void *)cuLinkDestroy},
-    {"cuModuleGetTexRef", (void *)cuModuleGetTexRef},
-    {"cuModuleGetSurfRef", (void *)cuModuleGetSurfRef},
-    {"cuLibraryLoadData", (void *)cuLibraryLoadData},
-    {"cuLibraryUnload", (void *)cuLibraryUnload},
-    {"cuLibraryGetKernel", (void *)cuLibraryGetKernel},
-    {"cuLibraryGetModule", (void *)cuLibraryGetModule},
-    {"cuKernelGetFunction", (void *)cuKernelGetFunction},
-    {"cuKernelGetLibrary", (void *)cuKernelGetLibrary},
-    {"cuLibraryGetGlobal", (void *)cuLibraryGetGlobal},
-    {"cuLibraryGetManaged", (void *)cuLibraryGetManaged},
-    {"cuLibraryGetUnifiedFunction", (void *)cuLibraryGetUnifiedFunction},
-    {"cuKernelGetAttribute", (void *)cuKernelGetAttribute},
-    {"cuKernelSetAttribute", (void *)cuKernelSetAttribute},
-    {"cuKernelSetCacheConfig", (void *)cuKernelSetCacheConfig},
-    {"cuKernelGetName", (void *)cuKernelGetName},
-    {"cuKernelGetParamInfo", (void *)cuKernelGetParamInfo},
-    {"cuMemGetInfo_v2", (void *)cuMemGetInfo_v2},
-    {"cuMemAlloc_v2", (void *)cuMemAlloc_v2},
-    {"cuMemAllocPitch_v2", (void *)cuMemAllocPitch_v2},
-    {"cuMemFree_v2", (void *)cuMemFree_v2},
-    {"cuMemGetAddressRange_v2", (void *)cuMemGetAddressRange_v2},
-    {"cuMemAllocHost_v2", (void *)cuMemAllocHost_v2},
-    {"cuMemFreeHost", (void *)cuMemFreeHost},
-    {"cuMemHostAlloc", (void *)cuMemHostAlloc},
-    {"cuMemHostGetDevicePointer_v2", (void *)cuMemHostGetDevicePointer_v2},
-    {"cuMemHostGetFlags", (void *)cuMemHostGetFlags},
-    {"cuMemAllocManaged", (void *)cuMemAllocManaged},
+    {"cuDestroyExternalMemory", (void *)cuDestroyExternalMemory},
+    {"cuDestroyExternalSemaphore", (void *)cuDestroyExternalSemaphore},
+#if CUDA_VERSION >= 12040
+    {"cuDevResourceGenerateDesc", (void *)cuDevResourceGenerateDesc},
+#endif
+#if CUDA_VERSION >= 13010
+    {"cuDevSmResourceSplit", (void *)cuDevSmResourceSplit},
+#endif
+#if CUDA_VERSION >= 12040
+    {"cuDevSmResourceSplitByCount", (void *)cuDevSmResourceSplitByCount},
+#endif
+    {"cuDeviceCanAccessPeer", (void *)cuDeviceCanAccessPeer},
+    {"cuDeviceComputeCapability", (void *)cuDeviceComputeCapability},
+    {"cuDeviceGet", (void *)cuDeviceGet},
+    {"cuDeviceGetAttribute", (void *)cuDeviceGetAttribute},
     {"cuDeviceGetByPCIBusId", (void *)cuDeviceGetByPCIBusId},
+    {"cuDeviceGetCount", (void *)cuDeviceGetCount},
+    {"cuDeviceGetDefaultMemPool", (void *)cuDeviceGetDefaultMemPool},
+#if CUDA_VERSION >= 12040
+    {"cuDeviceGetDevResource", (void *)cuDeviceGetDevResource},
+#endif
+    {"cuDeviceGetExecAffinitySupport", (void *)cuDeviceGetExecAffinitySupport},
+    {"cuDeviceGetGraphMemAttribute", (void *)cuDeviceGetGraphMemAttribute},
+    {"cuDeviceGetLuid", (void *)cuDeviceGetLuid},
+    {"cuDeviceGetMemPool", (void *)cuDeviceGetMemPool},
+    {"cuDeviceGetName", (void *)cuDeviceGetName},
+    {"cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute},
     {"cuDeviceGetPCIBusId", (void *)cuDeviceGetPCIBusId},
-    {"cuIpcGetEventHandle", (void *)cuIpcGetEventHandle},
-    {"cuIpcOpenEventHandle", (void *)cuIpcOpenEventHandle},
-    {"cuIpcGetMemHandle", (void *)cuIpcGetMemHandle},
-    {"cuIpcOpenMemHandle_v2", (void *)cuIpcOpenMemHandle_v2},
-    {"cuIpcCloseMemHandle", (void *)cuIpcCloseMemHandle},
-    {"cuMemcpy", (void *)cuMemcpy},
-    {"cuMemcpyPeer", (void *)cuMemcpyPeer},
-    {"cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2},
-    {"cuMemcpyDtoH_v2", (void *)cuMemcpyDtoH_v2},
-    {"cuMemcpyDtoD_v2", (void *)cuMemcpyDtoD_v2},
-    {"cuMemcpyDtoA_v2", (void *)cuMemcpyDtoA_v2},
-    {"cuMemcpyAtoD_v2", (void *)cuMemcpyAtoD_v2},
-    {"cuMemcpyAtoH_v2", (void *)cuMemcpyAtoH_v2},
-    {"cuMemcpyAtoA_v2", (void *)cuMemcpyAtoA_v2},
-    {"cuMemcpy2D_v2", (void *)cuMemcpy2D_v2},
-    {"cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2},
-    {"cuMemcpy3D_v2", (void *)cuMemcpy3D_v2},
-    {"cuMemcpy3DPeer", (void *)cuMemcpy3DPeer},
-    {"cuMemcpyPeerAsync", (void *)cuMemcpyPeerAsync},
-    {"cuMemcpyHtoDAsync_v2", (void *)cuMemcpyHtoDAsync_v2},
-    {"cuMemcpyDtoHAsync_v2", (void *)cuMemcpyDtoHAsync_v2},
-    {"cuMemcpyDtoDAsync_v2", (void *)cuMemcpyDtoDAsync_v2},
-    {"cuMemcpyAtoHAsync_v2", (void *)cuMemcpyAtoHAsync_v2},
-    {"cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2},
-    {"cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2},
-    {"cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync},
-    {"cuMemsetD8_v2", (void *)cuMemsetD8_v2},
-    {"cuMemsetD16_v2", (void *)cuMemsetD16_v2},
-    {"cuMemsetD32_v2", (void *)cuMemsetD32_v2},
-    {"cuMemsetD2D8_v2", (void *)cuMemsetD2D8_v2},
-    {"cuMemsetD2D16_v2", (void *)cuMemsetD2D16_v2},
-    {"cuMemsetD2D32_v2", (void *)cuMemsetD2D32_v2},
-    {"cuMemsetD8Async", (void *)cuMemsetD8Async},
-    {"cuMemsetD16Async", (void *)cuMemsetD16Async},
-    {"cuMemsetD32Async", (void *)cuMemsetD32Async},
-    {"cuMemsetD2D8Async", (void *)cuMemsetD2D8Async},
-    {"cuMemsetD2D16Async", (void *)cuMemsetD2D16Async},
-    {"cuMemsetD2D32Async", (void *)cuMemsetD2D32Async},
-    {"cuArrayCreate_v2", (void *)cuArrayCreate_v2},
-    {"cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2},
-    {"cuArrayGetSparseProperties", (void *)cuArrayGetSparseProperties},
-    {"cuMipmappedArrayGetSparseProperties",
-     (void *)cuMipmappedArrayGetSparseProperties},
-    {"cuArrayGetMemoryRequirements", (void *)cuArrayGetMemoryRequirements},
-    {"cuMipmappedArrayGetMemoryRequirements",
-     (void *)cuMipmappedArrayGetMemoryRequirements},
-    {"cuArrayGetPlane", (void *)cuArrayGetPlane},
-    {"cuArrayDestroy", (void *)cuArrayDestroy},
-    {"cuArray3DCreate_v2", (void *)cuArray3DCreate_v2},
-    {"cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2},
-    {"cuMipmappedArrayCreate", (void *)cuMipmappedArrayCreate},
-    {"cuMipmappedArrayGetLevel", (void *)cuMipmappedArrayGetLevel},
-    {"cuMipmappedArrayDestroy", (void *)cuMipmappedArrayDestroy},
-    {"cuMemGetHandleForAddressRange", (void *)cuMemGetHandleForAddressRange},
-    {"cuMemAddressReserve", (void *)cuMemAddressReserve},
-    {"cuMemAddressFree", (void *)cuMemAddressFree},
-    {"cuMemCreate", (void *)cuMemCreate},
-    {"cuMemRelease", (void *)cuMemRelease},
-    {"cuMemMap", (void *)cuMemMap},
-    {"cuMemMapArrayAsync", (void *)cuMemMapArrayAsync},
-    {"cuMemUnmap", (void *)cuMemUnmap},
-    {"cuMemSetAccess", (void *)cuMemSetAccess},
-    {"cuMemGetAccess", (void *)cuMemGetAccess},
-    {"cuMemExportToShareableHandle", (void *)cuMemExportToShareableHandle},
-    {"cuMemImportFromShareableHandle", (void *)cuMemImportFromShareableHandle},
-    {"cuMemGetAllocationGranularity", (void *)cuMemGetAllocationGranularity},
-    {"cuMemGetAllocationPropertiesFromHandle",
-     (void *)cuMemGetAllocationPropertiesFromHandle},
-    {"cuMemRetainAllocationHandle", (void *)cuMemRetainAllocationHandle},
-    {"cuMemFreeAsync", (void *)cuMemFreeAsync},
-    {"cuMemAllocAsync", (void *)cuMemAllocAsync},
-    {"cuMemPoolTrimTo", (void *)cuMemPoolTrimTo},
-    {"cuMemPoolSetAttribute", (void *)cuMemPoolSetAttribute},
-    {"cuMemPoolGetAttribute", (void *)cuMemPoolGetAttribute},
-    {"cuMemPoolSetAccess", (void *)cuMemPoolSetAccess},
-    {"cuMemPoolGetAccess", (void *)cuMemPoolGetAccess},
-    {"cuMemPoolCreate", (void *)cuMemPoolCreate},
-    {"cuMemPoolDestroy", (void *)cuMemPoolDestroy},
-    {"cuMemAllocFromPoolAsync", (void *)cuMemAllocFromPoolAsync},
-    {"cuMemPoolExportToShareableHandle",
-     (void *)cuMemPoolExportToShareableHandle},
-    {"cuMemPoolImportFromShareableHandle",
-     (void *)cuMemPoolImportFromShareableHandle},
-    {"cuMemPoolExportPointer", (void *)cuMemPoolExportPointer},
-    {"cuMemPoolImportPointer", (void *)cuMemPoolImportPointer},
-    {"cuPointerGetAttribute", (void *)cuPointerGetAttribute},
-#if CUDA_VERSION >= 12020
-    {"cuMemPrefetchAsync_v2", (void *)cuMemPrefetchAsync_v2},
-#endif
-#if CUDA_VERSION >= 12020
-    {"cuMemAdvise_v2", (void *)cuMemAdvise_v2},
-#endif
-    {"cuMemRangeGetAttribute", (void *)cuMemRangeGetAttribute},
-    {"cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes},
-    {"cuPointerSetAttribute", (void *)cuPointerSetAttribute},
-    {"cuPointerGetAttributes", (void *)cuPointerGetAttributes},
-    {"cuStreamCreate", (void *)cuStreamCreate},
-    {"cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority},
-    {"cuStreamGetPriority", (void *)cuStreamGetPriority},
-    {"cuStreamGetDevice", (void *)cuStreamGetDevice},
-    {"cuStreamGetFlags", (void *)cuStreamGetFlags},
-    {"cuStreamGetId", (void *)cuStreamGetId},
-    {"cuStreamGetCtx", (void *)cuStreamGetCtx},
-    {"cuStreamWaitEvent", (void *)cuStreamWaitEvent},
-    {"cuStreamAddCallback", (void *)cuStreamAddCallback},
-    {"cuStreamBeginCapture_v2", (void *)cuStreamBeginCapture_v2},
-    {"cuThreadExchangeStreamCaptureMode",
-     (void *)cuThreadExchangeStreamCaptureMode},
-    {"cuStreamEndCapture", (void *)cuStreamEndCapture},
-    {"cuStreamIsCapturing", (void *)cuStreamIsCapturing},
-    {"cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync},
-    {"cuStreamQuery", (void *)cuStreamQuery},
-    {"cuStreamSynchronize", (void *)cuStreamSynchronize},
-    {"cuStreamDestroy_v2", (void *)cuStreamDestroy_v2},
-    {"cuStreamCopyAttributes", (void *)cuStreamCopyAttributes},
-    {"cuStreamGetAttribute", (void *)cuStreamGetAttribute},
-    {"cuStreamSetAttribute", (void *)cuStreamSetAttribute},
+    {"cuDeviceGetProperties", (void *)cuDeviceGetProperties},
+    {"cuDeviceGetTexture1DLinearMaxWidth",
+     (void *)cuDeviceGetTexture1DLinearMaxWidth},
+    {"cuDeviceGetUuid", (void *)cuDeviceGetUuid_v2},
+    {"cuDeviceGetUuid_v2", (void *)cuDeviceGetUuid_v2},
+    {"cuDeviceGraphMemTrim", (void *)cuDeviceGraphMemTrim},
+    {"cuDevicePrimaryCtxGetState", (void *)cuDevicePrimaryCtxGetState},
+    {"cuDevicePrimaryCtxRelease", (void *)cuDevicePrimaryCtxRelease_v2},
+    {"cuDevicePrimaryCtxRelease_v2", (void *)cuDevicePrimaryCtxRelease_v2},
+    {"cuDevicePrimaryCtxReset", (void *)cuDevicePrimaryCtxReset_v2},
+    {"cuDevicePrimaryCtxReset_v2", (void *)cuDevicePrimaryCtxReset_v2},
+    {"cuDevicePrimaryCtxRetain", (void *)cuDevicePrimaryCtxRetain},
+    {"cuDevicePrimaryCtxSetFlags", (void *)cuDevicePrimaryCtxSetFlags_v2},
+    {"cuDevicePrimaryCtxSetFlags_v2", (void *)cuDevicePrimaryCtxSetFlags_v2},
+    {"cuDeviceSetGraphMemAttribute", (void *)cuDeviceSetGraphMemAttribute},
+    {"cuDeviceSetMemPool", (void *)cuDeviceSetMemPool},
+    {"cuDeviceTotalMem", (void *)cuDeviceTotalMem_v2},
+    {"cuDeviceTotalMem_v2", (void *)cuDeviceTotalMem_v2},
+    {"cuDriverGetVersion", (void *)cuDriverGetVersion},
     {"cuEventCreate", (void *)cuEventCreate},
+    {"cuEventDestroy", (void *)cuEventDestroy_v2},
+    {"cuEventDestroy_v2", (void *)cuEventDestroy_v2},
+    {"cuEventElapsedTime", (void *)cuEventElapsedTime_v2},
+    {"cuEventElapsedTime_v2", (void *)cuEventElapsedTime_v2},
+    {"cuEventQuery", (void *)cuEventQuery},
     {"cuEventRecord", (void *)cuEventRecord},
     {"cuEventRecordWithFlags", (void *)cuEventRecordWithFlags},
-    {"cuEventQuery", (void *)cuEventQuery},
+    {"cuEventRecordWithFlags_ptsz", (void *)cuEventRecordWithFlags},
+    {"cuEventRecord_ptsz", (void *)cuEventRecord},
     {"cuEventSynchronize", (void *)cuEventSynchronize},
-    {"cuEventDestroy_v2", (void *)cuEventDestroy_v2},
-    {"cuEventElapsedTime_v2", (void *)cuEventElapsedTime_v2},
-    {"cuImportExternalMemory", (void *)cuImportExternalMemory},
     {"cuExternalMemoryGetMappedBuffer",
      (void *)cuExternalMemoryGetMappedBuffer},
     {"cuExternalMemoryGetMappedMipmappedArray",
      (void *)cuExternalMemoryGetMappedMipmappedArray},
-    {"cuDestroyExternalMemory", (void *)cuDestroyExternalMemory},
-    {"cuImportExternalSemaphore", (void *)cuImportExternalSemaphore},
-    {"cuSignalExternalSemaphoresAsync",
-     (void *)cuSignalExternalSemaphoresAsync},
-    {"cuWaitExternalSemaphoresAsync", (void *)cuWaitExternalSemaphoresAsync},
-    {"cuDestroyExternalSemaphore", (void *)cuDestroyExternalSemaphore},
-    {"cuStreamWaitValue32_v2", (void *)cuStreamWaitValue32_v2},
-    {"cuStreamWaitValue64_v2", (void *)cuStreamWaitValue64_v2},
-    {"cuStreamWriteValue32_v2", (void *)cuStreamWriteValue32_v2},
-    {"cuStreamWriteValue64_v2", (void *)cuStreamWriteValue64_v2},
-    {"cuStreamBatchMemOp_v2", (void *)cuStreamBatchMemOp_v2},
+    {"cuFlushGPUDirectRDMAWrites", (void *)cuFlushGPUDirectRDMAWrites},
     {"cuFuncGetAttribute", (void *)cuFuncGetAttribute},
-    {"cuFuncSetAttribute", (void *)cuFuncSetAttribute},
-    {"cuFuncSetCacheConfig", (void *)cuFuncSetCacheConfig},
     {"cuFuncGetModule", (void *)cuFuncGetModule},
     {"cuFuncGetName", (void *)cuFuncGetName},
     {"cuFuncGetParamInfo", (void *)cuFuncGetParamInfo},
-    {"cuLaunchKernel", (void *)cuLaunchKernel},
-    {"cuLaunchKernelEx", (void *)cuLaunchKernelEx},
-    {"cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel},
-    {"cuLaunchHostFunc", (void *)cuLaunchHostFunc},
+    {"cuFuncSetAttribute", (void *)cuFuncSetAttribute},
     {"cuFuncSetBlockShape", (void *)cuFuncSetBlockShape},
-    {"cuFuncSetSharedSize", (void *)cuFuncSetSharedSize},
-    {"cuParamSetSize", (void *)cuParamSetSize},
-    {"cuParamSeti", (void *)cuParamSeti},
-    {"cuParamSetf", (void *)cuParamSetf},
-    {"cuParamSetv", (void *)cuParamSetv},
-    {"cuLaunch", (void *)cuLaunch},
-    {"cuLaunchGrid", (void *)cuLaunchGrid},
-    {"cuLaunchGridAsync", (void *)cuLaunchGridAsync},
-    {"cuLaunchCooperativeKernelMultiDevice",
-     (void *)cuLaunchCooperativeKernelMultiDevice},
-    {"cuParamSetTexRef", (void *)cuParamSetTexRef},
+    {"cuFuncSetCacheConfig", (void *)cuFuncSetCacheConfig},
     {"cuFuncSetSharedMemConfig", (void *)cuFuncSetSharedMemConfig},
-    {"cuGraphCreate", (void *)cuGraphCreate},
-    {"cuGraphAddKernelNode_v2", (void *)cuGraphAddKernelNode_v2},
-    {"cuGraphKernelNodeGetParams_v2", (void *)cuGraphKernelNodeGetParams_v2},
-    {"cuGraphKernelNodeSetParams_v2", (void *)cuGraphKernelNodeSetParams_v2},
-    {"cuGraphAddMemcpyNode", (void *)cuGraphAddMemcpyNode},
-    {"cuGraphMemcpyNodeGetParams", (void *)cuGraphMemcpyNodeGetParams},
-    {"cuGraphMemcpyNodeSetParams", (void *)cuGraphMemcpyNodeSetParams},
-    {"cuGraphAddMemsetNode", (void *)cuGraphAddMemsetNode},
-    {"cuGraphMemsetNodeGetParams", (void *)cuGraphMemsetNodeGetParams},
-    {"cuGraphMemsetNodeSetParams", (void *)cuGraphMemsetNodeSetParams},
-    {"cuGraphAddHostNode", (void *)cuGraphAddHostNode},
-    {"cuGraphHostNodeGetParams", (void *)cuGraphHostNodeGetParams},
-    {"cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams},
+    {"cuFuncSetSharedSize", (void *)cuFuncSetSharedSize},
+    {"cuGetErrorName", (void *)cuGetErrorName},
+    {"cuGetErrorString", (void *)cuGetErrorString},
+    {"cuGraphAddBatchMemOpNode", (void *)cuGraphAddBatchMemOpNode},
     {"cuGraphAddChildGraphNode", (void *)cuGraphAddChildGraphNode},
-    {"cuGraphChildGraphNodeGetGraph", (void *)cuGraphChildGraphNodeGetGraph},
+#if CUDA_VERSION >= 12030
+    {"cuGraphAddDependencies", (void *)cuGraphAddDependencies_v2},
+#endif
+    {"cuGraphAddDependencies_v2", (void *)cuGraphAddDependencies_v2},
     {"cuGraphAddEmptyNode", (void *)cuGraphAddEmptyNode},
     {"cuGraphAddEventRecordNode", (void *)cuGraphAddEventRecordNode},
-    {"cuGraphEventRecordNodeGetEvent", (void *)cuGraphEventRecordNodeGetEvent},
-    {"cuGraphEventRecordNodeSetEvent", (void *)cuGraphEventRecordNodeSetEvent},
     {"cuGraphAddEventWaitNode", (void *)cuGraphAddEventWaitNode},
-    {"cuGraphEventWaitNodeGetEvent", (void *)cuGraphEventWaitNodeGetEvent},
-    {"cuGraphEventWaitNodeSetEvent", (void *)cuGraphEventWaitNodeSetEvent},
     {"cuGraphAddExternalSemaphoresSignalNode",
      (void *)cuGraphAddExternalSemaphoresSignalNode},
-    {"cuGraphExternalSemaphoresSignalNodeGetParams",
-     (void *)cuGraphExternalSemaphoresSignalNodeGetParams},
-    {"cuGraphExternalSemaphoresSignalNodeSetParams",
-     (void *)cuGraphExternalSemaphoresSignalNodeSetParams},
     {"cuGraphAddExternalSemaphoresWaitNode",
      (void *)cuGraphAddExternalSemaphoresWaitNode},
-    {"cuGraphExternalSemaphoresWaitNodeGetParams",
-     (void *)cuGraphExternalSemaphoresWaitNodeGetParams},
-    {"cuGraphExternalSemaphoresWaitNodeSetParams",
-     (void *)cuGraphExternalSemaphoresWaitNodeSetParams},
-    {"cuGraphAddBatchMemOpNode", (void *)cuGraphAddBatchMemOpNode},
+    {"cuGraphAddHostNode", (void *)cuGraphAddHostNode},
+    {"cuGraphAddKernelNode", (void *)cuGraphAddKernelNode_v2},
+    {"cuGraphAddKernelNode_v2", (void *)cuGraphAddKernelNode_v2},
+    {"cuGraphAddMemAllocNode", (void *)cuGraphAddMemAllocNode},
+    {"cuGraphAddMemFreeNode", (void *)cuGraphAddMemFreeNode},
+    {"cuGraphAddMemcpyNode", (void *)cuGraphAddMemcpyNode},
+    {"cuGraphAddMemsetNode", (void *)cuGraphAddMemsetNode},
     {"cuGraphBatchMemOpNodeGetParams", (void *)cuGraphBatchMemOpNodeGetParams},
     {"cuGraphBatchMemOpNodeSetParams", (void *)cuGraphBatchMemOpNodeSetParams},
+    {"cuGraphChildGraphNodeGetGraph", (void *)cuGraphChildGraphNodeGetGraph},
+    {"cuGraphClone", (void *)cuGraphClone},
+    {"cuGraphConditionalHandleCreate", (void *)cuGraphConditionalHandleCreate},
+    {"cuGraphCreate", (void *)cuGraphCreate},
+    {"cuGraphDebugDotPrint", (void *)cuGraphDebugDotPrint},
+    {"cuGraphDestroy", (void *)cuGraphDestroy},
+    {"cuGraphDestroyNode", (void *)cuGraphDestroyNode},
+    {"cuGraphEventRecordNodeGetEvent", (void *)cuGraphEventRecordNodeGetEvent},
+    {"cuGraphEventRecordNodeSetEvent", (void *)cuGraphEventRecordNodeSetEvent},
+    {"cuGraphEventWaitNodeGetEvent", (void *)cuGraphEventWaitNodeGetEvent},
+    {"cuGraphEventWaitNodeSetEvent", (void *)cuGraphEventWaitNodeSetEvent},
     {"cuGraphExecBatchMemOpNodeSetParams",
      (void *)cuGraphExecBatchMemOpNodeSetParams},
-    {"cuGraphAddMemAllocNode", (void *)cuGraphAddMemAllocNode},
-    {"cuGraphMemAllocNodeGetParams", (void *)cuGraphMemAllocNodeGetParams},
-    {"cuGraphAddMemFreeNode", (void *)cuGraphAddMemFreeNode},
-    {"cuGraphMemFreeNodeGetParams", (void *)cuGraphMemFreeNodeGetParams},
-    {"cuDeviceGraphMemTrim", (void *)cuDeviceGraphMemTrim},
-    {"cuDeviceGetGraphMemAttribute", (void *)cuDeviceGetGraphMemAttribute},
-    {"cuDeviceSetGraphMemAttribute", (void *)cuDeviceSetGraphMemAttribute},
-    {"cuGraphClone", (void *)cuGraphClone},
-    {"cuGraphNodeFindInClone", (void *)cuGraphNodeFindInClone},
-    {"cuGraphNodeGetType", (void *)cuGraphNodeGetType},
-#if CUDA_VERSION >= 13010
-    {"cuGraphNodeGetContainingGraph", (void *)cuGraphNodeGetContainingGraph},
-#endif
-#if CUDA_VERSION >= 13010
-    {"cuGraphNodeGetLocalId", (void *)cuGraphNodeGetLocalId},
-#endif
-#if CUDA_VERSION >= 13010
-    {"cuGraphNodeGetToolsId", (void *)cuGraphNodeGetToolsId},
-#endif
-#if CUDA_VERSION >= 13010
-    {"cuGraphGetId", (void *)cuGraphGetId},
-#endif
-#if CUDA_VERSION >= 13010
-    {"cuGraphExecGetId", (void *)cuGraphExecGetId},
-#endif
-    {"cuGraphGetNodes", (void *)cuGraphGetNodes},
-    {"cuGraphGetRootNodes", (void *)cuGraphGetRootNodes},
-    {"cuGraphGetEdges_v2", (void *)cuGraphGetEdges_v2},
-    {"cuGraphNodeGetDependencies_v2", (void *)cuGraphNodeGetDependencies_v2},
-    {"cuGraphNodeGetDependentNodes_v2",
-     (void *)cuGraphNodeGetDependentNodes_v2},
-    {"cuGraphDestroyNode", (void *)cuGraphDestroyNode},
-    {"cuGraphInstantiateWithFlags", (void *)cuGraphInstantiateWithFlags},
-    {"cuGraphInstantiateWithParams", (void *)cuGraphInstantiateWithParams},
-    {"cuGraphExecGetFlags", (void *)cuGraphExecGetFlags},
-    {"cuGraphExecKernelNodeSetParams_v2",
-     (void *)cuGraphExecKernelNodeSetParams_v2},
-    {"cuGraphExecMemcpyNodeSetParams", (void *)cuGraphExecMemcpyNodeSetParams},
-    {"cuGraphExecMemsetNodeSetParams", (void *)cuGraphExecMemsetNodeSetParams},
-    {"cuGraphExecHostNodeSetParams", (void *)cuGraphExecHostNodeSetParams},
     {"cuGraphExecChildGraphNodeSetParams",
      (void *)cuGraphExecChildGraphNodeSetParams},
+    {"cuGraphExecDestroy", (void *)cuGraphExecDestroy},
     {"cuGraphExecEventRecordNodeSetEvent",
      (void *)cuGraphExecEventRecordNodeSetEvent},
     {"cuGraphExecEventWaitNodeSetEvent",
@@ -8050,108 +11142,107 @@ std::unordered_map<std::string, void *> functionMap = {
      (void *)cuGraphExecExternalSemaphoresSignalNodeSetParams},
     {"cuGraphExecExternalSemaphoresWaitNodeSetParams",
      (void *)cuGraphExecExternalSemaphoresWaitNodeSetParams},
-    {"cuGraphNodeSetEnabled", (void *)cuGraphNodeSetEnabled},
-    {"cuGraphNodeGetEnabled", (void *)cuGraphNodeGetEnabled},
-    {"cuGraphUpload", (void *)cuGraphUpload},
-    {"cuGraphLaunch", (void *)cuGraphLaunch},
-    {"cuGraphExecDestroy", (void *)cuGraphExecDestroy},
-    {"cuGraphDestroy", (void *)cuGraphDestroy},
-    {"cuGraphExecUpdate_v2", (void *)cuGraphExecUpdate_v2},
-    {"cuGraphKernelNodeCopyAttributes",
-     (void *)cuGraphKernelNodeCopyAttributes},
-    {"cuGraphKernelNodeGetAttribute", (void *)cuGraphKernelNodeGetAttribute},
-    {"cuGraphKernelNodeSetAttribute", (void *)cuGraphKernelNodeSetAttribute},
-    {"cuGraphDebugDotPrint", (void *)cuGraphDebugDotPrint},
-    {"cuUserObjectRetain", (void *)cuUserObjectRetain},
-    {"cuUserObjectRelease", (void *)cuUserObjectRelease},
-    {"cuGraphRetainUserObject", (void *)cuGraphRetainUserObject},
-    {"cuGraphReleaseUserObject", (void *)cuGraphReleaseUserObject},
-#if CUDA_VERSION >= 12020
-    {"cuGraphNodeSetParams", (void *)cuGraphNodeSetParams},
+    {"cuGraphExecGetFlags", (void *)cuGraphExecGetFlags},
+#if CUDA_VERSION >= 13010
+    {"cuGraphExecGetId", (void *)cuGraphExecGetId},
 #endif
+    {"cuGraphExecHostNodeSetParams", (void *)cuGraphExecHostNodeSetParams},
+    {"cuGraphExecKernelNodeSetParams",
+     (void *)cuGraphExecKernelNodeSetParams_v2},
+    {"cuGraphExecKernelNodeSetParams_v2",
+     (void *)cuGraphExecKernelNodeSetParams_v2},
+    {"cuGraphExecMemcpyNodeSetParams", (void *)cuGraphExecMemcpyNodeSetParams},
+    {"cuGraphExecMemsetNodeSetParams", (void *)cuGraphExecMemsetNodeSetParams},
 #if CUDA_VERSION >= 12020
     {"cuGraphExecNodeSetParams", (void *)cuGraphExecNodeSetParams},
 #endif
-    {"cuOccupancyMaxActiveBlocksPerMultiprocessor",
-     (void *)cuOccupancyMaxActiveBlocksPerMultiprocessor},
-    {"cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
-     (void *)cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags},
-    {"cuOccupancyMaxPotentialBlockSize",
-     (void *)cuOccupancyMaxPotentialBlockSize},
-    {"cuOccupancyMaxPotentialBlockSizeWithFlags",
-     (void *)cuOccupancyMaxPotentialBlockSizeWithFlags},
-    {"cuOccupancyAvailableDynamicSMemPerBlock",
-     (void *)cuOccupancyAvailableDynamicSMemPerBlock},
-    {"cuOccupancyMaxPotentialClusterSize",
-     (void *)cuOccupancyMaxPotentialClusterSize},
-    {"cuOccupancyMaxActiveClusters", (void *)cuOccupancyMaxActiveClusters},
-    {"cuTexRefSetArray", (void *)cuTexRefSetArray},
-    {"cuTexRefSetMipmappedArray", (void *)cuTexRefSetMipmappedArray},
-    {"cuTexRefSetAddress_v2", (void *)cuTexRefSetAddress_v2},
-    {"cuTexRefSetAddress2D_v3", (void *)cuTexRefSetAddress2D_v3},
-    {"cuTexRefSetFormat", (void *)cuTexRefSetFormat},
-    {"cuTexRefSetAddressMode", (void *)cuTexRefSetAddressMode},
-    {"cuTexRefSetFilterMode", (void *)cuTexRefSetFilterMode},
-    {"cuTexRefSetMipmapFilterMode", (void *)cuTexRefSetMipmapFilterMode},
-    {"cuTexRefSetMipmapLevelBias", (void *)cuTexRefSetMipmapLevelBias},
-    {"cuTexRefSetMipmapLevelClamp", (void *)cuTexRefSetMipmapLevelClamp},
-    {"cuTexRefSetMaxAnisotropy", (void *)cuTexRefSetMaxAnisotropy},
-    {"cuTexRefSetBorderColor", (void *)cuTexRefSetBorderColor},
-    {"cuTexRefSetFlags", (void *)cuTexRefSetFlags},
-    {"cuTexRefGetAddress_v2", (void *)cuTexRefGetAddress_v2},
-    {"cuTexRefGetArray", (void *)cuTexRefGetArray},
-    {"cuTexRefGetMipmappedArray", (void *)cuTexRefGetMipmappedArray},
-    {"cuTexRefGetAddressMode", (void *)cuTexRefGetAddressMode},
-    {"cuTexRefGetFilterMode", (void *)cuTexRefGetFilterMode},
-    {"cuTexRefGetFormat", (void *)cuTexRefGetFormat},
-    {"cuTexRefGetMipmapFilterMode", (void *)cuTexRefGetMipmapFilterMode},
-    {"cuTexRefGetMipmapLevelBias", (void *)cuTexRefGetMipmapLevelBias},
-    {"cuTexRefGetMipmapLevelClamp", (void *)cuTexRefGetMipmapLevelClamp},
-    {"cuTexRefGetMaxAnisotropy", (void *)cuTexRefGetMaxAnisotropy},
-    {"cuTexRefGetBorderColor", (void *)cuTexRefGetBorderColor},
-    {"cuTexRefGetFlags", (void *)cuTexRefGetFlags},
-    {"cuTexRefCreate", (void *)cuTexRefCreate},
-    {"cuTexRefDestroy", (void *)cuTexRefDestroy},
-    {"cuSurfRefSetArray", (void *)cuSurfRefSetArray},
-    {"cuSurfRefGetArray", (void *)cuSurfRefGetArray},
-    {"cuTexObjectCreate", (void *)cuTexObjectCreate},
-    {"cuTexObjectDestroy", (void *)cuTexObjectDestroy},
-    {"cuTexObjectGetResourceDesc", (void *)cuTexObjectGetResourceDesc},
-    {"cuTexObjectGetTextureDesc", (void *)cuTexObjectGetTextureDesc},
-    {"cuTexObjectGetResourceViewDesc", (void *)cuTexObjectGetResourceViewDesc},
-    {"cuSurfObjectCreate", (void *)cuSurfObjectCreate},
-    {"cuSurfObjectDestroy", (void *)cuSurfObjectDestroy},
-    {"cuSurfObjectGetResourceDesc", (void *)cuSurfObjectGetResourceDesc},
-#if CUDA_VERSION >= 12000
-    {"cuTensorMapEncodeTiled", (void *)cuTensorMapEncodeTiled},
+    {"cuGraphExecUpdate", (void *)cuGraphExecUpdate},
+    {"cuGraphExecUpdate_v2", (void *)cuGraphExecUpdate_v2},
+    {"cuGraphExternalSemaphoresSignalNodeGetParams",
+     (void *)cuGraphExternalSemaphoresSignalNodeGetParams},
+    {"cuGraphExternalSemaphoresSignalNodeSetParams",
+     (void *)cuGraphExternalSemaphoresSignalNodeSetParams},
+    {"cuGraphExternalSemaphoresWaitNodeGetParams",
+     (void *)cuGraphExternalSemaphoresWaitNodeGetParams},
+    {"cuGraphExternalSemaphoresWaitNodeSetParams",
+     (void *)cuGraphExternalSemaphoresWaitNodeSetParams},
+#if CUDA_VERSION >= 12030
+    {"cuGraphGetEdges", (void *)cuGraphGetEdges_v2},
 #endif
-#if CUDA_VERSION >= 12000
-    {"cuTensorMapEncodeIm2col", (void *)cuTensorMapEncodeIm2col},
+    {"cuGraphGetEdges_v2", (void *)cuGraphGetEdges_v2},
+#if CUDA_VERSION >= 13010
+    {"cuGraphGetId", (void *)cuGraphGetId},
 #endif
-#if CUDA_VERSION >= 12000
-    {"cuTensorMapReplaceAddress", (void *)cuTensorMapReplaceAddress},
+    {"cuGraphGetNodes", (void *)cuGraphGetNodes},
+    {"cuGraphGetRootNodes", (void *)cuGraphGetRootNodes},
+    {"cuGraphHostNodeGetParams", (void *)cuGraphHostNodeGetParams},
+    {"cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams},
+    {"cuGraphInstantiateWithFlags", (void *)cuGraphInstantiateWithFlags},
+    {"cuGraphInstantiateWithParams", (void *)cuGraphInstantiateWithParams},
+    {"cuGraphInstantiateWithParams_ptsz", (void *)cuGraphInstantiateWithParams},
+    {"cuGraphInstantiate_v2", (void *)cuGraphInstantiate_v2},
+    {"cuGraphKernelNodeCopyAttributes",
+     (void *)cuGraphKernelNodeCopyAttributes},
+    {"cuGraphKernelNodeGetAttribute", (void *)cuGraphKernelNodeGetAttribute},
+    {"cuGraphKernelNodeGetParams", (void *)cuGraphKernelNodeGetParams_v2},
+    {"cuGraphKernelNodeGetParams_v2", (void *)cuGraphKernelNodeGetParams_v2},
+    {"cuGraphKernelNodeSetAttribute", (void *)cuGraphKernelNodeSetAttribute},
+    {"cuGraphKernelNodeSetParams", (void *)cuGraphKernelNodeSetParams_v2},
+    {"cuGraphKernelNodeSetParams_v2", (void *)cuGraphKernelNodeSetParams_v2},
+    {"cuGraphLaunch", (void *)cuGraphLaunch},
+    {"cuGraphLaunch_ptsz", (void *)cuGraphLaunch},
+    {"cuGraphMemAllocNodeGetParams", (void *)cuGraphMemAllocNodeGetParams},
+    {"cuGraphMemFreeNodeGetParams", (void *)cuGraphMemFreeNodeGetParams},
+    {"cuGraphMemcpyNodeGetParams", (void *)cuGraphMemcpyNodeGetParams},
+    {"cuGraphMemcpyNodeSetParams", (void *)cuGraphMemcpyNodeSetParams},
+    {"cuGraphMemsetNodeGetParams", (void *)cuGraphMemsetNodeGetParams},
+    {"cuGraphMemsetNodeSetParams", (void *)cuGraphMemsetNodeSetParams},
+    {"cuGraphNodeFindInClone", (void *)cuGraphNodeFindInClone},
+#if CUDA_VERSION >= 13010
+    {"cuGraphNodeGetContainingGraph", (void *)cuGraphNodeGetContainingGraph},
 #endif
-    {"cuDeviceCanAccessPeer", (void *)cuDeviceCanAccessPeer},
-    {"cuCtxEnablePeerAccess", (void *)cuCtxEnablePeerAccess},
-    {"cuCtxDisablePeerAccess", (void *)cuCtxDisablePeerAccess},
-    {"cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute},
-    {"cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource},
-    {"cuGraphicsSubResourceGetMappedArray",
-     (void *)cuGraphicsSubResourceGetMappedArray},
+#if CUDA_VERSION >= 12030
+    {"cuGraphNodeGetDependencies", (void *)cuGraphNodeGetDependencies_v2},
+#endif
+    {"cuGraphNodeGetDependencies_v2", (void *)cuGraphNodeGetDependencies_v2},
+#if CUDA_VERSION >= 12030
+    {"cuGraphNodeGetDependentNodes", (void *)cuGraphNodeGetDependentNodes_v2},
+#endif
+    {"cuGraphNodeGetDependentNodes_v2",
+     (void *)cuGraphNodeGetDependentNodes_v2},
+    {"cuGraphNodeGetEnabled", (void *)cuGraphNodeGetEnabled},
+#if CUDA_VERSION >= 13010
+    {"cuGraphNodeGetLocalId", (void *)cuGraphNodeGetLocalId},
+#endif
+#if CUDA_VERSION >= 13010
+    {"cuGraphNodeGetToolsId", (void *)cuGraphNodeGetToolsId},
+#endif
+    {"cuGraphNodeGetType", (void *)cuGraphNodeGetType},
+    {"cuGraphNodeSetEnabled", (void *)cuGraphNodeSetEnabled},
+#if CUDA_VERSION >= 12020
+    {"cuGraphNodeSetParams", (void *)cuGraphNodeSetParams},
+#endif
+    {"cuGraphReleaseUserObject", (void *)cuGraphReleaseUserObject},
+#if CUDA_VERSION >= 12030
+    {"cuGraphRemoveDependencies", (void *)cuGraphRemoveDependencies_v2},
+#endif
+    {"cuGraphRemoveDependencies_v2", (void *)cuGraphRemoveDependencies_v2},
+    {"cuGraphRetainUserObject", (void *)cuGraphRetainUserObject},
+    {"cuGraphUpload", (void *)cuGraphUpload},
+    {"cuGraphUpload_ptsz", (void *)cuGraphUpload},
+    {"cuGraphicsMapResources", (void *)cuGraphicsMapResources},
+    {"cuGraphicsMapResources_ptsz", (void *)cuGraphicsMapResources},
     {"cuGraphicsResourceGetMappedMipmappedArray",
      (void *)cuGraphicsResourceGetMappedMipmappedArray},
     {"cuGraphicsResourceGetMappedPointer_v2",
      (void *)cuGraphicsResourceGetMappedPointer_v2},
     {"cuGraphicsResourceSetMapFlags_v2",
      (void *)cuGraphicsResourceSetMapFlags_v2},
-    {"cuGraphicsMapResources", (void *)cuGraphicsMapResources},
+    {"cuGraphicsSubResourceGetMappedArray",
+     (void *)cuGraphicsSubResourceGetMappedArray},
     {"cuGraphicsUnmapResources", (void *)cuGraphicsUnmapResources},
-#if CUDA_VERSION >= 12010
-    {"cuCoredumpGetAttributeGlobal", (void *)cuCoredumpGetAttributeGlobal},
-#endif
-#if CUDA_VERSION >= 12010
-    {"cuCoredumpSetAttributeGlobal", (void *)cuCoredumpSetAttributeGlobal},
-#endif
+    {"cuGraphicsUnmapResources_ptsz", (void *)cuGraphicsUnmapResources},
+    {"cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource},
 #if CUDA_VERSION >= 12040
     {"cuGreenCtxCreate", (void *)cuGreenCtxCreate},
 #endif
@@ -8159,50 +11250,64 @@ std::unordered_map<std::string, void *> functionMap = {
     {"cuGreenCtxDestroy", (void *)cuGreenCtxDestroy},
 #endif
 #if CUDA_VERSION >= 12040
-    {"cuCtxFromGreenCtx", (void *)cuCtxFromGreenCtx},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuDeviceGetDevResource", (void *)cuDeviceGetDevResource},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuCtxGetDevResource", (void *)cuCtxGetDevResource},
-#endif
-#if CUDA_VERSION >= 12040
     {"cuGreenCtxGetDevResource", (void *)cuGreenCtxGetDevResource},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuDevSmResourceSplitByCount", (void *)cuDevSmResourceSplitByCount},
-#endif
-#if CUDA_VERSION >= 13010
-    {"cuDevSmResourceSplit", (void *)cuDevSmResourceSplit},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuDevResourceGenerateDesc", (void *)cuDevResourceGenerateDesc},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuGreenCtxRecordEvent", (void *)cuGreenCtxRecordEvent},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuGreenCtxWaitEvent", (void *)cuGreenCtxWaitEvent},
-#endif
-#if CUDA_VERSION >= 12040
-    {"cuStreamGetGreenCtx", (void *)cuStreamGetGreenCtx},
-#endif
-#if CUDA_VERSION >= 12050
-    {"cuGreenCtxStreamCreate", (void *)cuGreenCtxStreamCreate},
 #endif
 #if CUDA_VERSION >= 13000
     {"cuGreenCtxGetId", (void *)cuGreenCtxGetId},
 #endif
-#if CUDA_VERSION >= 13010
-    {"cuStreamGetDevResource", (void *)cuStreamGetDevResource},
+#if CUDA_VERSION >= 12040
+    {"cuGreenCtxRecordEvent", (void *)cuGreenCtxRecordEvent},
 #endif
-#if CUDA_VERSION >= 12090
-    {"cuLogsRegisterCallback", (void *)cuLogsRegisterCallback},
+#if CUDA_VERSION >= 12050
+    {"cuGreenCtxStreamCreate", (void *)cuGreenCtxStreamCreate},
 #endif
-#if CUDA_VERSION >= 12090
-    {"cuLogsUnregisterCallback", (void *)cuLogsUnregisterCallback},
+#if CUDA_VERSION >= 12040
+    {"cuGreenCtxWaitEvent", (void *)cuGreenCtxWaitEvent},
 #endif
+    {"cuImportExternalMemory", (void *)cuImportExternalMemory},
+    {"cuImportExternalSemaphore", (void *)cuImportExternalSemaphore},
+    {"cuInit", (void *)cuInit},
+    {"cuIpcCloseMemHandle", (void *)cuIpcCloseMemHandle},
+    {"cuIpcGetEventHandle", (void *)cuIpcGetEventHandle},
+    {"cuIpcGetMemHandle", (void *)cuIpcGetMemHandle},
+    {"cuIpcOpenEventHandle", (void *)cuIpcOpenEventHandle},
+    {"cuIpcOpenMemHandle", (void *)cuIpcOpenMemHandle_v2},
+    {"cuIpcOpenMemHandle_v2", (void *)cuIpcOpenMemHandle_v2},
+    {"cuKernelGetAttribute", (void *)cuKernelGetAttribute},
+    {"cuKernelGetFunction", (void *)cuKernelGetFunction},
+    {"cuKernelGetLibrary", (void *)cuKernelGetLibrary},
+    {"cuKernelGetName", (void *)cuKernelGetName},
+    {"cuKernelGetParamInfo", (void *)cuKernelGetParamInfo},
+    {"cuKernelSetAttribute", (void *)cuKernelSetAttribute},
+    {"cuKernelSetCacheConfig", (void *)cuKernelSetCacheConfig},
+    {"cuLaunch", (void *)cuLaunch},
+    {"cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel},
+    {"cuLaunchCooperativeKernelMultiDevice",
+     (void *)cuLaunchCooperativeKernelMultiDevice},
+    {"cuLaunchCooperativeKernel_ptsz", (void *)cuLaunchCooperativeKernel},
+    {"cuLaunchGrid", (void *)cuLaunchGrid},
+    {"cuLaunchGridAsync", (void *)cuLaunchGridAsync},
+    {"cuLaunchHostFunc", (void *)cuLaunchHostFunc},
+    {"cuLaunchHostFunc_ptsz", (void *)cuLaunchHostFunc},
+    {"cuLaunchKernel", (void *)cuLaunchKernel},
+    {"cuLaunchKernelEx", (void *)cuLaunchKernelEx},
+    {"cuLaunchKernelEx_ptsz", (void *)cuLaunchKernelEx},
+    {"cuLaunchKernel_ptsz", (void *)cuLaunchKernel},
+    {"cuLibraryGetGlobal", (void *)cuLibraryGetGlobal},
+    {"cuLibraryGetKernel", (void *)cuLibraryGetKernel},
+    {"cuLibraryGetManaged", (void *)cuLibraryGetManaged},
+    {"cuLibraryGetModule", (void *)cuLibraryGetModule},
+    {"cuLibraryGetUnifiedFunction", (void *)cuLibraryGetUnifiedFunction},
+    {"cuLibraryLoadData", (void *)cuLibraryLoadData},
+    {"cuLibraryUnload", (void *)cuLibraryUnload},
+    {"cuLinkAddData", (void *)cuLinkAddData_v2},
+    {"cuLinkAddData_v2", (void *)cuLinkAddData_v2},
+    {"cuLinkAddFile", (void *)cuLinkAddFile_v2},
+    {"cuLinkAddFile_v2", (void *)cuLinkAddFile_v2},
+    {"cuLinkComplete", (void *)cuLinkComplete},
+    {"cuLinkCreate", (void *)cuLinkCreate_v2},
+    {"cuLinkCreate_v2", (void *)cuLinkCreate_v2},
+    {"cuLinkDestroy", (void *)cuLinkDestroy},
 #if CUDA_VERSION >= 12090
     {"cuLogsCurrent", (void *)cuLogsCurrent},
 #endif
@@ -8212,64 +11317,321 @@ std::unordered_map<std::string, void *> functionMap = {
 #if CUDA_VERSION >= 12090
     {"cuLogsDumpToMemory", (void *)cuLogsDumpToMemory},
 #endif
-    {"cuGraphInstantiate_v2", (void *)cuGraphInstantiate_v2},
-    {"cuGraphExecUpdate", (void *)cuGraphExecUpdate},
-    {"cuCtxDestroy", (void *)cuCtxDestroy_v2},
-    {"cuModuleGetGlobal", (void *)cuModuleGetGlobal_v2},
+#if CUDA_VERSION >= 12090
+    {"cuLogsRegisterCallback", (void *)cuLogsRegisterCallback},
+#endif
+#if CUDA_VERSION >= 12090
+    {"cuLogsUnregisterCallback", (void *)cuLogsUnregisterCallback},
+#endif
+    {"cuMemAddressFree", (void *)cuMemAddressFree},
+    {"cuMemAddressReserve", (void *)cuMemAddressReserve},
+    {"cuMemAdvise", (void *)cuMemAdvise},
+#if CUDA_VERSION >= 12020
+    {"cuMemAdvise_v2", (void *)cuMemAdvise_v2},
+#endif
     {"cuMemAlloc", (void *)cuMemAlloc_v2},
+    {"cuMemAllocAsync", (void *)cuMemAllocAsync},
+    {"cuMemAllocAsync_ptsz", (void *)cuMemAllocAsync},
+    {"cuMemAllocFromPoolAsync", (void *)cuMemAllocFromPoolAsync},
+    {"cuMemAllocFromPoolAsync_ptsz", (void *)cuMemAllocFromPoolAsync},
+    {"cuMemAllocHost", (void *)cuMemAllocHost_v2},
+    {"cuMemAllocHost_v2", (void *)cuMemAllocHost_v2},
+    {"cuMemAllocManaged", (void *)cuMemAllocManaged},
     {"cuMemAllocPitch", (void *)cuMemAllocPitch_v2},
+    {"cuMemAllocPitch_v2", (void *)cuMemAllocPitch_v2},
+    {"cuMemAlloc_v2", (void *)cuMemAlloc_v2},
+    {"cuMemCreate", (void *)cuMemCreate},
+    {"cuMemExportToShareableHandle", (void *)cuMemExportToShareableHandle},
+    {"cuMemFree", (void *)cuMemFree_v2},
+    {"cuMemFreeAsync", (void *)cuMemFreeAsync},
+    {"cuMemFreeAsync_ptsz", (void *)cuMemFreeAsync},
+    {"cuMemFreeHost", (void *)cuMemFreeHost},
+    {"cuMemFree_v2", (void *)cuMemFree_v2},
+    {"cuMemGetAccess", (void *)cuMemGetAccess},
+    {"cuMemGetAddressRange", (void *)cuMemGetAddressRange_v2},
+    {"cuMemGetAddressRange_v2", (void *)cuMemGetAddressRange_v2},
+    {"cuMemGetAllocationGranularity", (void *)cuMemGetAllocationGranularity},
+    {"cuMemGetAllocationPropertiesFromHandle",
+     (void *)cuMemGetAllocationPropertiesFromHandle},
+    {"cuMemGetHandleForAddressRange", (void *)cuMemGetHandleForAddressRange},
+    {"cuMemGetInfo", (void *)cuMemGetInfo_v2},
+    {"cuMemGetInfo_v2", (void *)cuMemGetInfo_v2},
+    {"cuMemHostAlloc", (void *)cuMemHostAlloc},
+    {"cuMemHostGetDevicePointer", (void *)cuMemHostGetDevicePointer_v2},
+    {"cuMemHostGetDevicePointer_v2", (void *)cuMemHostGetDevicePointer_v2},
+    {"cuMemHostGetFlags", (void *)cuMemHostGetFlags},
+    {"cuMemImportFromShareableHandle", (void *)cuMemImportFromShareableHandle},
+    {"cuMemMap", (void *)cuMemMap},
+    {"cuMemMapArrayAsync", (void *)cuMemMapArrayAsync},
+    {"cuMemMapArrayAsync_ptsz", (void *)cuMemMapArrayAsync},
+    {"cuMemPoolCreate", (void *)cuMemPoolCreate},
+    {"cuMemPoolDestroy", (void *)cuMemPoolDestroy},
+    {"cuMemPoolExportPointer", (void *)cuMemPoolExportPointer},
+    {"cuMemPoolExportToShareableHandle",
+     (void *)cuMemPoolExportToShareableHandle},
+    {"cuMemPoolGetAccess", (void *)cuMemPoolGetAccess},
+    {"cuMemPoolGetAttribute", (void *)cuMemPoolGetAttribute},
+    {"cuMemPoolImportFromShareableHandle",
+     (void *)cuMemPoolImportFromShareableHandle},
+    {"cuMemPoolImportPointer", (void *)cuMemPoolImportPointer},
+    {"cuMemPoolSetAccess", (void *)cuMemPoolSetAccess},
+    {"cuMemPoolSetAttribute", (void *)cuMemPoolSetAttribute},
+    {"cuMemPoolTrimTo", (void *)cuMemPoolTrimTo},
+    {"cuMemPrefetchAsync", (void *)cuMemPrefetchAsync},
+#if CUDA_VERSION >= 12020
+    {"cuMemPrefetchAsync_v2", (void *)cuMemPrefetchAsync_v2},
+#endif
+    {"cuMemRangeGetAttribute", (void *)cuMemRangeGetAttribute},
+    {"cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes},
+    {"cuMemRelease", (void *)cuMemRelease},
+    {"cuMemRetainAllocationHandle", (void *)cuMemRetainAllocationHandle},
+    {"cuMemSetAccess", (void *)cuMemSetAccess},
+    {"cuMemUnmap", (void *)cuMemUnmap},
+    {"cuMemcpy", (void *)cuMemcpy},
+    {"cuMemcpy2D", (void *)cuMemcpy2D_v2},
+    {"cuMemcpy2DAsync", (void *)cuMemcpy2DAsync_v2},
+    {"cuMemcpy2DAsync_ptsz", (void *)cuMemcpy2DAsync_v2},
+    {"cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2},
+    {"cuMemcpy2DUnaligned", (void *)cuMemcpy2DUnaligned_v2},
+    {"cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2},
+    {"cuMemcpy2D_v2", (void *)cuMemcpy2D_v2},
+    {"cuMemcpy3D", (void *)cuMemcpy3D_v2},
+    {"cuMemcpy3DAsync", (void *)cuMemcpy3DAsync_v2},
+    {"cuMemcpy3DAsync_ptsz", (void *)cuMemcpy3DAsync_v2},
+    {"cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2},
+    {"cuMemcpy3DPeer", (void *)cuMemcpy3DPeer},
+    {"cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync},
+    {"cuMemcpy3DPeerAsync_ptsz", (void *)cuMemcpy3DPeerAsync},
+    {"cuMemcpy3DPeer_ptds", (void *)cuMemcpy3DPeer},
+    {"cuMemcpy3D_v2", (void *)cuMemcpy3D_v2},
+    {"cuMemcpyAtoA", (void *)cuMemcpyAtoA_v2},
+    {"cuMemcpyAtoA_v2", (void *)cuMemcpyAtoA_v2},
+    {"cuMemcpyAtoD", (void *)cuMemcpyAtoD_v2},
+    {"cuMemcpyAtoD_v2", (void *)cuMemcpyAtoD_v2},
+    {"cuMemcpyAtoH", (void *)cuMemcpyAtoH_v2},
+    {"cuMemcpyAtoHAsync", (void *)cuMemcpyAtoHAsync_v2},
+    {"cuMemcpyAtoHAsync_v2", (void *)cuMemcpyAtoHAsync_v2},
+    {"cuMemcpyAtoHAsync_v2_ptsz", (void *)cuMemcpyAtoHAsync_v2},
+    {"cuMemcpyAtoH_v2", (void *)cuMemcpyAtoH_v2},
+    {"cuMemcpyAtoH_v2_ptds", (void *)cuMemcpyAtoH_v2},
+    {"cuMemcpyDtoA", (void *)cuMemcpyDtoA_v2},
+    {"cuMemcpyDtoA_v2", (void *)cuMemcpyDtoA_v2},
     {"cuMemcpyDtoD", (void *)cuMemcpyDtoD_v2},
     {"cuMemcpyDtoDAsync", (void *)cuMemcpyDtoDAsync_v2},
-    {"cuMemsetD8", (void *)cuMemsetD8_v2},
-    {"cuMemsetD2D8", (void *)cuMemsetD2D8_v2},
-    {"cuMemsetD2D16", (void *)cuMemsetD2D16_v2},
-    {"cuMemsetD2D32", (void *)cuMemsetD2D32_v2},
-    {"cuIpcOpenMemHandle", (void *)cuIpcOpenMemHandle_v2},
-    {"cuMemcpyPeer_ptds", (void *)cuMemcpyPeer},
+    {"cuMemcpyDtoDAsync_v2", (void *)cuMemcpyDtoDAsync_v2},
+    {"cuMemcpyDtoD_v2", (void *)cuMemcpyDtoD_v2},
+    {"cuMemcpyDtoH", (void *)cuMemcpyDtoH_v2},
+    {"cuMemcpyDtoHAsync", (void *)cuMemcpyDtoHAsync_v2},
+    {"cuMemcpyDtoHAsync_v2", (void *)cuMemcpyDtoHAsync_v2},
+    {"cuMemcpyDtoH_v2", (void *)cuMemcpyDtoH_v2},
+    {"cuMemcpyHtoA", (void *)cuMemcpyHtoA_v2},
+    {"cuMemcpyHtoAAsync", (void *)cuMemcpyHtoAAsync_v2},
+    {"cuMemcpyHtoAAsync_v2", (void *)cuMemcpyHtoAAsync_v2},
+    {"cuMemcpyHtoAAsync_v2_ptsz", (void *)cuMemcpyHtoAAsync_v2},
+    {"cuMemcpyHtoA_v2", (void *)cuMemcpyHtoA_v2},
+    {"cuMemcpyHtoA_v2_ptds", (void *)cuMemcpyHtoA_v2},
+    {"cuMemcpyHtoD", (void *)cuMemcpyHtoD_v2},
+    {"cuMemcpyHtoDAsync", (void *)cuMemcpyHtoDAsync_v2},
+    {"cuMemcpyHtoDAsync_v2", (void *)cuMemcpyHtoDAsync_v2},
+    {"cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2},
+    {"cuMemcpyPeer", (void *)cuMemcpyPeer},
+    {"cuMemcpyPeerAsync", (void *)cuMemcpyPeerAsync},
     {"cuMemcpyPeerAsync_ptsz", (void *)cuMemcpyPeerAsync},
-    {"cuMemsetD8Async_ptsz", (void *)cuMemsetD8Async},
+    {"cuMemcpyPeer_ptds", (void *)cuMemcpyPeer},
+    {"cuMemsetD16Async", (void *)cuMemsetD16Async},
     {"cuMemsetD16Async_ptsz", (void *)cuMemsetD16Async},
-    {"cuMemsetD32Async_ptsz", (void *)cuMemsetD32Async},
-    {"cuMemsetD2D8Async_ptsz", (void *)cuMemsetD2D8Async},
+    {"cuMemsetD16_v2", (void *)cuMemsetD16_v2},
+    {"cuMemsetD2D16", (void *)cuMemsetD2D16_v2},
+    {"cuMemsetD2D16Async", (void *)cuMemsetD2D16Async},
     {"cuMemsetD2D16Async_ptsz", (void *)cuMemsetD2D16Async},
+    {"cuMemsetD2D16_v2", (void *)cuMemsetD2D16_v2},
+    {"cuMemsetD2D32", (void *)cuMemsetD2D32_v2},
+    {"cuMemsetD2D32Async", (void *)cuMemsetD2D32Async},
     {"cuMemsetD2D32Async_ptsz", (void *)cuMemsetD2D32Async},
-    {"cuStreamGetPriority_ptsz", (void *)cuStreamGetPriority},
-    {"cuStreamGetId_ptsz", (void *)cuStreamGetId},
-    {"cuStreamGetFlags_ptsz", (void *)cuStreamGetFlags},
-    {"cuStreamGetCtx_ptsz", (void *)cuStreamGetCtx},
-    {"cuStreamAttachMemAsync_ptsz", (void *)cuStreamAttachMemAsync},
-    {"cuStreamQuery_ptsz", (void *)cuStreamQuery},
-    {"cuStreamSynchronize_ptsz", (void *)cuStreamSynchronize},
-    {"cuGraphicsMapResources_ptsz", (void *)cuGraphicsMapResources},
-    {"cuGraphicsUnmapResources_ptsz", (void *)cuGraphicsUnmapResources},
+    {"cuMemsetD2D32_v2", (void *)cuMemsetD2D32_v2},
+    {"cuMemsetD2D8", (void *)cuMemsetD2D8_v2},
+    {"cuMemsetD2D8Async", (void *)cuMemsetD2D8Async},
+    {"cuMemsetD2D8Async_ptsz", (void *)cuMemsetD2D8Async},
+    {"cuMemsetD2D8_v2", (void *)cuMemsetD2D8_v2},
+    {"cuMemsetD32Async", (void *)cuMemsetD32Async},
+    {"cuMemsetD32Async_ptsz", (void *)cuMemsetD32Async},
+    {"cuMemsetD32_v2", (void *)cuMemsetD32_v2},
+    {"cuMemsetD8", (void *)cuMemsetD8_v2},
+    {"cuMemsetD8Async", (void *)cuMemsetD8Async},
+    {"cuMemsetD8Async_ptsz", (void *)cuMemsetD8Async},
+    {"cuMemsetD8_v2", (void *)cuMemsetD8_v2},
+    {"cuMipmappedArrayCreate", (void *)cuMipmappedArrayCreate},
+    {"cuMipmappedArrayDestroy", (void *)cuMipmappedArrayDestroy},
+    {"cuMipmappedArrayGetLevel", (void *)cuMipmappedArrayGetLevel},
+    {"cuMipmappedArrayGetMemoryRequirements",
+     (void *)cuMipmappedArrayGetMemoryRequirements},
+    {"cuMipmappedArrayGetSparseProperties",
+     (void *)cuMipmappedArrayGetSparseProperties},
+    {"cuModuleGetFunction", (void *)cuModuleGetFunction},
+    {"cuModuleGetGlobal", (void *)cuModuleGetGlobal_v2},
+    {"cuModuleGetGlobal_v2", (void *)cuModuleGetGlobal_v2},
+    {"cuModuleGetLoadingMode", (void *)cuModuleGetLoadingMode},
+    {"cuModuleGetSurfRef", (void *)cuModuleGetSurfRef},
+    {"cuModuleGetTexRef", (void *)cuModuleGetTexRef},
+    {"cuModuleLoad", (void *)cuModuleLoad},
+    {"cuModuleLoadData", (void *)cuModuleLoadData},
+    {"cuModuleLoadDataEx", (void *)cuModuleLoadDataEx},
+    {"cuModuleUnload", (void *)cuModuleUnload},
+    {"cuOccupancyAvailableDynamicSMemPerBlock",
+     (void *)cuOccupancyAvailableDynamicSMemPerBlock},
+    {"cuOccupancyMaxActiveBlocksPerMultiprocessor",
+     (void *)cuOccupancyMaxActiveBlocksPerMultiprocessor},
+    {"cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags",
+     (void *)cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags},
+    {"cuOccupancyMaxActiveClusters", (void *)cuOccupancyMaxActiveClusters},
+    {"cuOccupancyMaxPotentialBlockSize",
+     (void *)cuOccupancyMaxPotentialBlockSize},
+    {"cuOccupancyMaxPotentialBlockSizeWithFlags",
+     (void *)cuOccupancyMaxPotentialBlockSizeWithFlags},
+    {"cuOccupancyMaxPotentialClusterSize",
+     (void *)cuOccupancyMaxPotentialClusterSize},
+    {"cuParamSetSize", (void *)cuParamSetSize},
+    {"cuParamSetTexRef", (void *)cuParamSetTexRef},
+    {"cuParamSetf", (void *)cuParamSetf},
+    {"cuParamSeti", (void *)cuParamSeti},
+    {"cuParamSetv", (void *)cuParamSetv},
+    {"cuPointerGetAttribute", (void *)cuPointerGetAttribute},
+    {"cuPointerGetAttributes", (void *)cuPointerGetAttributes},
+    {"cuPointerSetAttribute", (void *)cuPointerSetAttribute},
+    {"cuSignalExternalSemaphoresAsync",
+     (void *)cuSignalExternalSemaphoresAsync},
     {"cuSignalExternalSemaphoresAsync_ptsz",
      (void *)cuSignalExternalSemaphoresAsync},
+    {"cuStreamAddCallback", (void *)cuStreamAddCallback},
+    {"cuStreamAddCallback_ptsz", (void *)cuStreamAddCallback},
+    {"cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync},
+    {"cuStreamAttachMemAsync_ptsz", (void *)cuStreamAttachMemAsync},
+    {"cuStreamBatchMemOp", (void *)cuStreamBatchMemOp_v2},
+    {"cuStreamBatchMemOp_v2", (void *)cuStreamBatchMemOp_v2},
+    {"cuStreamBeginCapture", (void *)cuStreamBeginCapture_v2},
+    {"cuStreamBeginCapture_v2", (void *)cuStreamBeginCapture_v2},
+    {"cuStreamCopyAttributes", (void *)cuStreamCopyAttributes},
+    {"cuStreamCopyAttributes_ptsz", (void *)cuStreamCopyAttributes},
+    {"cuStreamCreate", (void *)cuStreamCreate},
+    {"cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority},
+    {"cuStreamDestroy", (void *)cuStreamDestroy_v2},
+    {"cuStreamDestroy_v2", (void *)cuStreamDestroy_v2},
+    {"cuStreamEndCapture", (void *)cuStreamEndCapture},
+    {"cuStreamEndCapture_ptsz", (void *)cuStreamEndCapture},
+    {"cuStreamGetAttribute", (void *)cuStreamGetAttribute},
+    {"cuStreamGetAttribute_ptsz", (void *)cuStreamGetAttribute},
+    {"cuStreamGetCtx", (void *)cuStreamGetCtx},
+    {"cuStreamGetCtx_ptsz", (void *)cuStreamGetCtx},
+#if CUDA_VERSION >= 13010
+    {"cuStreamGetDevResource", (void *)cuStreamGetDevResource},
+#endif
+    {"cuStreamGetDevice", (void *)cuStreamGetDevice},
+    {"cuStreamGetDevice_ptsz", (void *)cuStreamGetDevice},
+    {"cuStreamGetFlags", (void *)cuStreamGetFlags},
+    {"cuStreamGetFlags_ptsz", (void *)cuStreamGetFlags},
+#if CUDA_VERSION >= 12040
+    {"cuStreamGetGreenCtx", (void *)cuStreamGetGreenCtx},
+#endif
+    {"cuStreamGetId", (void *)cuStreamGetId},
+    {"cuStreamGetId_ptsz", (void *)cuStreamGetId},
+    {"cuStreamGetPriority", (void *)cuStreamGetPriority},
+    {"cuStreamGetPriority_ptsz", (void *)cuStreamGetPriority},
+    {"cuStreamIsCapturing", (void *)cuStreamIsCapturing},
+    {"cuStreamIsCapturing_ptsz", (void *)cuStreamIsCapturing},
+    {"cuStreamQuery", (void *)cuStreamQuery},
+    {"cuStreamQuery_ptsz", (void *)cuStreamQuery},
+    {"cuStreamSetAttribute", (void *)cuStreamSetAttribute},
+    {"cuStreamSetAttribute_ptsz", (void *)cuStreamSetAttribute},
+    {"cuStreamSynchronize", (void *)cuStreamSynchronize},
+    {"cuStreamSynchronize_ptsz", (void *)cuStreamSynchronize},
+#if CUDA_VERSION >= 12030
+    {"cuStreamUpdateCaptureDependencies",
+     (void *)cuStreamUpdateCaptureDependencies_v2},
+#endif
+#if CUDA_VERSION >= 12030
+    {"cuStreamUpdateCaptureDependencies_ptsz",
+     (void *)cuStreamUpdateCaptureDependencies_v2},
+#endif
+    {"cuStreamUpdateCaptureDependencies_v2",
+     (void *)cuStreamUpdateCaptureDependencies_v2},
+    {"cuStreamUpdateCaptureDependencies_v2_ptsz",
+     (void *)cuStreamUpdateCaptureDependencies_v2},
+    {"cuStreamWaitEvent", (void *)cuStreamWaitEvent},
+    {"cuStreamWaitEvent_ptsz", (void *)cuStreamWaitEvent},
+    {"cuStreamWaitValue32", (void *)cuStreamWaitValue32_v2},
+    {"cuStreamWaitValue32_v2", (void *)cuStreamWaitValue32_v2},
+    {"cuStreamWaitValue64", (void *)cuStreamWaitValue64_v2},
+    {"cuStreamWaitValue64_v2", (void *)cuStreamWaitValue64_v2},
+    {"cuStreamWriteValue32", (void *)cuStreamWriteValue32_v2},
+    {"cuStreamWriteValue32_v2", (void *)cuStreamWriteValue32_v2},
+    {"cuStreamWriteValue64", (void *)cuStreamWriteValue64_v2},
+    {"cuStreamWriteValue64_v2", (void *)cuStreamWriteValue64_v2},
+    {"cuSurfObjectCreate", (void *)cuSurfObjectCreate},
+    {"cuSurfObjectDestroy", (void *)cuSurfObjectDestroy},
+    {"cuSurfObjectGetResourceDesc", (void *)cuSurfObjectGetResourceDesc},
+    {"cuSurfRefGetArray", (void *)cuSurfRefGetArray},
+    {"cuSurfRefSetArray", (void *)cuSurfRefSetArray},
+#if CUDA_VERSION >= 12000
+    {"cuTensorMapEncodeIm2col", (void *)cuTensorMapEncodeIm2col},
+#endif
+#if CUDA_VERSION >= 12000
+    {"cuTensorMapEncodeTiled", (void *)cuTensorMapEncodeTiled},
+#endif
+#if CUDA_VERSION >= 12000
+    {"cuTensorMapReplaceAddress", (void *)cuTensorMapReplaceAddress},
+#endif
+    {"cuTexObjectCreate", (void *)cuTexObjectCreate},
+    {"cuTexObjectDestroy", (void *)cuTexObjectDestroy},
+    {"cuTexObjectGetResourceDesc", (void *)cuTexObjectGetResourceDesc},
+    {"cuTexObjectGetResourceViewDesc", (void *)cuTexObjectGetResourceViewDesc},
+    {"cuTexObjectGetTextureDesc", (void *)cuTexObjectGetTextureDesc},
+    {"cuTexRefCreate", (void *)cuTexRefCreate},
+    {"cuTexRefDestroy", (void *)cuTexRefDestroy},
+    {"cuTexRefGetAddressMode", (void *)cuTexRefGetAddressMode},
+    {"cuTexRefGetAddress_v2", (void *)cuTexRefGetAddress_v2},
+    {"cuTexRefGetArray", (void *)cuTexRefGetArray},
+    {"cuTexRefGetBorderColor", (void *)cuTexRefGetBorderColor},
+    {"cuTexRefGetFilterMode", (void *)cuTexRefGetFilterMode},
+    {"cuTexRefGetFlags", (void *)cuTexRefGetFlags},
+    {"cuTexRefGetFormat", (void *)cuTexRefGetFormat},
+    {"cuTexRefGetMaxAnisotropy", (void *)cuTexRefGetMaxAnisotropy},
+    {"cuTexRefGetMipmapFilterMode", (void *)cuTexRefGetMipmapFilterMode},
+    {"cuTexRefGetMipmapLevelBias", (void *)cuTexRefGetMipmapLevelBias},
+    {"cuTexRefGetMipmapLevelClamp", (void *)cuTexRefGetMipmapLevelClamp},
+    {"cuTexRefGetMipmappedArray", (void *)cuTexRefGetMipmappedArray},
+    {"cuTexRefSetAddress2D_v3", (void *)cuTexRefSetAddress2D_v3},
+    {"cuTexRefSetAddressMode", (void *)cuTexRefSetAddressMode},
+    {"cuTexRefSetAddress_v2", (void *)cuTexRefSetAddress_v2},
+    {"cuTexRefSetArray", (void *)cuTexRefSetArray},
+    {"cuTexRefSetBorderColor", (void *)cuTexRefSetBorderColor},
+    {"cuTexRefSetFilterMode", (void *)cuTexRefSetFilterMode},
+    {"cuTexRefSetFlags", (void *)cuTexRefSetFlags},
+    {"cuTexRefSetFormat", (void *)cuTexRefSetFormat},
+    {"cuTexRefSetMaxAnisotropy", (void *)cuTexRefSetMaxAnisotropy},
+    {"cuTexRefSetMipmapFilterMode", (void *)cuTexRefSetMipmapFilterMode},
+    {"cuTexRefSetMipmapLevelBias", (void *)cuTexRefSetMipmapLevelBias},
+    {"cuTexRefSetMipmapLevelClamp", (void *)cuTexRefSetMipmapLevelClamp},
+    {"cuTexRefSetMipmappedArray", (void *)cuTexRefSetMipmappedArray},
+    {"cuThreadExchangeStreamCaptureMode",
+     (void *)cuThreadExchangeStreamCaptureMode},
+    {"cuUserObjectRelease", (void *)cuUserObjectRelease},
+    {"cuUserObjectRetain", (void *)cuUserObjectRetain},
+    {"cuWaitExternalSemaphoresAsync", (void *)cuWaitExternalSemaphoresAsync},
     {"cuWaitExternalSemaphoresAsync_ptsz",
      (void *)cuWaitExternalSemaphoresAsync},
-    {"cuGraphInstantiateWithParams_ptsz", (void *)cuGraphInstantiateWithParams},
-    {"cuGraphUpload_ptsz", (void *)cuGraphUpload},
-    {"cuGraphLaunch_ptsz", (void *)cuGraphLaunch},
-    {"cuStreamCopyAttributes_ptsz", (void *)cuStreamCopyAttributes},
-    {"cuStreamGetAttribute_ptsz", (void *)cuStreamGetAttribute},
-    {"cuStreamSetAttribute_ptsz", (void *)cuStreamSetAttribute},
-    {"cuMemMapArrayAsync_ptsz", (void *)cuMemMapArrayAsync},
-    {"cuMemFreeAsync_ptsz", (void *)cuMemFreeAsync},
-    {"cuMemAllocAsync_ptsz", (void *)cuMemAllocAsync},
-    {"cuMemAllocFromPoolAsync_ptsz", (void *)cuMemAllocFromPoolAsync},
-#if CUDA_VERSION >= 12030
-    {"cuGraphGetEdges", (void *)cuGraphGetEdges_v2},
-#endif
-#if CUDA_VERSION >= 12030
-    {"cuGraphNodeGetDependencies", (void *)cuGraphNodeGetDependencies_v2},
-#endif
-#if CUDA_VERSION >= 12030
-    {"cuGraphNodeGetDependentNodes", (void *)cuGraphNodeGetDependentNodes_v2},
-#endif
 };
+} // namespace
 
 void *get_function_pointer(const char *name) {
-  auto it = functionMap.find(name);
-  if (it == functionMap.end())
+  if (name == nullptr)
     return nullptr;
-  return it->second;
+  const auto *end =
+      kFunctionMap + sizeof(kFunctionMap) / sizeof(kFunctionMap[0]);
+  const auto *it =
+      std::lower_bound(kFunctionMap, end, name,
+                       [](const lupine_cuda_function_entry &e, const char *k) {
+                         return std::strcmp(e.name, k) < 0;
+                       });
+  return (it != end && std::strcmp(it->name, name) == 0) ? it->pointer
+                                                         : nullptr;
 }
