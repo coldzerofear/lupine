@@ -30,6 +30,15 @@ on:
       - main
   workflow_dispatch:
 
+# Runs on the same ref queue instead of overlapping: each run pushes per-arch
+# tags first and stitches them into the multi-arch tag last, so two runs in
+# flight could publish a manifest whose amd64 and arm64 halves come from
+# different commits. Never cancel a run in progress -- a half-published set
+# of tags is worse than a late one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
