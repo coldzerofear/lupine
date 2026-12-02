@@ -566,8 +566,10 @@ ARG NGHTTP2_SHA256=20e73f3cf9db3f05988996ac8b3a99ed529f4565ca91a49eb0550498e1062
 # Declared glibc ceiling; check_static_server.sh fails the build if the linked
 # result references anything newer (e.g. someone swaps in a newer base).
 ARG MAX_GLIBC=2.28
-# Set to a gcc-toolset package name (e.g. gcc-toolset-13) when this CUDA
-# version's nvcc rejects the system gcc 8.5. Empty = system gcc.
+# Set to a gcc-toolset package name (e.g. gcc-toolset-13). The server needs
+# one on every CUDA version: system gcc 8.5 ICEs on the constexpr RPC handler
+# table (codegen/registry.cpp). Pick the newest this nvcc accepts as host
+# compiler. Empty = system gcc.
 ARG GCC_TOOLSET=
 
 ENV CUDA_HOME=/usr/local/cuda

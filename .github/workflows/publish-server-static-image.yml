@@ -43,14 +43,18 @@ jobs:
       matrix:
         cuda:
           # Latest release per CUDA major, mirroring upstream ci (#563).
-          # gcc_toolset: empty = the rocky8 system gcc 8.5 (accepted by nvcc
-          # 11.x/12.x); CUDA 13 requires a newer host compiler.
+          # Every server lane needs a gcc-toolset: the rocky8 system gcc 8.5
+          # hits an internal compiler error on the server's compile-time
+          # (constexpr) RPC handler table, codegen/registry.cpp, since v2.2.
+          # Each lane takes the newest toolset its nvcc accepts as host
+          # compiler: CUDA 11.8 caps at gcc 11, 12.9 at gcc 14, 13.x needs
+          # newer than gcc 8.
           - version: 13.3.1
             gcc_toolset: gcc-toolset-13
           - version: 12.9.1
-            gcc_toolset: ""
+            gcc_toolset: gcc-toolset-13
           - version: 11.8.0
-            gcc_toolset: ""
+            gcc_toolset: gcc-toolset-11
         platform:
           - arch: amd64
             docker_platform: linux/amd64
