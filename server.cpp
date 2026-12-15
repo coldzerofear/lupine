@@ -34,6 +34,8 @@
 #include "rpc.h"
 #include "rpc_server.h"
 #include "server_api.h"
+#include "shared_host.h"
+#include "shm_lanes.h"
 #ifdef LUPINE_BUILD_CUDA_BACKEND
 #include "checkpoint.h"
 #include "codegen/gen_rpc_ids.h"
@@ -42,7 +44,6 @@
 #endif
 
 #define DEFAULT_PORT 14833
-#define MAX_CLIENTS 10
 #define MAX_LANES 256
 
 // Empty where bulk connections are unsupported, so no token is handed out.
@@ -297,6 +298,15 @@ static void lupine_serve_bulk_connection(int fd,
     }
     consumed += static_cast<size_t>(n);
   }
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  if (memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+             LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
+    lupine_server_serve_raw_bulk(fd);
+    lupine_server_bulk_connection_lost();
+    close(fd);
+    return;
+  }
+#endif
   conn_t conn = {};
   rpc_conn_init(&conn, fd, 1);
   if (rpc_http2_server_init_with_metadata(&conn, &metadata) == 0) {
@@ -319,6 +329,13 @@ static int lupine_client_handler_exit() {
 }
 
 int client_handler(lupine_socket_t connfd) {
+  std::string shared_host;
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  // A checkpoint would not capture pages the client maps too.
+  if (!lupine_server_checkpoint_provider_loaded()) {
+    shared_host = lupine_shared_host_listen(lupine_child_bulk_token);
+  }
+#endif
   const rpc_http2_server_metadata metadata = {
 #ifdef LUPINE_BACKEND_VERSION
       LUPINE_BACKEND_VERSION,
@@ -327,6 +344,7 @@ int client_handler(lupine_socket_t connfd) {
 #endif
       lupine_child_bulk_token.empty() ? nullptr
                                       : lupine_child_bulk_token.c_str(),
+      shared_host.empty() ? nullptr : shared_host.c_str(),
   };
 
   // Identify the protocol before any RPC state exists: HTTP/2 preface means
@@ -343,6 +361,14 @@ int client_handler(lupine_socket_t connfd) {
 
   conn_t conn = {};
   rpc_conn_init(&conn, connfd, 1);
+  // Published before the handshake, so the client finds it once that is done.
+  if (!shared_host.empty()) {
+    int lanes_fd = lupine_shm_lanes_server_create(&conn);
+    if (lanes_fd >= 0) {
+      lupine_shared_host_publish(LUPINE_SHM_LANES_ADDRESS,
+                                 lupine_shm_lanes_region_bytes(), lanes_fd);
+    }
+  }
   int http2_init_result = rpc_http2_server_init_with_metadata(&conn, &metadata);
   if (http2_init_result < 0) {
     LUPINE_LOG_ERROR("Error initializing HTTP/2 connection.");
@@ -391,6 +417,7 @@ int client_handler(lupine_socket_t connfd) {
   }
 #endif
 
+  lupine_shm_lanes_serve(&conn);
   lupine_serve_lanes(conn);
 
   int checkpoint_result = 0;
@@ -525,7 +552,8 @@ int lupine_server_main() {
     exit(EXIT_FAILURE);
   }
 
-  if (listen(sockfd, MAX_CLIENTS) != 0) {
+  // A client dials all of its bulk connections at once.
+  if (listen(sockfd, SOMAXCONN) != 0) {
     LUPINE_LOG_ERROR("Listen failed.");
     exit(EXIT_FAILURE);
   }
@@ -665,8 +693,10 @@ int lupine_server_main() {
       return true;
     }
     if (n == static_cast<ssize_t>(sizeof(preamble)) &&
-        memcmp(preamble, LUPINE_BULK_PREAMBLE_MAGIC,
-               LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
+        (memcmp(preamble, LUPINE_BULK_PREAMBLE_MAGIC,
+                LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0 ||
+         memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+                LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0)) {
       for (const auto &route : bulk_routes) {
         if (memcmp(preamble + LUPINE_BULK_PREAMBLE_MAGIC_BYTES,
                    route.token.data(), route.token.size()) == 0) {

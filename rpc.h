@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <stdint.h>
 #include <string>
 #include <unordered_map>
@@ -24,6 +25,10 @@ static constexpr int LUPINE_SIDE_EFFECT_HOST_FUNCTION = 1;
 static constexpr int LUPINE_SIDE_EFFECT_STREAM_CALLBACK = 2;
 static constexpr int LUPINE_SIDE_EFFECT_READ_HOST_MEMORY = 3;
 static constexpr int LUPINE_SIDE_EFFECT_LOG_CALLBACK = 4;
+// A linear READ_HOST_MEMORY with a bulk copy id: the client pushes the bytes
+// over its raw bulk connections and answers 1, or answers 0 and the server
+// falls back to the plain read. Sent only to a client with them open.
+static constexpr int LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK = 5;
 
 static constexpr uint8_t LUPINE_COPY_DIRECTION_HTOH = 0;
 static constexpr uint8_t LUPINE_COPY_DIRECTION_HTOD = 1;
@@ -245,6 +250,10 @@ struct conn_t : rpc_write_builder {
   int logical_index;
   int closed;
   void *http2;
+  // Lanes carried in memory shared with a peer on the same host, if any.
+  void *shm_lanes;
+  // Copies can outlive the session that owns the shared mapping.
+  std::shared_ptr<struct lupine_shared_staging> shared_staging;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;
@@ -329,6 +338,8 @@ extern int rpc_read_end(conn_t *conn);
 
 // Sends the request being built and waits for its answer.
 extern int rpc_wait_for_response(conn_t *conn);
+// The id of the last request started on the connection.
+extern int rpc_last_request_id(conn_t *conn);
 // Marks the request being built as one whose answer the caller reads itself,
 // after rpc_write_end, with rpc_read_start.
 extern void rpc_expect_answer(conn_t *conn);
@@ -462,6 +473,8 @@ extern int32_t rpc_http2_dispatch_stream(conn_t *conn);
 extern int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id);
 extern int rpc_http2_end_stream(conn_t *conn, int32_t stream_id);
 extern int32_t rpc_http2_accept_stream(conn_t *conn);
+// Server: hands rpc_http2_accept_stream a lane that arrived outside HTTP/2.
+extern void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id);
 extern int rpc_http2_client_init(conn_t *conn);
 // Sends another arena preflight on the existing HTTP/2 connection and waits
 // for its result.
@@ -472,6 +485,11 @@ extern int rpc_http2_client_retry_handshake(conn_t *conn);
 // run it themselves, and a caller with no live peer skips it. Returns 0 or
 // LUPINE_RPC_HTTP2_VA_CONFLICT.
 extern int rpc_http2_client_await_ready(conn_t *conn);
+// The HTTP status the peer answered the latest handshake with, or 0 when no
+// usable response arrived (the connection failed, closed, or carried headers
+// the client rejected). Lets a caller say why rpc_http2_client_await_ready
+// failed instead of only that it did.
+extern int rpc_http2_client_response_status(conn_t *conn);
 extern void rpc_http2_client_start_heartbeat(conn_t *conn);
 // Stop receiving and wake RPC waiters without closing the socket. Queued
 // output is drained when the transport is destroyed.
@@ -480,6 +498,8 @@ extern void rpc_http2_destroy(conn_t *conn);
 struct rpc_http2_server_metadata {
   const char *backend_version = nullptr;
   const char *bulk_token = nullptr;
+  // The socket a client on this host fetches shared page-locked memory from.
+  const char *shared_host = nullptr;
 };
 // The server routes extra TCP connections that open with the bulk preamble
 // into the session named by the token it handed out in its handshake response.
@@ -489,6 +509,40 @@ constexpr char LUPINE_BULK_PREAMBLE_MAGIC[] = "LUPBULK\n";
 constexpr size_t LUPINE_BULK_PREAMBLE_MAGIC_BYTES = 8;
 constexpr size_t LUPINE_BULK_PREAMBLE_BYTES =
     LUPINE_BULK_PREAMBLE_MAGIC_BYTES + 32;
+// A raw bulk connection opens with this magic instead and then carries only
+// lupine_raw_bulk_header messages, each payload straight after its header, so
+// bytes go between sockets and copy buffers with no framing layer between.
+// Clients use it only with a server that advertised it in its handshake.
+constexpr char LUPINE_BULK_RAW_PREAMBLE_MAGIC[] = "LUPRAW1\n";
+enum : uint32_t {
+  // Client to server: `bytes` of copy `copy_id` at `offset` follow.
+  LUPINE_RAW_BULK_CHUNK = 1,
+  // Client to server: send copy `copy_id`'s chunks as lupine_raw_bulk_frame
+  // messages, each followed by its bytes, then a zero-byte frame.
+  LUPINE_RAW_BULK_READ = 2,
+};
+struct lupine_raw_bulk_header {
+  uint32_t op = 0;
+  uint32_t reserved = 0;
+  uint64_t copy_id = 0;
+  uint64_t total = 0;
+  uint64_t offset = 0;
+  uint64_t bytes = 0;
+};
+struct lupine_raw_bulk_frame {
+  uint64_t offset = 0;
+  uint64_t bytes = 0;
+};
+// lupineMemcpyHtoDBulk flags. EXTENDED is followed by the chunk size and the
+// stream to order the copy on; only a raw-lane client sends it.
+constexpr uint8_t LUPINE_BULK_TO_HOST = 1;
+constexpr uint8_t LUPINE_BULK_EXTENDED = 2;
+// No answer: a failure reaches the client from its next synchronize.
+constexpr uint8_t LUPINE_BULK_UNANSWERED = 4;
+// Striped chunks: enough that a copy spreads over every lane, few enough that
+// per-chunk costs stay small next to the bytes.
+constexpr size_t LUPINE_BULK_CHUNK_MIN_BYTES = 256 * 1024;
+constexpr size_t LUPINE_BULK_CHUNK_MAX_BYTES = 2 * 1024 * 1024;
 // Sends HEAD / and returns the backend-version response header, or nullptr
 // when the request fails or the server does not advertise a version.
 // The returned pointer remains valid until rpc_http2_destroy() or
@@ -497,6 +551,11 @@ extern const char *rpc_http2_client_probe(conn_t *conn);
 // The bulk-connection token the server handed out, or nullptr. Valid until
 // rpc_http2_destroy().
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
+// Whether the server accepts raw bulk connections.
+extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
+// The server's shared-host socket name, or nullptr. Valid until
+// rpc_http2_destroy().
+extern const char *rpc_http2_peer_shared_host(conn_t *conn);
 // The arena window the peer stated it can host. False when it stated none.
 extern bool rpc_http2_peer_va_window(conn_t *conn, lupine_va_window *window);
 // Returns -1 on failure, 0 for an RPC connection, and a positive value when

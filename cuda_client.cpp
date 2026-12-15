@@ -119,6 +119,7 @@ static void lupine_complete_pending_log_callbacks(conn_t *conn,
                                                   int32_t stream_id);
 
 static void lupine_rpc_connection_closed(conn_t *conn) {
+  lupine_shared_staging_forget_conn(conn);
   lupine_reset_conn_cache(conn);
   lupine_invalidate_current_context_cache();
   lupine_discard_pending_log_callbacks(conn);
@@ -203,13 +204,26 @@ static const char *lupine_dlsym_glibc_version() {
 #endif
 }
 
+static lupine_dlsym_fn lupine_find_real_dlsym() {
+  const char *version = lupine_dlsym_glibc_version();
+  if (version == nullptr) {
+    return nullptr;
+  }
+  if (void *next = dlvsym(RTLD_NEXT, "dlsym", version)) {
+    return reinterpret_cast<lupine_dlsym_fn>(next);
+  }
+  // RTLD_NEXT misses libc when a preload's dependency loads the client.
+  for (const char *library : {"libc.so.6", "libdl.so.2"}) {
+    void *handle = dlopen(library, RTLD_LAZY | RTLD_NOLOAD);
+    if (void *found = handle ? dlvsym(handle, "dlsym", version) : nullptr) {
+      return reinterpret_cast<lupine_dlsym_fn>(found);
+    }
+  }
+  return nullptr;
+}
+
 static void *lupine_real_dlsym(void *handle, const char *name) {
-  static const lupine_dlsym_fn real_dlsym = [] {
-    const char *version = lupine_dlsym_glibc_version();
-    return version == nullptr ? nullptr
-                              : reinterpret_cast<lupine_dlsym_fn>(
-                                    dlvsym(RTLD_NEXT, "dlsym", version));
-  }();
+  static const lupine_dlsym_fn real_dlsym = lupine_find_real_dlsym();
   return real_dlsym != nullptr ? real_dlsym(handle, name) : nullptr;
 }
 #else
@@ -840,7 +854,8 @@ static void *lupine_try_open_local_libcuda(const char *path) {
   if (candidate == nullptr) {
     return nullptr;
   }
-  if (lupine_handle_is_lupine(candidate)) {
+  if (lupine_real_dlsym(candidate, "cuInit") == nullptr ||
+      lupine_handle_is_lupine(candidate)) {
     dlclose(candidate);
     return nullptr;
   }
@@ -1807,8 +1822,7 @@ static CUresult lupine_remote_primary_ctx_release(conn_t *conn,
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS)
-    lupine_invalidate_current_context_cache();
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 
@@ -1896,6 +1910,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
     }
   }
   lupine_invalidate_primary_ctx_state(dev);
+  lupine_invalidate_current_context_cache();
   lupine_forget_context_local_storage(context);
   CUresult result = lupine_remote_primary_ctx_release(
       lupine_route_remote_conn(route), remote_dev);
@@ -1915,6 +1930,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   // A reset unloads the primary context's modules; see
   // lupine_forget_destroyed_context.
   lupine_invalidate_function_caches();
+  lupine_invalidate_current_context_cache();
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value =
@@ -1935,8 +1951,9 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
+  // Destructive resets can take effect while reporting a deferred error.
+  lupine_invalidate_current_context_cache();
   if (return_value == CUDA_SUCCESS) {
-    lupine_invalidate_current_context_cache();
     auto &retains = lupine_primary_ctx_retains();
     auto retained = retains.find(static_cast<int>(dev));
     if (retained != retains.end() && retained->second.forwarded) {
@@ -5046,9 +5063,22 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
   bool portable = false;
   uintptr_t candidates[128];
   size_t candidate_count = 0;
+  bool candidate_from_struct = false;
+  auto flush_candidates = [&] {
+    if (candidate_count != 0) {
+      lupine_prepare_mapped_host_pointers(candidates, candidate_count,
+                                          &portable, managed,
+                                          candidate_from_struct);
+      candidate_count = 0;
+    }
+  };
   for (size_t i = 0; i < sizes.size(); ++i) {
     // Pointers also travel inside by-value structs (spans, iterators, tensor
     // descriptors), at pointer-aligned offsets within the parameter's bytes.
+    // Struct-interior scans can see uninitialized stack fields (e.g. PyTorch
+    // ReduceOp::dst[1]), so only expose allocations that opted into device
+    // mapping or managed memory when matching inside a struct.
+    bool from_struct = sizes[i] > sizeof(CUdeviceptr);
     const auto *bytes = static_cast<const unsigned char *>(kernel_params[i]);
     for (size_t offset = 0; offset + sizeof(CUdeviceptr) <= sizes[i];
          offset += alignof(CUdeviceptr)) {
@@ -5056,19 +5086,18 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
       memcpy(&value, bytes + offset, sizeof(value));
       uintptr_t addr = static_cast<uintptr_t>(value);
       if (addr != 0 && addr >= min_addr && addr < max_addr) {
+        if (candidate_count != 0 && candidate_from_struct != from_struct) {
+          flush_candidates();
+        }
+        candidate_from_struct = from_struct;
         candidates[candidate_count++] = addr;
         if (candidate_count == std::size(candidates)) {
-          lupine_prepare_mapped_host_pointers(candidates, candidate_count,
-                                              &portable, managed);
-          candidate_count = 0;
+          flush_candidates();
         }
       }
     }
   }
-  if (candidate_count != 0) {
-    lupine_prepare_mapped_host_pointers(candidates, candidate_count, &portable,
-                                        managed);
-  }
+  flush_candidates();
   return lupine_prepare_portable_host_allocations(route, portable);
 }
 
@@ -7413,6 +7442,43 @@ void *rpc_client_dispatch_thread(void *arg) {
       LUPINE_LOG_ERROR("Received unsupported log callback request.");
       break;
 #endif
+    } else if (op == LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK) {
+      const void *data = nullptr;
+      size_t logical_offset = 0;
+      size_t bytes = 0;
+      uint64_t copy_id = 0;
+      if (lupine_read_dtoh_watermark(conn) < 0 ||
+          rpc_read(conn, &data, sizeof(data)) < 0 ||
+          rpc_read(conn, &logical_offset, sizeof(logical_offset)) < 0 ||
+          rpc_read(conn, &bytes, sizeof(bytes)) < 0 ||
+          rpc_read(conn, &copy_id, sizeof(copy_id)) < 0) {
+        LUPINE_LOG_ERROR("Failed to read host-memory side-effect request.");
+        goto close_connection;
+      }
+      int request_id = rpc_read_end(conn);
+      if (request_id < 0) {
+        LUPINE_LOG_ERROR("Invalid host-memory side-effect request.");
+        break;
+      }
+      // 0 sends the server to the plain read: device memory, which it
+      // proxies, or bulk connections another copy holds.
+      uint8_t pushed = 0;
+      if (!lupine_side_effect_source_is_device(data)) {
+        lupine_in_host_callback = true;
+        const auto *source = static_cast<const unsigned char *>(
+            lupine_mapped_host_read_source(data, logical_offset + bytes));
+        lupine_in_host_callback = false;
+        pushed = lupine_try_raw_bulk_push(conn, copy_id, source + logical_offset,
+                                          bytes)
+                     ? 1
+                     : 0;
+      }
+      if (rpc_write_start_response(conn, request_id) < 0 ||
+          rpc_write(conn, &pushed, sizeof(pushed)) < 0 ||
+          rpc_write_end(conn) < 0) {
+        LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
+        break;
+      }
     } else if (op == LUPINE_SIDE_EFFECT_READ_HOST_MEMORY) {
       struct host_read {
         const unsigned char *source = nullptr;

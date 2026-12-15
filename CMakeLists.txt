@@ -334,6 +334,7 @@ endif()
 add_library(lupine_rpc_core STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/rpc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/h2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shm_lanes.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_stdout.cpp
 )
@@ -364,9 +365,10 @@ lupine_internal_target(lupine_client_transport)
 target_include_directories(lupine_client_transport PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
-    ${CMAKE_DL_LIBS})
+    lupine_ipc ${CMAKE_DL_LIBS})
 
-add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp)
+add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shared_host.cpp)
 lupine_internal_target(lupine_ipc)
 target_include_directories(lupine_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_ipc PUBLIC Threads::Threads)
@@ -512,7 +514,12 @@ if(LUPINE_BUILD_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # find_path leaves a cached value alone, so a directory named on the
     # command line still has to carry the header.
     if(EXISTS "${LUPINE_NVSHMEM_INCLUDE_DIR}/nvshmem_host.h")
-        file(STRINGS ${LUPINE_NVSHMEM_INCLUDE_DIR}/non_abi/nvshmem_version.h
+        # 3.9 moved the version header from non_abi/ to c_api/.
+        find_file(LUPINE_NVSHMEM_VERSION_H nvshmem_version.h
+            PATHS ${LUPINE_NVSHMEM_INCLUDE_DIR}/c_api
+                  ${LUPINE_NVSHMEM_INCLUDE_DIR}/non_abi
+            NO_DEFAULT_PATH)
+        file(STRINGS ${LUPINE_NVSHMEM_VERSION_H}
              LUPINE_NVSHMEM_MAJOR_LINE
              REGEX "^#define NVSHMEM_VENDOR_MAJOR_VERSION ")
         string(REGEX REPLACE "^#define NVSHMEM_VENDOR_MAJOR_VERSION ([0-9]+).*"

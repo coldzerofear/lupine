@@ -236,11 +236,11 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
       lupine_current_before_destroy == ctx) {
     cuCtxSetCurrent(nullptr);
   }
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(ctx);
-  if (return_value == CUDA_SUCCESS)
-    lupine_invalidate_current_context_cache();
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**
@@ -395,9 +395,9 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
  * @blocking - context teardown reports its status to the caller
  */
 CUresult cuCtxDetach(CUcontext ctx) {
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS)
-    lupine_invalidate_current_context_cache();
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**
@@ -787,10 +787,12 @@ CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
  * @param bytesize SEND_ONLY
  */
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+  uint64_t alloc_epoch = lupine_lane_context_cache_epoch();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr)
     return_value = lupine_record_disjoint_allocation(
-        dptr, bytesize, route, [&] { return cuMemAlloc_v2(dptr, bytesize); });
+        dptr, bytesize, route, alloc_epoch,
+        [&] { return cuMemAlloc_v2(dptr, bytesize); });
   return return_value;
 }
 /**
@@ -804,6 +806,7 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
 CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
                             size_t WidthInBytes, size_t Height,
                             unsigned int ElementSizeBytes) {
+  uint64_t alloc_epoch = lupine_lane_context_cache_epoch();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     size_t allocation_size = 0;
@@ -811,8 +814,8 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
       allocation_size = (*pPitch) * Height;
     else
       allocation_size = WidthInBytes * Height;
-    return_value =
-        lupine_record_disjoint_allocation(dptr, allocation_size, route, [&] {
+    return_value = lupine_record_disjoint_allocation(
+        dptr, allocation_size, route, alloc_epoch, [&] {
           return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
                                     ElementSizeBytes);
         });
@@ -1368,11 +1371,22 @@ CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size);
  * @param flags SEND_ONLY
  */
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
-                     const CUmemAllocationProp *prop, unsigned long long flags);
+                     const CUmemAllocationProp *prop,
+                     unsigned long long flags) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_note_host_memory_handle(*handle, prop, route);
+  return return_value;
+}
 /**
  * @param handle SEND_ONLY
  */
-CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_host_memory_handle(handle);
+  return return_value;
+}
 /**
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
@@ -1382,7 +1396,17 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
  */
 CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                   CUmemGenericAllocationHandle handle,
-                  unsigned long long flags);
+                  unsigned long long flags) {
+  void *host_view = nullptr;
+  CUresult view_result =
+      lupine_vmm_map_host_view(route, ptr, size, handle, &host_view);
+  if (view_result != CUDA_SUCCESS)
+    return view_result;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return_value =
+      lupine_vmm_finish_host_view(route, ptr, size, host_view, return_value);
+  return return_value;
+}
 /**
  * @param count SEND_ONLY
  * @param mapInfoList SEND_ONLY LENGTH:count
@@ -1394,7 +1418,13 @@ CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count,
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
  */
-CUresult cuMemUnmap(CUdeviceptr ptr, size_t size);
+CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
+  CUresult view_result = lupine_vmm_drop_host_views(route, ptr, size);
+  if (view_result != CUDA_SUCCESS)
+    return view_result;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
@@ -1628,6 +1658,12 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
       attribute == CU_POINTER_ATTRIBUTE_HOST_POINTER) {
     void *host = reinterpret_cast<void *>(query.orig_ptr);
     memcpy(data, &host, sizeof(host));
+    return CUDA_SUCCESS;
+  }
+  if (!lupine_route_is_local(route) && !query.tracked_host &&
+      attribute == CU_POINTER_ATTRIBUTE_DEVICE_POINTER &&
+      lupine_deviceptr_is_direct_in_current_context(ptr, route)) {
+    memcpy(data, &ptr, sizeof(ptr));
     return CUDA_SUCCESS;
   }
   void *caller_data = data;
@@ -1974,9 +2010,11 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
  * @blocking - context teardown reports its status to the caller
  */
 CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(reinterpret_cast<CUcontext>(hCtx));
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**
@@ -2127,12 +2165,22 @@ CUresult cuStreamQuery(CUstream hStream);
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
-CUresult cuStreamSynchronize(CUstream hStream);
+CUresult cuStreamSynchronize(CUstream hStream) {
+  // A staged copy just synchronized it, and nothing was sent since.
+  if (!lupine_route_is_local(route) &&
+      lupine_stream_settled(lupine_route_remote_conn(route), hStream))
+    return lupine_sync_mapped_device_to_host();
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
 CUresult cuStreamDestroy_v2(CUstream hStream) {
+  if (!lupine_route_is_local(route))
+    lupine_shared_staging_before_stream_destroy(lupine_route_remote_conn(route),
+                                                hStream);
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_stream_owner(hStream);

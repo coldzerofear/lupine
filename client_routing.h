@@ -77,6 +77,9 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+extern "C" bool
+lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
+                                              lupine_route route);
 
 struct lupine_htod_routing_info {
   lupine_route dst_route{};
@@ -149,6 +152,9 @@ extern "C" void lupine_mark_context_green(CUcontext ctx);
 extern "C" bool lupine_context_is_green(CUcontext ctx);
 extern "C" void lupine_forget_stream_owner(CUstream stream);
 extern "C" void lupine_retire_stale_fetch_stream(CUstream stream);
+extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
+                                                            CUstream stream);
+extern "C" void lupine_shared_staging_forget_conn(conn_t *conn);
 extern "C" void lupine_forget_event_owner(CUevent event);
 
 extern "C" void lupine_note_context_owner_route(CUcontext ctx,
@@ -171,6 +177,16 @@ extern "C" void lupine_note_graph_node_owner_route(CUgraphNode node,
                                                    lupine_route route);
 extern "C" void lupine_note_graph_exec_owner_route(CUgraphExec exec,
                                                    lupine_route route);
+// cuMemCreate handles on a host location, whose mappings the client mirrors.
+extern "C" void
+lupine_note_host_memory_handle(CUmemGenericAllocationHandle handle,
+                               const CUmemAllocationProp *prop,
+                               lupine_route route);
+extern "C" bool
+lupine_is_host_memory_handle(CUmemGenericAllocationHandle handle,
+                             lupine_route route);
+extern "C" void
+lupine_forget_host_memory_handle(CUmemGenericAllocationHandle handle);
 extern "C" void lupine_note_deviceptr_owner_route(CUdeviceptr ptr,
                                                   lupine_route route);
 extern "C" void lupine_note_deviceptr_allocation_route(CUdeviceptr ptr,
@@ -183,15 +199,16 @@ extern "C" void lupine_note_deviceptr_allocation_route(CUdeviceptr ptr,
 // the same route for another.
 using lupine_disjoint_allocation_callback = CUresult (*)(void *context);
 extern "C" CUresult lupine_record_disjoint_allocation_impl(
-    CUdeviceptr *ptr, size_t size, lupine_route route, void *context,
-    lupine_disjoint_allocation_callback again);
+    CUdeviceptr *ptr, size_t size, lupine_route route, uint64_t context_epoch,
+    void *context, lupine_disjoint_allocation_callback again);
 
 template <typename Again>
 static CUresult lupine_record_disjoint_allocation(CUdeviceptr *ptr, size_t size,
                                                   lupine_route route,
+                                                  uint64_t context_epoch,
                                                   Again again) {
   return lupine_record_disjoint_allocation_impl(
-      ptr, size, route, &again,
+      ptr, size, route, context_epoch, &again,
       [](void *context) { return (*static_cast<Again *>(context))(); });
 }
 

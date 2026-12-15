@@ -49,13 +49,29 @@ extern "C" int lupine_write_cross_route_device_source(conn_t *destination_conn,
                                                       CUdeviceptr source,
                                                       size_t bytes);
 bool lupine_tracked_host_bounds(uintptr_t *min_addr, uintptr_t *max_addr);
+// Pushes data[0, bytes) as bulk copy copy_id over conn's raw bulk connections,
+// if they are open and free. False when the caller must send the bytes itself.
+bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
+                              const void *data, size_t bytes);
+// Whether a side-effect read source is device memory this client tracks.
+bool lupine_side_effect_source_is_device(const void *source);
 bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
 void lupine_prepare_mapped_host_pointers(
     const uintptr_t *candidates, size_t count, bool *portable = nullptr,
-    std::vector<CUdeviceptr> *managed = nullptr);
+    std::vector<CUdeviceptr> *managed = nullptr, bool require_mapped = false);
 CUresult lupine_prepare_portable_host_allocations(lupine_route route,
                                                   bool expose_portable);
 extern "C" CUresult lupine_sync_mapped_device_to_host();
+// cuMemCreate/cuMemMap on a host location: the client mirrors the mapping at
+// its address (see cuda_client_memcpy.cpp).
+CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                  size_t size,
+                                  CUmemGenericAllocationHandle handle,
+                                  void **view);
+CUresult lupine_vmm_finish_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                     size_t size, void *view, CUresult result);
+CUresult lupine_vmm_drop_host_views(const lupine_route &route, CUdeviceptr ptr,
+                                    size_t size);
 // The refresh alone: an event query has observed only its own record.
 CUresult lupine_refresh_mapped_host();
 extern "C" void lupine_invalidate_launched_managed(CUdeviceptr pointer,

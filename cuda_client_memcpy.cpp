@@ -1,13 +1,18 @@
 #include "lupine_platform.h"
+#include "raw_io.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -35,6 +40,7 @@
 #include "codegen/gen_rpc_ids.h"
 #include "cuda_client_memcpy.h"
 #include "device_stdout.h"
+#include "dma_evict.h"
 #include "events.h"
 #include "managed_advice.h"
 
@@ -69,8 +75,171 @@ static bool lupine_device_copy_uses_remote_callback(CUdeviceptr destination,
                                                     CUdeviceptr source);
 static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
                                  uint64_t destination, const void *source,
-                                 size_t bytes, bool to_host);
+                                 size_t bytes, bool to_host,
+                                 CUstream stream = nullptr,
+                                 bool unanswered = false);
 static constexpr size_t LUPINE_BULK_COPY_MIN_BYTES = 8 * 1024 * 1024;
+// Raw lanes cost little per copy, so they take smaller copies too.
+static constexpr size_t LUPINE_BULK_RAW_COPY_MIN_BYTES = 256 * 1024;
+static constexpr size_t kLupineBulkInFlightBytes = 32 * 1024 * 1024;
+
+static lupine_bulk_lanes *lupine_bulk_lanes_for(conn_t *conn, size_t bytes) {
+  if (bytes < LUPINE_BULK_RAW_COPY_MIN_BYTES) {
+    return nullptr;
+  }
+  lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn);
+  if (lanes != nullptr && !lanes->raw && bytes < LUPINE_BULK_COPY_MIN_BYTES) {
+    return nullptr;
+  }
+  return lanes;
+}
+
+template <typename Work>
+static void lupine_run_lanes(lupine_bulk_lanes *lanes, unsigned used,
+                             Work &work) {
+  lupine_bulk_lanes_run(
+      lanes, used,
+      [](void *context, unsigned lane) { (*static_cast<Work *>(context))(lane); },
+      &work);
+}
+
+// A transfer wakes only the lanes it has chunks for.
+static unsigned lupine_lanes_for_chunks(const lupine_bulk_lanes *lanes,
+                                        size_t chunks) {
+  return static_cast<unsigned>(std::min<size_t>(lanes->count, chunks));
+}
+
+// Two chunks per lane, so the server copies one while the next arrives. Every
+// lane's chunk in flight holds server staging, so many lanes take smaller
+// chunks and the total stays near 32 MiB.
+static size_t lupine_bulk_chunk_for(size_t bytes, unsigned lanes) {
+  lanes = std::max(1u, lanes);
+  size_t per = (bytes / (2 * lanes) + 65535) & ~size_t{65535};
+  size_t most = std::max(LUPINE_BULK_CHUNK_MIN_BYTES,
+                         (kLupineBulkInFlightBytes / lanes) & ~size_t{65535});
+  return std::clamp(per, LUPINE_BULK_CHUNK_MIN_BYTES,
+                    std::min(LUPINE_BULK_CHUNK_MAX_BYTES, most));
+}
+
+#ifndef _WIN32
+static bool lupine_raw_bulk_request(int fd, uint64_t copy_id, size_t size) {
+  lupine_raw_bulk_header request;
+  request.op = LUPINE_RAW_BULK_READ;
+  request.copy_id = copy_id;
+  request.total = size;
+  struct iovec iov = {&request, sizeof(request)};
+  return lupine_raw_send(fd, &iov, 1) == 0;
+}
+
+// Receives the chunks one request asked for, up to its zero-byte frame. A
+// connection answers its requests in the order it got them.
+static bool lupine_raw_bulk_receive(int fd, unsigned char *data, size_t size) {
+  for (;;) {
+    lupine_raw_bulk_frame frame;
+    if (lupine_raw_recv(fd, &frame, sizeof(frame)) < 0) {
+      return false;
+    }
+    if (frame.bytes == 0) {
+      return true;
+    }
+    if (frame.offset > size || frame.bytes > size - frame.offset ||
+        lupine_raw_recv(fd, data + frame.offset, frame.bytes) < 0) {
+      return false;
+    }
+  }
+}
+
+// Reads copy `copy_id`'s chunks into data[0, size) over one raw connection.
+static bool lupine_raw_bulk_read(int fd, uint64_t copy_id, unsigned char *data,
+                                 size_t size) {
+  return lupine_raw_bulk_request(fd, copy_id, size) &&
+         lupine_raw_bulk_receive(fd, data, size);
+}
+
+#endif
+
+struct lupine_bulk_chunk_header {
+  int request_id;
+  int op;
+  // No ticket: the copy RPC on the caller's lane orders the chunks.
+  uint64_t ticket;
+  uint64_t copy_id;
+  uint64_t total;
+  uint64_t offset;
+  uint64_t bytes;
+};
+
+// The caller holds lanes->mutex. Faster lanes claim more chunks.
+static bool lupine_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
+                               const unsigned char *data, size_t bytes,
+                               size_t chunk_size) {
+  size_t chunks = (bytes + chunk_size - 1) / chunk_size;
+  std::atomic<size_t> next{0};
+  std::atomic<bool> sent{true};
+  auto feed = [&](unsigned lane) {
+    while (sent) {
+      size_t chunk = next.fetch_add(1);
+      if (chunk >= chunks) {
+        return;
+      }
+      size_t offset = chunk * chunk_size;
+      size_t size = std::min(chunk_size, bytes - offset);
+#ifndef _WIN32
+      if (lanes->raw) {
+        lupine_raw_bulk_header header;
+        header.op = LUPINE_RAW_BULK_CHUNK;
+        header.copy_id = copy_id;
+        header.total = bytes;
+        header.offset = offset;
+        header.bytes = size;
+        struct iovec iov[] = {
+            {&header, sizeof(header)},
+            {const_cast<unsigned char *>(data + offset), size}};
+        if (lupine_raw_send(lanes->fd[lane], iov, 2) < 0) {
+          sent = false;
+        }
+        continue;
+      }
+#endif
+      lupine_bulk_chunk_header header = {
+          2,   LUPINE_RPC_lupineBulkChunk, ~uint64_t{0}, copy_id, bytes, offset,
+          size};
+      rpc_write_cursor cursors[] = {{&header, sizeof(header)},
+                                    {data + offset, size}};
+      if (rpc_http2_write_stream(lanes->conn[lane], lanes->stream[lane],
+                                 cursors, 2) < 0) {
+        sent = false;
+      }
+    }
+  };
+  lupine_run_lanes(lanes, lupine_lanes_for_chunks(lanes, chunks), feed);
+  return sent;
+}
+
+bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
+                              const void *data, size_t bytes) {
+#ifndef _WIN32
+  lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn);
+  if (lanes == nullptr || !lanes->raw ||
+      pthread_mutex_trylock(&lanes->mutex) != 0) {
+    return false;
+  }
+  if (lanes->failed || lanes->count == 0) {
+    pthread_mutex_unlock(&lanes->mutex);
+    return false;
+  }
+  if (!lupine_push_chunks(lanes, copy_id,
+                          static_cast<const unsigned char *>(data), bytes,
+                          lupine_bulk_chunk_for(bytes, lanes->count))) {
+    lanes->failed = true;
+  }
+  pthread_mutex_unlock(&lanes->mutex);
+  return true;
+#else
+  (void)conn, (void)copy_id, (void)data, (void)bytes;
+  return false;
+#endif
+}
 
 static bool lupine_stream_crosses_route(CUstream stream, lupine_route route) {
   if (stream == nullptr) {
@@ -101,6 +270,8 @@ struct lupine_host_allocation {
   unsigned int flags = 0;
   bool owned = false;
   bool owned_mmap = false;
+  // A client view of a host-located cuMemMap mapping at its own address.
+  bool vmm_mapping = false;
   void *io_alias = nullptr;
   bool managed = false;
   bool managed_global = false;
@@ -110,6 +281,8 @@ struct lupine_host_allocation {
   CUdeviceptr server_host_ptr = 0;
   CUdeviceptr device_ptr = 0;
   bool tracking_enabled = false;
+  // The view maps the server's own pages, so neither side's copy goes stale.
+  bool shared = false;
   bool device_pointer_exposed = false;
   int fault_slot = -1;
   // 0 fresh, 1 invalidated (PROT_NONE), 2 fetching (handler-only 1->2),
@@ -141,6 +314,8 @@ struct lupine_host_allocation {
   uint32_t pending_dirty_ranges = 0;
   uintptr_t host_base = 0;
   CUdeviceptr device_alloc_base = 0;
+  // An untracked registration's bytes as last flushed to the server.
+  std::vector<unsigned char> flushed;
   int route_id = -2;
   std::vector<int> portable_routes;
   std::vector<int> dtoh_routes;
@@ -154,6 +329,7 @@ struct lupine_mapped_host_snapshot {
   CUdeviceptr server_host_ptr = 0;
   bool managed = false;
   bool device_pointer_exposed = false;
+  bool untracked = false;
 };
 
 using lupine_host_allocation_map =
@@ -328,7 +504,8 @@ lupine_find_host_allocation_locked(void *p);
 static CUresult
 lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
                              CUdeviceptr device_ptr, size_t bytesize,
-                             unsigned int flags, bool managed = false);
+                             unsigned int flags, bool managed = false,
+                             bool shareable = false);
 static CUresult
 lupine_remote_cuMemHostAlloc(void **remote_host, CUdeviceptr *device_ptr,
                              size_t bytesize, unsigned int flags,
@@ -542,11 +719,22 @@ static void lupine_restore_host_allocation_reservation(void *address,
 }
 #endif
 
+// Maps `backing` when it is a memfd, which the views then own, or new storage.
 static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
                                        size_t size, void **host_view,
-                                       void **io_alias) {
+                                       void **io_alias, int backing = -1) {
   *host_view = nullptr;
   *io_alias = nullptr;
+#ifndef _WIN32
+  struct backing_guard {
+    int fd;
+    ~backing_guard() {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  } guard{backing};
+#endif
   if (!lupine_server_range(conn, server, size)) {
     LUPINE_TRACE_LOG("LUPINE host views rejected server="
                      << reinterpret_cast<void *>(server) << " size=" << size
@@ -559,6 +747,7 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
   uintptr_t alias_address = identity ? server + conn->w_offset
                                      : server + LUPINE_HOST_ALLOCATION_W_OFFSET;
 #if defined(_WIN32)
+  (void)backing;
   ULARGE_INTEGER mapping_size = {};
   mapping_size.QuadPart = size;
   HANDLE mapping =
@@ -590,13 +779,17 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
     return false;
   }
 #endif
-  int fd = lupine_create_shared_memory_fd();
-  if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    LUPINE_TRACE_LOG(
-        "LUPINE host views storage failed fd=" << fd << " errno=" << errno);
-    if (fd >= 0) {
+  int fd = backing;
+  guard.fd = -1;
+  if (fd < 0) {
+    fd = lupine_create_shared_memory_fd();
+    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) != 0) {
       close(fd);
+      fd = -1;
     }
+  }
+  if (fd < 0) {
+    LUPINE_TRACE_LOG("LUPINE host views storage failed errno=" << errno);
     return false;
   }
 #if defined(__APPLE__)
@@ -1035,6 +1228,8 @@ static void lupine_disable_dirty_tracking(void *host,
 static void
 lupine_expose_host_device_pointer(void *host,
                                   lupine_host_allocation &allocation) {
+  // Replicas on other servers are not shared and still take full flushes.
+  bool shared_only = allocation.shared && allocation.portable_routes.empty();
   if (!allocation.device_pointer_exposed) {
     allocation.device_pointer_exposed = true;
     if (!allocation.managed) {
@@ -1046,15 +1241,18 @@ lupine_expose_host_device_pointer(void *host,
     // If tracking cannot be installed, the untracked mapping uses full flushes
     // and eager readback at synchronization, like a host registration.
     if (allocation.owned && !allocation.managed && !allocation.local_cuda &&
+        !allocation.shared &&
         lupine_enable_dirty_tracking_locked(host, &allocation) &&
         allocation.tracking_enabled) {
       lupine_queue_dirty_host_range(&allocation, allocation.host_base,
                                     allocation.host_base + allocation.size);
     }
-  } else if (allocation.tracking_enabled) {
+  } else if (allocation.tracking_enabled || shared_only) {
     return;
   }
-  lupine_require_dirty_host_flush();
+  if (!shared_only) {
+    lupine_require_dirty_host_flush();
+  }
 }
 
 static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
@@ -1066,11 +1264,13 @@ static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
   for (const auto &entry : lupine_mutable_host_allocations_locked()) {
     if (entry.second.device_ptr != 0 && !entry.second.local_cuda &&
         !entry.second.client_to_server_only && entry.second.user_size != 0 &&
+        !entry.second.shared &&
         (entry.second.managed || entry.second.device_pointer_exposed)) {
       snapshots.push_back({entry.first, entry.second.data_offset,
                            entry.second.user_size, entry.second.device_ptr,
                            entry.second.server_host_ptr, entry.second.managed,
-                           entry.second.device_pointer_exposed});
+                           entry.second.device_pointer_exposed,
+                           !entry.second.tracking_enabled});
     }
   }
   return snapshots;
@@ -1114,12 +1314,18 @@ lupine_find_mapped_host_pointer_locked(CUdeviceptr pointer, size_t *offset) {
   return allocations.end();
 }
 
-static bool lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument,
-                                                     bool *portable,
-                                                     bool accumulate = false) {
+static bool
+lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument, bool *portable,
+                                         bool accumulate = false,
+                                         bool require_mapped = false) {
   size_t offset = 0;
   auto it = lupine_find_mapped_host_pointer_locked(argument, &offset);
   if (it == lupine_mutable_host_allocations_locked().end()) {
+    return false;
+  }
+  if (require_mapped && !it->second.managed &&
+      !it->second.device_pointer_exposed &&
+      (it->second.flags & CU_MEMHOSTALLOC_DEVICEMAP) == 0) {
     return false;
   }
   lupine_expose_host_device_pointer(it->first, it->second);
@@ -1142,7 +1348,8 @@ bool lupine_prepare_mapped_host_pointer(CUdeviceptr argument, bool *portable) {
 
 void lupine_prepare_mapped_host_pointers(const uintptr_t *candidates,
                                          size_t count, bool *portable,
-                                         std::vector<CUdeviceptr> *managed) {
+                                         std::vector<CUdeviceptr> *managed,
+                                         bool require_mapped) {
   if (candidates == nullptr || count == 0 ||
       lupine_tracked_host_count.load(std::memory_order_acquire) == 0) {
     return;
@@ -1154,7 +1361,8 @@ void lupine_prepare_mapped_host_pointers(const uintptr_t *candidates,
   for (size_t i = 0; i < count; ++i) {
     CUdeviceptr argument = static_cast<CUdeviceptr>(candidates[i]);
     if (argument != 0 &&
-        lupine_expose_mapped_host_pointer_locked(argument, portable, true) &&
+        lupine_expose_mapped_host_pointer_locked(argument, portable, true,
+                                                 require_mapped) &&
         managed != nullptr) {
       managed->push_back(argument);
     }
@@ -1306,6 +1514,8 @@ lupine_find_io_alias_locked(uintptr_t address, size_t bytes, int route_id) {
 // never while reading the transport, to record bytes that landed in pinned
 // memory. Large deliveries come over a bulk connection, on a stream of its own
 // so it never waits for a caller's bulk copy.
+struct lupine_push_pipeline;
+
 struct lupine_dtoh_receiver {
   std::mutex mutex;
   std::condition_variable applied_changed;
@@ -1314,6 +1524,19 @@ struct lupine_dtoh_receiver {
   std::thread thread;
   conn_t *bulk_conn = nullptr;
   int32_t bulk_stream = -1;
+  lupine_push_pipeline *pipeline = nullptr;
+
+  void apply(uint64_t number) {
+    std::lock_guard<std::mutex> lock(mutex);
+    applied.store(number, std::memory_order_release);
+    applied_changed.notify_all();
+  }
+
+  void stop() {
+    std::lock_guard<std::mutex> lock(mutex);
+    stopped.store(true, std::memory_order_release);
+    applied_changed.notify_all();
+  }
 };
 
 // The copy id of a delivery that carries no bytes: its copy wrote the server's
@@ -1360,42 +1583,17 @@ static bool lupine_bulk_read_stream(conn_t *bulk, int32_t stream_id,
   }
 }
 
-// Lands one pushed span: from the push lane, or with a nonzero copy id from
-// the bulk connection. Bytes for pinned memory arrive through its writable
-// alias and are recorded so the view stays readable after an invalidation,
-// while collection knows the server already has them.
-static int lupine_read_pushed_span(conn_t *conn, void *destination,
-                                   size_t bytes, bool pinned_destination,
-                                   intptr_t alias_offset,
-                                   lupine_dtoh_receiver *receiver,
-                                   uint64_t copy_id) {
-  int result = 0;
-  void *foreign_alias =
-      alias_offset != 0
-          ? static_cast<void *>(static_cast<unsigned char *>(destination) +
-                                alias_offset)
-          : nullptr;
-  if (copy_id == 0) {
-    result = rpc_read(
-        conn, foreign_alias != nullptr ? foreign_alias : destination, bytes);
-    if (result == 0 && foreign_alias != nullptr) {
-      result = rpc_note_host_allocation_write(conn, destination, bytes);
-    }
-  } else {
-    void *alias = foreign_alias != nullptr
-                      ? foreign_alias
-                      : rpc_host_allocation_alias(conn, destination, bytes);
-    result = !lupine_bulk_read_stream(
-                 receiver->bulk_conn, receiver->bulk_stream, copy_id,
-                 static_cast<unsigned char *>(alias != nullptr ? alias
-                                                               : destination))
-                 ? -1
-             : alias != nullptr
-                 ? rpc_note_host_allocation_write(conn, destination, bytes)
-                 : 0;
+// Records bytes a delivery wrote: through a writable alias, so collection knows
+// the server already has them, and into pinned memory, so the view stays
+// readable after an invalidation.
+static int lupine_note_pushed_write(conn_t *conn, void *destination,
+                                    size_t bytes, bool aliased,
+                                    bool pinned_destination) {
+  if (aliased && rpc_note_host_allocation_write(conn, destination, bytes) < 0) {
+    return -1;
   }
-  if (result < 0 || !pinned_destination || bytes == 0) {
-    return result;
+  if (!pinned_destination || bytes == 0) {
+    return 0;
   }
   if (pthread_mutex_lock(&conn->write_mutex) != 0) {
     return -1;
@@ -1408,12 +1606,253 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
     return -1;
   }
   __atomic_store_n(&conn->host_allocation_writes_pending, 1, __ATOMIC_RELEASE);
-  return pthread_mutex_unlock(&conn->write_mutex) == 0 ? result : -1;
+  return pthread_mutex_unlock(&conn->write_mutex) == 0 ? 0 : -1;
+}
+
+#ifndef _WIN32
+// Large deliveries over raw connections, read without waiting for one another:
+// each connection asks for a delivery as soon as its header arrives, so the
+// pieces of a copy cost no round trip between them. A delivery goes to the
+// bulk lanes while the receiver can hold them, else to the push connection.
+struct lupine_push_job {
+  uint64_t number = 0;
+  uint64_t copy_id = 0;
+  unsigned char *landing = nullptr;
+  size_t bytes = 0;
+  void *destination = nullptr;
+  bool aliased = false;
+  bool pinned_destination = false;
+  // Connections that asked for it and have not finished.
+  unsigned pending = 0;
+};
+
+// One worker owns a batch until all its deliveries land. It borrows the bulk
+// crew if available, otherwise it reads the dedicated socket itself. While
+// readers drain replies, the receiver keeps sending requests on those sockets.
+struct lupine_push_pipeline {
+  struct reader {
+    std::deque<lupine_push_job *> asked;
+    std::condition_variable wake;
+  };
+
+  conn_t *conn;
+  lupine_dtoh_receiver &receiver;
+  lupine_bulk_lanes &lanes;
+  std::mutex mutex;
+  std::condition_variable changed;
+  // Stable addresses, retired in delivery order.
+  std::deque<lupine_push_job> jobs;
+  std::deque<reader> readers;
+  bool active = false;
+  bool striped = false;
+  bool stopped = false;
+  std::thread worker;
+
+  lupine_push_pipeline(conn_t *c, lupine_dtoh_receiver &r, lupine_bulk_lanes &l)
+      : conn(c), receiver(r), lanes(l), readers(std::max(1u, l.count)),
+        worker(&lupine_push_pipeline::run, this) {}
+
+  ~lupine_push_pipeline() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stop();
+    }
+    worker.join();
+  }
+
+  int socket_for(unsigned i) const {
+    return striped ? lanes.fd[i] : lanes.push_fd;
+  }
+
+  void finish_batch() {
+    active = false;
+    for (auto &r : readers) {
+      r.wake.notify_one();
+    }
+    changed.notify_all();
+  }
+
+  void stop() {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    shutdown(lanes.push_fd, SHUT_RDWR);
+    if (striped) {
+      for (unsigned i = 0; i < lanes.count; ++i) {
+        shutdown(lanes.fd[i], SHUT_RDWR);
+      }
+    }
+    finish_batch();
+    receiver.stop();
+  }
+
+  void request(lupine_push_job &job) {
+    size_t chunks = (job.bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                    LUPINE_BULK_CHUNK_MIN_BYTES;
+    job.pending = striped ? lupine_lanes_for_chunks(&lanes, chunks) : 1;
+    for (unsigned i = 0; i < job.pending; ++i) {
+      if (!lupine_raw_bulk_request(socket_for(i), job.copy_id, job.bytes)) {
+        stop();
+        return;
+      }
+      readers[i].asked.push_back(&job);
+      readers[i].wake.notify_one();
+    }
+  }
+
+  bool post(lupine_push_job job) {
+    std::unique_lock<std::mutex> lock(mutex);
+    // An overlapping delivery must land second so its bytes win.
+    auto start = reinterpret_cast<uintptr_t>(job.destination);
+    changed.wait(lock, [&] {
+      return stopped ||
+             std::none_of(jobs.begin(), jobs.end(), [&](const auto &other) {
+               auto at = reinterpret_cast<uintptr_t>(other.destination);
+               return start < at + other.bytes && at < start + job.bytes;
+             });
+    });
+    if (stopped) {
+      return false;
+    }
+    jobs.push_back(job);
+    if (active) {
+      request(jobs.back());
+    } else {
+      changed.notify_one();
+    }
+    return !stopped;
+  }
+
+  bool wait_idle() {
+    std::unique_lock<std::mutex> lock(mutex);
+    changed.wait(lock, [&] { return stopped || jobs.empty(); });
+    return !stopped;
+  }
+
+  void read(unsigned i) {
+    std::unique_lock<std::mutex> lock(mutex);
+    reader &r = readers[i];
+    while (active) {
+      r.wake.wait(lock, [&] { return !active || !r.asked.empty(); });
+      if (!active) {
+        return;
+      }
+      auto *job = r.asked.front();
+      r.asked.pop_front();
+      lock.unlock();
+      bool received =
+          lupine_raw_bulk_receive(socket_for(i), job->landing, job->bytes);
+      lock.lock();
+      if (!received) {
+        stop();
+        return;
+      }
+      --job->pending;
+      while (active && !jobs.empty() && jobs.front().pending == 0) {
+        auto &front = jobs.front();
+        if (lupine_note_pushed_write(conn, front.destination, front.bytes,
+                                     front.aliased,
+                                     front.pinned_destination) < 0) {
+          stop();
+          return;
+        }
+        receiver.apply(front.number);
+        jobs.pop_front();
+        changed.notify_all();
+      }
+      if (jobs.empty()) {
+        finish_batch();
+      }
+    }
+  }
+
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex);
+    for (;;) {
+      changed.wait(lock, [&] { return stopped || !jobs.empty(); });
+      if (stopped) {
+        return;
+      }
+      // Never wait for a caller's copy, which may depend on this delivery.
+      striped = pthread_mutex_trylock(&lanes.mutex) == 0;
+      if (striped && (lanes.failed || lanes.count == 0)) {
+        pthread_mutex_unlock(&lanes.mutex);
+        striped = false;
+      }
+      active = true;
+      for (auto &job : jobs) {
+        request(job);
+        if (stopped) {
+          break;
+        }
+      }
+      lock.unlock();
+      if (striped) {
+        auto work = [this](unsigned i) { read(i); };
+        lupine_run_lanes(&lanes, lanes.count, work);
+      } else {
+        read(0);
+      }
+      lock.lock();
+      if (striped) {
+        lanes.failed |= stopped;
+        pthread_mutex_unlock(&lanes.mutex);
+        striped = false;
+      }
+    }
+  }
+};
+#endif
+
+// Lands one pushed span: from the push lane, or with a nonzero copy id over
+// bulk connections, where a pipeline may take it to land later and 1 is
+// returned. Bytes for pinned memory arrive through its writable alias.
+static int lupine_read_pushed_span(conn_t *conn, void *destination,
+                                   size_t bytes, bool pinned_destination,
+                                   intptr_t alias_offset,
+                                   lupine_dtoh_receiver *receiver,
+                                   uint64_t copy_id, uint64_t number) {
+  void *foreign_alias =
+      alias_offset != 0
+          ? static_cast<void *>(static_cast<unsigned char *>(destination) +
+                                alias_offset)
+          : nullptr;
+  if (copy_id == 0) {
+    if (rpc_read(conn, foreign_alias != nullptr ? foreign_alias : destination,
+                 bytes) < 0) {
+      return -1;
+    }
+    return lupine_note_pushed_write(conn, destination, bytes,
+                                    foreign_alias != nullptr,
+                                    pinned_destination);
+  } else {
+    void *alias = foreign_alias != nullptr
+                      ? foreign_alias
+                      : rpc_host_allocation_alias(conn, destination, bytes);
+    auto *landing =
+        static_cast<unsigned char *>(alias != nullptr ? alias : destination);
+#ifndef _WIN32
+    if (receiver->pipeline != nullptr) {
+      return receiver->pipeline->post({number, copy_id, landing, bytes,
+                                       destination, alias != nullptr,
+                                       pinned_destination})
+                 ? 1
+                 : -1;
+    }
+#endif
+    if (!lupine_bulk_read_stream(receiver->bulk_conn, receiver->bulk_stream,
+                                 copy_id, landing)) {
+      return -1;
+    }
+    return lupine_note_pushed_write(conn, destination, bytes, alias != nullptr,
+                                    pinned_destination);
+  }
 }
 
 // Applies one delivery: its rows, then its bytes in the client's own layout.
 static int lupine_read_pushed_rows(conn_t *conn, lupine_dtoh_receiver *receiver,
-                                   uint64_t copy_id) {
+                                   uint64_t copy_id, uint64_t number) {
   lupine_host_rows rows;
   if (rpc_read(conn, &rows, sizeof(rows)) < 0) {
     return -1;
@@ -1459,12 +1898,12 @@ static int lupine_read_pushed_rows(conn_t *conn, lupine_dtoh_receiver *receiver,
   if (contiguous) {
     return lupine_read_pushed_span(conn, rows.dst, rows.bytes(),
                                    pinned_destination, alias_offset, receiver,
-                                   copy_id);
+                                   copy_id, number);
   }
   for (size_t index = 0; index < rows.height * rows.depth; ++index) {
     if (lupine_read_pushed_span(conn, rows.row(index), rows.width,
                                 pinned_destination, alias_offset, receiver,
-                                0) < 0) {
+                                0, number) < 0) {
       return -1;
     }
   }
@@ -1475,22 +1914,30 @@ static lupine_dtoh_receiver *lupine_dtoh_receiver_for(conn_t *conn) {
   return rpc_dtoh_state<lupine_dtoh_receiver>(conn);
 }
 
-static void lupine_dtoh_receiver_stop(lupine_dtoh_receiver *receiver) {
-  {
-    std::lock_guard<std::mutex> lock(receiver->mutex);
-    receiver->stopped.store(true, std::memory_order_release);
-  }
-  receiver->applied_changed.notify_all();
-}
-
 static void lupine_dtoh_receiver_main(conn_t *conn) {
   lupine_dtoh_receiver *receiver = lupine_dtoh_receiver_for(conn);
   uint64_t lane = std::hash<std::thread::id>{}(std::this_thread::get_id());
-  if (lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn)) {
-    receiver->bulk_stream = rpc_http2_lane_stream(lanes->conn[0], lane);
-    if (receiver->bulk_stream >= 0) {
-      receiver->bulk_conn = lanes->conn[0];
+#ifndef _WIN32
+  std::unique_ptr<lupine_push_pipeline> pipeline;
+#endif
+  if (auto *lanes = lupine_client_transport_bulk_lanes(conn)) {
+    if (!lanes->raw) {
+      receiver->bulk_stream = rpc_http2_lane_stream(lanes->conn[0], lane);
+      if (receiver->bulk_stream >= 0) {
+        receiver->bulk_conn = lanes->conn[0];
+      }
     }
+#ifndef _WIN32
+    else if (lanes->push_fd != LUPINE_INVALID_SOCKET) {
+      try {
+        pipeline =
+            std::make_unique<lupine_push_pipeline>(conn, *receiver, *lanes);
+        receiver->pipeline = pipeline.get();
+      } catch (const std::system_error &) {
+        // Without the worker every delivery comes inline.
+      }
+    }
+#endif
   }
   // A request nobody waits for an answer to, that the server keeps as the
   // lane its push worker sends on.
@@ -1500,7 +1947,9 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     uint64_t ticket;
     uint64_t bulk_reader;
   } request = {2, LUPINE_RPC_lupineDtohPush, ~uint64_t{0},
-               receiver->bulk_conn != nullptr ? 1u : 0u};
+               receiver->bulk_conn != nullptr || receiver->pipeline != nullptr
+                   ? 1u
+                   : 0u};
   rpc_write_cursor cursors[] = {rpc_write_cursor(&request, sizeof(request))};
   int32_t stream_id = rpc_http2_lane_stream(conn, lane);
   if (stream_id >= 0 &&
@@ -1510,17 +1959,30 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     uint64_t number = 0;
     uint64_t copy_id = 0;
     while (rpc_read(conn, &number, sizeof(number)) == 0 &&
-           rpc_read(conn, &copy_id, sizeof(copy_id)) == 0 &&
-           lupine_read_pushed_rows(conn, receiver, copy_id) == 0) {
-      {
-        std::lock_guard<std::mutex> lock(receiver->mutex);
-        receiver->applied.store(number, std::memory_order_release);
+           rpc_read(conn, &copy_id, sizeof(copy_id)) == 0) {
+#ifndef _WIN32
+      // Anything but a bulk delivery lands after the ones still landing.
+      bool bulk = copy_id != 0 && copy_id != kLupineDtohInvalidate &&
+                  copy_id != kLupineDtohEventDone;
+      if (pipeline != nullptr && !bulk && !pipeline->wait_idle()) {
+        break;
       }
-      receiver->applied_changed.notify_all();
+#endif
+      int read = lupine_read_pushed_rows(conn, receiver, copy_id, number);
+      if (read < 0) {
+        break;
+      }
+      if (read > 0) {
+        continue;
+      }
+      receiver->apply(number);
     }
     rpc_unbind_http2_stream(conn);
   }
-  lupine_dtoh_receiver_stop(receiver);
+#ifndef _WIN32
+  receiver->pipeline = nullptr;
+#endif
+  receiver->stop();
 }
 
 void lupine_start_dtoh_receiver(conn_t *conn) {
@@ -1529,7 +1991,7 @@ void lupine_start_dtoh_receiver(conn_t *conn) {
     receiver->thread = std::thread(lupine_dtoh_receiver_main, conn);
   } catch (const std::system_error &) {
     LUPINE_LOG_ERROR("Starting the device-to-host receiver failed");
-    lupine_dtoh_receiver_stop(receiver);
+    receiver->stop();
   }
 }
 
@@ -1726,14 +2188,33 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
         continue;
       }
       bool primary = allocation.route_id == static_cast<int>(route_id);
-      if (primary && (allocation.tracking_enabled || allocation.local_cuda)) {
+      if (primary && (allocation.tracking_enabled || allocation.local_cuda ||
+                      allocation.shared)) {
         continue;
       }
-      __atomic_add_fetch(&allocation.pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
-      ranges.push_back(
-          {&allocation, allocation.host_base,
-           allocation.host_base +
-               (primary ? allocation.size : allocation.storage_size)});
+      const auto *bytes =
+          reinterpret_cast<const unsigned char *>(allocation.host_base);
+      auto &flushed = allocation.flushed;
+      bool whole = !primary || flushed.size() != allocation.size;
+      size_t size = primary ? allocation.size : allocation.storage_size;
+      for (size_t i = 0; i < size;) {
+        size_t start = i;
+        // Only bytes the CPU changed: the rest may hold unread device writes.
+        while (i < size && (whole || bytes[i] != flushed[i])) {
+          ++i;
+        }
+        if (i == start) {
+          ++i;
+          continue;
+        }
+        __atomic_add_fetch(&allocation.pending_dirty_ranges, 1,
+                           __ATOMIC_ACQ_REL);
+        ranges.push_back({&allocation, allocation.host_base + start,
+                          allocation.host_base + i});
+      }
+      if (primary) {
+        flushed.assign(bytes, bytes + allocation.size);
+      }
     }
   }
 
@@ -1849,9 +2330,7 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
     if (allocation.io_alias != nullptr) {
       source = static_cast<unsigned char *>(allocation.io_alias) + offset;
     }
-    lupine_bulk_lanes *lanes = bytes >= LUPINE_BULK_COPY_MIN_BYTES
-                                   ? lupine_client_transport_bulk_lanes(conn)
-                                   : nullptr;
+    lupine_bulk_lanes *lanes = lupine_bulk_lanes_for(conn, bytes);
     if (lanes != nullptr) {
       CUresult result = send_batch(count);
       count = 0;
@@ -2034,7 +2513,8 @@ static bool lupine_translate_client_host_range_locked(CUdeviceptr *translated,
   // dirty pages. Copies must transfer their current client bytes.
   if (it == lupine_mutable_host_allocations_locked().end() ||
       it->second.server_host_ptr == 0 || it->second.local_cuda ||
-      !it->second.tracking_enabled || it->second.route_id != route_id) {
+      !(it->second.tracking_enabled || it->second.shared) ||
+      it->second.route_id != route_id) {
     return false;
   }
   size_t offset = reinterpret_cast<uintptr_t>(host) -
@@ -2082,9 +2562,13 @@ static void lupine_note_dtoh_route_locked(lupine_host_allocation &allocation,
 static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
                                            size_t bytes, bool *page_locked,
                                            void **client_alias,
-                                           void **server_host) {
+                                           void **server_host,
+                                           bool *shared = nullptr) {
   if (page_locked != nullptr) {
     *page_locked = false;
+  }
+  if (shared != nullptr) {
+    *shared = false;
   }
   if (client_alias != nullptr) {
     *client_alias = nullptr;
@@ -2117,8 +2601,10 @@ static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
   // pushed, through its writable alias where it has one; exposed but untracked
   // memory is read back from the server's copy at a synchronize, so that copy
   // is named to be updated too.
-  bool exposed = allocation.device_pointer_exposed;
-  bool refreshed = exposed && allocation.tracking_enabled;
+  // Shared memory is the server's copy itself, so only that copy is written.
+  bool exposed = allocation.device_pointer_exposed || allocation.shared;
+  bool refreshed =
+      exposed && (allocation.tracking_enabled || allocation.shared);
   if (allocation.local_cuda || allocation.server_host_ptr == 0 ||
       allocation.route_id !=
           lupine_route_identity(lupine_remote_route_for_conn(conn)) ||
@@ -2135,6 +2621,9 @@ static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
   if (server_host != nullptr && exposed) {
     *server_host =
         reinterpret_cast<void *>(allocation.server_host_ptr + offset);
+  }
+  if (shared != nullptr) {
+    *shared = allocation.shared;
   }
   return true;
 }
@@ -2971,6 +3460,15 @@ CUresult lupine_refresh_mapped_host() {
       0) {
     snapshots = lupine_mapped_host_snapshots();
   }
+  // Untracked memory is read back whole, over any unflushed host writes.
+  if (std::any_of(snapshots.begin(), snapshots.end(),
+                  [](const auto &mapping) { return mapping.untracked; })) {
+    lupine_require_dirty_host_flush();
+    CUresult flushed = lupine_flush_dirty_host_pages_to_server();
+    if (flushed != CUDA_SUCCESS) {
+      return flushed;
+    }
+  }
   for (const auto &mapping : snapshots) {
     // Resolved outside lupine_host_allocation_mutex(): the fault handler that
     // consumes it cannot reach the routing table.
@@ -3060,6 +3558,22 @@ CUresult lupine_refresh_mapped_host() {
           mapping.device_ptr + mapping.data_offset, mapping.data_bytes,
           lupine_in_host_callback ? lupine_stream_fetch_ready()
                                   : CU_STREAM_LEGACY);
+    }
+    if (result == CUDA_SUCCESS) {
+      // Bytes just read back are not host writes for the next flush to send.
+      std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+      auto &flushed = fallback_allocation->flushed;
+      uintptr_t start = reinterpret_cast<uintptr_t>(mapping.host) +
+                        mapping.data_offset - fallback_allocation->host_base;
+      if (flushed.size() == fallback_allocation->size &&
+          start <= flushed.size() &&
+          mapping.data_bytes <= flushed.size() - start) {
+        std::memcpy(flushed.data() + start,
+                    reinterpret_cast<const unsigned char *>(
+                        fallback_allocation->host_base) +
+                        start,
+                    mapping.data_bytes);
+      }
     }
     __atomic_sub_fetch(&fallback_allocation->pending_dirty_ranges, 1,
                        __ATOMIC_RELEASE);
@@ -3171,7 +3685,7 @@ extern "C" void lupine_adopt_managed_global(lupine_route route,
   void *host = nullptr;
   if (start >= end || lupine_host_ptr_is_tracked(start) ||
       lupine_adopt_host_allocation(conn, &host, reinterpret_cast<void *>(start),
-                                   start, end - start, 0,
+                                   start, end - start, 0, false,
                                    false) != CUDA_SUCCESS) {
     return;
   }
@@ -3408,11 +3922,10 @@ lupine_make_host_allocation(void *host, size_t bytesize, size_t storage_size,
   return allocation;
 }
 
-static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
-                                             void *remote_host,
-                                             CUdeviceptr device_ptr,
-                                             size_t bytesize,
-                                             unsigned int flags, bool managed) {
+static CUresult
+lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
+                             CUdeviceptr device_ptr, size_t bytesize,
+                             unsigned int flags, bool managed, bool shareable) {
   lupine_route route = lupine_remote_route_for_conn(conn);
   void *ptr = nullptr;
   void *io_alias = nullptr;
@@ -3420,6 +3933,7 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
   size_t storage_size =
       bytesize == 0 ? page_size : lupine_round_up(bytesize, page_size);
   bool mapped = false;
+  bool shared = false;
   if (bytesize == 0) {
     ptr = mmap(nullptr, storage_size, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3428,9 +3942,21 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
       ptr = nullptr;
     }
   } else {
+    int backing =
+        shareable
+            ? lupine_client_transport_shared_host_fd(
+                  conn, reinterpret_cast<uintptr_t>(remote_host), storage_size)
+            : -1;
+    shared = backing >= 0;
     mapped = lupine_create_shared_views(
         conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
-        &io_alias);
+        &io_alias, backing);
+    if (!mapped && shared) {
+      shared = false;
+      mapped = lupine_create_shared_views(
+          conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
+          &io_alias);
+    }
   }
   if (!mapped) {
     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -3444,6 +3970,7 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
     allocation.owned = true;
     allocation.owned_mmap = true;
     allocation.io_alias = io_alias;
+    allocation.shared = shared;
     allocation.managed = managed;
     allocation.device_alloc_base = managed ? device_ptr : 0;
     auto &allocations = lupine_mutable_host_allocations_locked();
@@ -3526,6 +4053,9 @@ extern "C" CUresult cuMemHostAlloc(void **pp, size_t bytesize,
 
   void *remote_host = nullptr;
   CUdeviceptr device_ptr = 0;
+  conn_t *conn = lupine_route_remote_conn(route);
+  // Dialed before the allocation, which the server shares only once it is up.
+  bool shareable = bytesize != 0 && lupine_client_transport_shared_host(conn);
   if (bytesize != 0) {
     CUresult result =
         lupine_remote_cuMemHostAlloc(&remote_host, &device_ptr, bytesize,
@@ -3534,9 +4064,8 @@ extern "C" CUresult cuMemHostAlloc(void **pp, size_t bytesize,
       return result;
     }
   }
-  CUresult result =
-      lupine_adopt_host_allocation(lupine_route_remote_conn(route), pp,
-                                   remote_host, device_ptr, bytesize, Flags);
+  CUresult result = lupine_adopt_host_allocation(
+      conn, pp, remote_host, device_ptr, bytesize, Flags, false, shareable);
   if (result != CUDA_SUCCESS) {
     lupine_remote_cuMemFreeHost(remote_host, route);
   }
@@ -3576,7 +4105,8 @@ lupine_extract_retired_allocation_locked(void *host,
 
 static CUresult
 lupine_retire_and_release_host_allocation(void *p, bool owned_allocation,
-                                          lupine_host_free_fn release) {
+                                          lupine_host_free_fn release,
+                                          bool vmm_mapping = false) {
   // cuMemFreeHost has free(NULL) semantics, which the headers do not document.
   if (p == nullptr) {
     return owned_allocation ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
@@ -3597,7 +4127,7 @@ lupine_retire_and_release_host_allocation(void *p, bool owned_allocation,
                                : lupine_find_host_allocation_locked(p);
     if (owned_allocation) {
       if (it == allocations.end() || !it->second.owned || it->second.managed ||
-          it->second.managed_global) {
+          it->second.managed_global || it->second.vmm_mapping != vmm_mapping) {
         return CUDA_ERROR_INVALID_VALUE;
       }
     } else {
@@ -3933,6 +4463,132 @@ extern "C" CUresult cuMemHostUnregister(void *p) {
       });
 }
 
+// cuMemCreate memory on a host location is CPU-accessible at the address it is
+// mapped to, so callers use the CUdeviceptr as a host pointer. The client keeps
+// its own view at that address, backed by the server's mapping like a pinned
+// allocation's.
+#if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                  size_t size,
+                                  CUmemGenericAllocationHandle handle,
+                                  void **view) {
+  *view = nullptr;
+  if (lupine_route_is_local(route)) {
+    return CUDA_SUCCESS;
+  }
+  if (!lupine_is_host_memory_handle(handle, route)) {
+    return CUDA_SUCCESS;
+  }
+#if defined(__linux__)
+  size_t page_size = lupine_page_size();
+  if (ptr == 0 || size == 0 || ptr % page_size != 0 || size % page_size != 0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  void *target = reinterpret_cast<void *>(ptr);
+  void *mapped = mmap(target, size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (mapped == MAP_FAILED) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  // Kernels before 4.17 treat the address as a hint.
+  if (mapped != target) {
+    munmap(mapped, size);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  *view = mapped;
+  return CUDA_SUCCESS;
+#else
+  // No view: the device can use the mapping, the host cannot.
+  (void)ptr;
+  (void)size;
+  return CUDA_SUCCESS;
+#endif
+}
+
+CUresult lupine_vmm_finish_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                     size_t size, void *view, CUresult result) {
+  if (view == nullptr) {
+    return result;
+  }
+#if defined(__linux__)
+  if (result != CUDA_SUCCESS) {
+    munmap(view, size);
+    return result;
+  }
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    if (!lupine_host_range_registered_locked(ptr, size)) {
+      lupine_host_allocation allocation = lupine_make_host_allocation(
+          view, size, size, CU_MEMHOSTALLOC_DEVICEMAP, ptr, ptr, route);
+      allocation.owned = true;
+      allocation.owned_mmap = true;
+      allocation.vmm_mapping = true;
+      auto it =
+          lupine_mutable_host_allocations_locked().emplace(view, allocation);
+      if (it.second) {
+        lupine_index_host_allocation_locked(it.first, true);
+        lupine_note_host_allocation_inserted_locked(it.first);
+        __atomic_add_fetch(&lupine_host_allocation_generation, 1,
+                           __ATOMIC_RELEASE);
+        inserted = true;
+      }
+    }
+  }
+  if (!inserted) {
+    (void)cuMemUnmap(ptr, size);
+    munmap(view, size);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  lupine_note_deviceptr_allocation_route(ptr, size, route);
+  return CUDA_SUCCESS;
+#else
+  (void)route;
+  (void)ptr;
+  (void)size;
+  return result;
+#endif
+}
+
+CUresult lupine_vmm_drop_host_views(const lupine_route &route, CUdeviceptr ptr,
+                                    size_t size) {
+  if (lupine_route_is_local(route) || size > UINTPTR_MAX - ptr) {
+    return CUDA_SUCCESS;
+  }
+  std::vector<void *> views;
+  {
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    auto &allocations = lupine_mutable_host_allocations_locked();
+    for (auto it = allocations.lower_bound(reinterpret_cast<void *>(ptr));
+         it != allocations.end() &&
+         reinterpret_cast<uintptr_t>(it->first) < ptr + size;
+         ++it) {
+      if (it->second.vmm_mapping) {
+        views.push_back(it->first);
+      }
+    }
+  }
+  for (void *view : views) {
+    // The server's mapping stays until the generated cuMemUnmap that follows;
+    // wait for deliveries into the view before the view goes.
+    CUresult result = lupine_retire_and_release_host_allocation(
+        view, true,
+        [](conn_t *conn, void *) {
+          return conn == nullptr
+                     ? CUDA_SUCCESS
+                     : lupine_remote_cuMemFreeHost(
+                           nullptr, lupine_remote_route_for_conn(conn), true);
+        },
+        true);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
+  return CUDA_SUCCESS;
+}
+
 extern "C" CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
                                       unsigned int flags) {
   if (dptr == nullptr || bytesize == 0) {
@@ -3972,7 +4628,7 @@ extern "C" CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
   void *ptr = nullptr;
   result = lupine_adopt_host_allocation(
       conn, &ptr, reinterpret_cast<void *>(device_alloc_base),
-      device_alloc_base, bytesize, flags, true);
+      device_alloc_base, bytesize, flags, true, false);
   if (result != CUDA_SUCCESS) {
     cuMemFree_v2(device_alloc_base);
     return result;
@@ -4472,7 +5128,9 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   uint64_t copy_id = next_copy_id.fetch_add(1);
-  uint32_t readers = lanes->count;
+  uint32_t readers = lupine_lanes_for_chunks(
+      lanes, (bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                 LUPINE_BULK_CHUNK_MIN_BYTES);
   int request_id = -1;
   if (lupine_rpc_start_on_stream(conn, LUPINE_RPC_lupineMemcpyDtoHBulk,
                                  stream) < 0 ||
@@ -4491,19 +5149,19 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
   auto *data =
       static_cast<unsigned char *>(alias != nullptr ? alias : destination);
   auto pull = [&](unsigned int lane) {
-    if (!lupine_bulk_read_stream(lanes->conn[lane], lanes->stream[lane],
-                                 copy_id, data)) {
+    bool read =
+#ifndef _WIN32
+        lanes->raw
+            ? lupine_raw_bulk_read(lanes->fd[lane], copy_id, data, bytes)
+            :
+#endif
+            lupine_bulk_read_stream(lanes->conn[lane], lanes->stream[lane],
+                                    copy_id, data);
+    if (!read) {
       received = false;
     }
   };
-  std::vector<std::thread> pullers;
-  for (unsigned int lane = 1; lane < lanes->count; ++lane) {
-    pullers.emplace_back(pull, lane);
-  }
-  pull(0);
-  for (auto &puller : pullers) {
-    puller.join();
-  }
+  lupine_run_lanes(lanes, readers, pull);
   if (!received) {
     lanes->failed = true;
   } else if (alias != nullptr &&
@@ -4529,6 +5187,471 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
 // Copies into pageable client memory, ordered behind hStream's prior work.
 // Chunks are staged in a bounded pool on the server, so a copy of any size
 // costs the same fixed staging there.
+static constexpr size_t kLupineSharedStagingBytes = size_t{32} << 20;
+// The last page holds the device-to-host piece counter.
+static constexpr size_t kLupineSharedStagingRing =
+    kLupineSharedStagingBytes - 4096;
+// Larger pageable copies stripe over the bulk connections, whose threads copy
+// in parallel and go faster.
+static constexpr size_t kLupineSharedStagingMaxCopy = size_t{8} << 20;
+static_assert(kLupineSharedStagingMaxCopy <= kLupineSharedStagingRing / 2,
+              "a copy has to fit the ring beside a reclaimed one");
+// Staged in pieces, so the CPU's copy of one overlaps the GPU's of another.
+static constexpr size_t kLupineSharedStagingPiece = size_t{1} << 20;
+
+// Page-locked memory shared with a server on this host, which pageable copies
+// pass through as the driver stages them natively. Regions are taken in ring
+// order, and the oldest is reclaimed by synchronizing the stream that read it.
+struct lupine_shared_staging {
+  struct region {
+    size_t offset = 0;
+    CUstream stream = nullptr;
+    CUcontext context = nullptr;
+    // The stream was destroyed, and its handle may name a new stream.
+    bool whole_context = false;
+    bool done = false;
+  };
+  std::mutex mutex;
+  bool attempted = false;
+  unsigned char *view = nullptr;
+  uintptr_t server = 0;
+  CUdeviceptr device = 0;
+  size_t size = 0;
+  std::deque<region> used;
+  size_t head = 0;
+  // The stream writes the sequence of each device-to-host piece it has run,
+  // once a first mark shows the GPU can.
+  uint32_t piece_sequence = 0;
+  std::unordered_map<CUcontext, bool> marks;
+
+  ~lupine_shared_staging() {
+#if defined(__linux__)
+    if (view != nullptr) {
+      munmap(view, kLupineSharedStagingBytes);
+    }
+#endif
+  }
+};
+
+static std::shared_ptr<lupine_shared_staging>
+lupine_shared_staging_for(conn_t *conn) {
+  auto staging = std::atomic_load(&conn->shared_staging);
+  if (!staging) {
+    auto fresh = std::make_shared<lupine_shared_staging>();
+    if (std::atomic_compare_exchange_strong(&conn->shared_staging, &staging,
+                                            fresh)) {
+      return fresh;
+    }
+  }
+  return staging;
+}
+
+extern "C" void lupine_shared_staging_forget_conn(conn_t *conn) {
+  std::atomic_store(&conn->shared_staging,
+                    std::shared_ptr<lupine_shared_staging>{});
+}
+
+// A destroyed handle can be reused. Reclaim outstanding regions by waiting
+// for the stream's own context, even if another context is current here.
+extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
+                                                            CUstream stream) {
+  if (!conn || !stream || stream == CU_STREAM_LEGACY ||
+      stream == CU_STREAM_PER_THREAD) {
+    return;
+  }
+  auto staging = std::atomic_load(&conn->shared_staging);
+  if (!staging) {
+    return;
+  }
+  auto pending = [stream](const auto &region) {
+    return region.stream == stream && !region.done && !region.whole_context;
+  };
+  std::unique_lock<std::mutex> lock(staging->mutex);
+  if (std::none_of(staging->used.begin(), staging->used.end(), pending)) {
+    return;
+  }
+  lock.unlock();
+  CUcontext context = nullptr;
+  bool known = cuStreamGetCtx(stream, &context) == CUDA_SUCCESS;
+  lock.lock();
+  for (auto &region : staging->used) {
+    if (pending(region)) {
+      if (known) {
+        region.context = context;
+      }
+      region.whole_context = true;
+    }
+  }
+}
+
+static bool lupine_shared_staging_ready_locked(conn_t *conn,
+                                               lupine_shared_staging &staging) {
+  if (staging.view != nullptr || staging.attempted) {
+    return staging.view != nullptr;
+  }
+  staging.attempted = true;
+#if defined(__linux__)
+  if (!lupine_client_transport_shared_host(conn)) {
+    return false;
+  }
+  lupine_route route = lupine_remote_route_for_conn(conn);
+  void *server = nullptr;
+  CUdeviceptr device = 0;
+  if (lupine_remote_cuMemHostAlloc(&server, &device, kLupineSharedStagingBytes,
+                                   CU_MEMHOSTALLOC_PORTABLE,
+                                   route) != CUDA_SUCCESS) {
+    return false;
+  }
+  int fd = lupine_client_transport_shared_host_fd(
+      conn, reinterpret_cast<uintptr_t>(server), kLupineSharedStagingBytes);
+  void *view =
+      fd < 0 ? MAP_FAILED
+             : mmap(nullptr, kLupineSharedStagingBytes, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE, fd, 0);
+  if (fd >= 0) {
+    close(fd);
+  }
+  if (view == MAP_FAILED) {
+    (void)lupine_remote_cuMemFreeHost(server, route);
+    return false;
+  }
+  staging.view = static_cast<unsigned char *>(view);
+  staging.server = reinterpret_cast<uintptr_t>(server);
+  staging.device = device;
+  staging.size = kLupineSharedStagingRing;
+  return true;
+#else
+  (void)conn;
+  return false;
+#endif
+}
+
+// Waits until the stream that read a region has passed it.
+static CUresult
+lupine_shared_staging_reclaim(const lupine_shared_staging::region &region) {
+  // The per-thread stream names another stream on this thread.
+  bool whole = region.whole_context || region.stream == CU_STREAM_PER_THREAD;
+  if (!whole && region.stream != nullptr && region.stream != CU_STREAM_LEGACY) {
+    CUresult result = cuStreamSynchronize(region.stream);
+    if (result != CUDA_ERROR_INVALID_HANDLE) {
+      return result;
+    }
+    whole = true;
+  }
+  // A context that is gone can no longer read the region.
+  if (region.context == nullptr ||
+      cuCtxPushCurrent_v2(region.context) != CUDA_SUCCESS) {
+    return CUDA_SUCCESS;
+  }
+  CUresult result =
+      whole ? cuCtxSynchronize() : cuStreamSynchronize(region.stream);
+  CUcontext popped = nullptr;
+  (void)cuCtxPopCurrent_v2(&popped);
+  return result;
+}
+
+// Finds `bytes` free in the ring, reclaiming the oldest regions as needed.
+static CUresult
+lupine_shared_staging_room_locked(lupine_shared_staging &staging, size_t bytes,
+                                  size_t *offset) {
+  for (;;) {
+    while (!staging.used.empty() && staging.used.front().done) {
+      staging.used.pop_front();
+    }
+    if (staging.used.empty()) {
+      staging.head = 0;
+      *offset = 0;
+      return CUDA_SUCCESS;
+    }
+    size_t tail = staging.used.front().offset;
+    if (staging.head > tail) {
+      if (bytes <= staging.size - staging.head) {
+        *offset = staging.head;
+        return CUDA_SUCCESS;
+      }
+      if (bytes <= tail) {
+        *offset = 0;
+        return CUDA_SUCCESS;
+      }
+    } else if (staging.head < tail && bytes <= tail - staging.head) {
+      *offset = staging.head;
+      return CUDA_SUCCESS;
+    }
+    lupine_shared_staging::region front = staging.used.front();
+    CUresult result = lupine_shared_staging_reclaim(front);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    // The wait also covered every region queued earlier on the same stream.
+    bool whole = front.whole_context || front.stream == CU_STREAM_PER_THREAD;
+    for (auto &region : staging.used) {
+      region.done |=
+          region.context == front.context &&
+          (whole || (!region.whole_context && region.stream == front.stream));
+    }
+  }
+}
+
+static bool lupine_host_range_tracked(const void *host, size_t bytes) {
+  uintptr_t start = reinterpret_cast<uintptr_t>(host);
+  if (!lupine_range_in_tracked_host_bounds(start, bytes)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  return lupine_host_range_registered_locked(start, bytes);
+}
+
+static bool lupine_shared_staging_fits(size_t bytes) {
+  return bytes != 0 && bytes <= kLupineSharedStagingMaxCopy &&
+         lupine_active_stream_captures.load(std::memory_order_relaxed) == 0;
+}
+
+// One core copies out of staging well below the rate the GPU fills it, so a
+// helper thread copies half of each large piece.
+class lupine_copy_out_helper {
+  struct job {
+    unsigned char *dst;
+    const unsigned char *src;
+    size_t bytes;
+    std::atomic<bool> done{false};
+  };
+
+  std::mutex mutex;
+  std::condition_variable work;
+  std::atomic<job *> pending{nullptr};
+
+  void run() {
+    for (;;) {
+      // Pieces usually arrive back to back.
+      auto until =
+          std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+      while (!pending.load(std::memory_order_relaxed) &&
+             std::chrono::steady_clock::now() < until) {
+        lupine_cpu_relax();
+      }
+      job *next = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        work.wait(lock, [&] {
+          return (next = pending.exchange(nullptr)) != nullptr;
+        });
+      }
+      memcpy(next->dst, next->src, next->bytes);
+      next->done.store(true, std::memory_order_release);
+    }
+  }
+
+public:
+  lupine_copy_out_helper() {
+    std::thread(&lupine_copy_out_helper::run, this).detach();
+  }
+
+  // One pending half is enough. If another connection already offered work,
+  // the caller can finish its own copy without waiting in a queue.
+  bool offer(job *other) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (pending.load()) {
+      return false;
+    }
+    pending.store(other);
+    work.notify_one();
+    return true;
+  }
+
+  static void copy(unsigned char *dst, const unsigned char *src, size_t bytes) {
+    if (bytes < (size_t{256} << 10)) {
+      memcpy(dst, src, bytes);
+      return;
+    }
+    static auto *helper = []() -> lupine_copy_out_helper * {
+      try {
+        return new lupine_copy_out_helper();
+      } catch (const std::system_error &) {
+        return nullptr;
+      }
+    }();
+    size_t half = (bytes / 2 + 4095) & ~size_t{4095};
+    job other{dst + half, src + half, bytes - half};
+    if (!helper || !helper->offer(&other)) {
+      memcpy(dst, src, bytes);
+      return;
+    }
+    memcpy(dst, src, half);
+    // Either take back the unclaimed half or wait for the helper to finish it.
+    job *expected = &other;
+    if (helper->pending.compare_exchange_strong(expected, nullptr)) {
+      memcpy(other.dst, other.src, other.bytes);
+    } else {
+      while (!other.done.load(std::memory_order_acquire)) {
+        lupine_cpu_relax();
+      }
+    }
+  }
+};
+
+// The stream this thread's staged copy last synchronized, and the id of that
+// synchronize: a later one with no request in between answers the same.
+struct lupine_settled_stream {
+  conn_t *conn = nullptr;
+  CUstream stream = nullptr;
+  CUcontext context = nullptr;
+  int request_id = 0;
+};
+static thread_local lupine_settled_stream lupine_settled;
+
+bool lupine_stream_settled(conn_t *conn, CUstream stream) {
+  CUcontext context = nullptr;
+  return conn && lupine_settled.conn == conn &&
+         lupine_settled.stream == stream &&
+         rpc_last_request_id(conn) == lupine_settled.request_id &&
+         cuCtxGetCurrent(&context) == CUDA_SUCCESS &&
+         context == lupine_settled.context;
+}
+
+// Wait on the copy's connection, which can differ from the default route.
+// rpc_read_end identifies this response even if another request followed it.
+static CUresult lupine_wait_copy_stream(conn_t *conn, CUstream stream,
+                                        int &sync_id) {
+  CUresult result;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, stream) < 0 ||
+      rpc_write(conn, &stream, sizeof(stream)) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
+      rpc_read(conn, &result, sizeof(result)) < 0 ||
+      (sync_id = rpc_read_end(conn)) < 0) {
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
+  return result;
+}
+
+static CUresult lupine_finish_dtoh(conn_t *conn, CUstream stream) {
+  int id;
+  CUresult result = lupine_wait_copy_stream(conn, stream, id);
+  return result == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host() : result;
+}
+
+static CUresult lupine_send_dtoh_rpc(conn_t *conn, void *client_dst,
+                                     void *server_host, uint8_t refresh,
+                                     CUdeviceptr srcDevice, size_t ByteCount,
+                                     CUstream hStream) {
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, hStream) < 0 ||
+      rpc_write(conn, &client_dst, sizeof(client_dst)) < 0 ||
+      rpc_write(conn, &server_host, sizeof(server_host)) < 0 ||
+      rpc_write(conn, &refresh, sizeof(refresh)) < 0 ||
+      rpc_write(conn, &srcDevice, sizeof(srcDevice)) < 0 ||
+      rpc_write(conn, &ByteCount, sizeof(ByteCount)) < 0 ||
+      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
+      rpc_write_end(conn) < 0) {
+    return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
+  return CUDA_SUCCESS;
+}
+
+// A pageable destination on this host: the server copies into shared staging
+// in place, and each piece is copied out once the stream has run it.
+static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
+                               CUdeviceptr srcDevice, size_t bytes,
+                               CUstream stream, CUresult *out) {
+  if (!conn || !lupine_shared_staging_fits(bytes) ||
+      lupine_host_range_tracked(dstHost, bytes)) {
+    return false;
+  }
+  auto staging = lupine_shared_staging_for(conn);
+  std::lock_guard<std::mutex> lock(staging->mutex);
+  if (!lupine_shared_staging_ready_locked(conn, *staging)) {
+    return false;
+  }
+  size_t offset = 0;
+  *out = lupine_shared_staging_room_locked(*staging, bytes, &offset);
+  if (*out != CUDA_SUCCESS) {
+    return true;
+  }
+  auto *counter = reinterpret_cast<std::atomic<uint32_t> *>(
+      staging->view + kLupineSharedStagingRing);
+  CUdeviceptr counter_device = staging->device + kLupineSharedStagingRing;
+  size_t piece = kLupineSharedStagingPiece;
+  size_t pieces = (bytes + piece - 1) / piece;
+  uint32_t first_sequence = staging->piece_sequence + 1;
+  CUcontext context = nullptr;
+  (void)cuCtxGetCurrent(&context);
+  auto known = staging->marks.find(context);
+  int marks = known == staging->marks.end() ? -1 : known->second ? 1 : 0;
+  uint8_t refresh = 2;
+  bool sent = true;
+  for (size_t k = 0; sent && k < pieces; ++k) {
+    size_t at = k * piece;
+    size_t count = std::min(piece, bytes - at);
+    void *server_host = reinterpret_cast<void *>(staging->server + offset + at);
+    sent = lupine_send_dtoh_rpc(conn, staging->view + offset + at, server_host,
+                                refresh, srcDevice + at, count,
+                                stream) == CUDA_SUCCESS;
+    if (sent && k + 1 < pieces && marks != 0) {
+      // Marks the piece run, so it is copied out while the next one runs.
+      uint32_t sequence = staging->piece_sequence + 1;
+      unsigned int flags = 0;
+      // The first mark is answered: a GPU without stream memory operations
+      // refuses it, and an unanswered refusal would fail the copy.
+      bool probe = marks < 0;
+      CUresult marked = CUDA_SUCCESS;
+      sent = lupine_prepare_rpc(conn) >= 0 &&
+             lupine_rpc_start_on_stream(conn, RPC_cuStreamWriteValue32_v2,
+                                        stream) >= 0 &&
+             rpc_write(conn, &stream, sizeof(stream)) >= 0 &&
+             rpc_write(conn, &counter_device, sizeof(counter_device)) >= 0 &&
+             rpc_write(conn, &sequence, sizeof(sequence)) >= 0 &&
+             rpc_write(conn, &flags, sizeof(flags)) >= 0 &&
+             (probe ? rpc_wait_for_response(conn) >= 0 &&
+                          rpc_read(conn, &marked, sizeof(marked)) >= 0 &&
+                          rpc_read_end(conn) >= 0
+                    : rpc_write_end(conn) >= 0);
+      if (sent && probe) {
+        marks = marked == CUDA_SUCCESS ? 1 : 0;
+        staging->marks[context] = marks == 1;
+      }
+      if (sent && marked == CUDA_SUCCESS) {
+        staging->piece_sequence = sequence;
+      }
+    }
+  }
+  // A piece still unmarked after a while is left for the synchronize, which
+  // also returns any error.
+  auto *destination = static_cast<unsigned char *>(dstHost);
+  size_t copied = 0;
+  for (size_t k = 0; sent && marks > 0 && k + 1 < pieces; ++k) {
+    uint32_t sequence = first_sequence + static_cast<uint32_t>(k);
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+    bool marked = false;
+    for (uint32_t spin = 1;; ++spin) {
+      marked = static_cast<int32_t>(counter->load(std::memory_order_acquire) -
+                                    sequence) >= 0;
+      if (marked ||
+          ((spin & 63) == 0 && std::chrono::steady_clock::now() >= deadline)) {
+        break;
+      }
+      lupine_cpu_relax();
+    }
+    if (!marked) {
+      break;
+    }
+    lupine_copy_out_helper::copy(destination + copied,
+                                 staging->view + offset + copied, piece);
+    copied += piece;
+  }
+  int sync_id = 0;
+  CUresult result = sent ? lupine_wait_copy_stream(conn, stream, sync_id)
+                         : CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (result == CUDA_SUCCESS) {
+    lupine_copy_out_helper::copy(
+        destination + copied, staging->view + offset + copied, bytes - copied);
+    lupine_settled = {conn, stream, context, sync_id};
+  }
+  *out = result;
+  return true;
+}
+
 static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
                                           CUdeviceptr srcDevice,
                                           size_t ByteCount, CUstream hStream) {
@@ -4538,9 +5661,14 @@ static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
   uintptr_t stream_bits = reinterpret_cast<uintptr_t>(hStream);
   bool fetch_sentinel = stream_bits == LUPINE_STREAM_FETCH_READY_BITS ||
                         stream_bits == LUPINE_STREAM_FETCH_SYNC_ALL_BITS;
-  lupine_bulk_lanes *lanes = !fetch_sentinel && !lupine_in_host_callback &&
-                                     ByteCount >= LUPINE_BULK_COPY_MIN_BYTES
-                                 ? lupine_client_transport_bulk_lanes(conn)
+  CUresult staged = CUDA_SUCCESS;
+  if (!fetch_sentinel && !lupine_in_host_callback &&
+      lupine_staged_dtoh(conn, dstHost, srcDevice, ByteCount, hStream,
+                         &staged)) {
+    return staged;
+  }
+  lupine_bulk_lanes *lanes = !fetch_sentinel && !lupine_in_host_callback
+                                 ? lupine_bulk_lanes_for(conn, ByteCount)
                                  : nullptr;
   if (lanes != nullptr) {
     return lupine_bulk_pull(conn, lanes, dstHost, srcDevice, ByteCount,
@@ -4557,6 +5685,22 @@ static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
       static_cast<unsigned char *>(dstHost), ByteCount);
 }
 
+static bool lupine_host_range_is_shared(conn_t *conn, const void *host,
+                                        size_t bytes) {
+  uintptr_t address = reinterpret_cast<uintptr_t>(host);
+  if (host == nullptr || bytes == 0 ||
+      !lupine_addr_in_tracked_host_bounds(address)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  auto it = lupine_find_host_allocation_locked(const_cast<void *>(host));
+  return it != lupine_mutable_host_allocations_locked().end() &&
+         it->second.shared &&
+         it->second.route_id ==
+             lupine_route_identity(lupine_remote_route_for_conn(conn)) &&
+         lupine_allocation_covers_user_range(it->second, address, bytes);
+}
+
 extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
                                     size_t ByteCount) {
   lupine_route route = lupine_route_for_deviceptr(srcDevice);
@@ -4564,8 +5708,15 @@ extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
     return lupine_call_real_cuda_fn("cuMemcpyDtoH_v2", dstHost, srcDevice,
                                     ByteCount);
   }
-  return lupine_copy_dtoh_pageable(lupine_route_remote_conn(route), dstHost,
-                                   srcDevice, ByteCount, CU_STREAM_LEGACY);
+  conn_t *conn = lupine_route_remote_conn(route);
+  // The server writes shared memory in place, so only its stream sync is left.
+  if (lupine_host_range_is_shared(conn, dstHost, ByteCount)) {
+    CUresult result =
+        cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, nullptr);
+    return result == CUDA_SUCCESS ? lupine_finish_dtoh(conn, nullptr) : result;
+  }
+  return lupine_copy_dtoh_pageable(conn, dstHost, srcDevice, ByteCount,
+                                   CU_STREAM_LEGACY);
 }
 
 // Bytes of the source that travel in the request: the whole copy for a
@@ -4642,17 +5793,6 @@ lupine_query_htod_host_state(CUdeviceptr destination, const void *source,
   return info;
 }
 
-struct lupine_bulk_chunk_header {
-  int request_id;
-  int op;
-  // No ticket: the copy RPC on the caller's lane orders the chunks.
-  uint64_t ticket;
-  uint64_t copy_id;
-  uint64_t total;
-  uint64_t offset;
-  uint64_t bytes;
-};
-
 // The copy into `destination` (device memory, or with to_host the server's
 // copy of a host allocation) is requested on the caller's lane before any
 // chunk is queued: it stays FIFO behind the caller's earlier work on that lane,
@@ -4660,9 +5800,12 @@ struct lupine_bulk_chunk_header {
 // chunks as they land, in whatever order the connections deliver them. One
 // thread per lane takes chunks from a shared counter, so a connection whose
 // window has collapsed takes fewer of them instead of pacing the whole copy.
+// A stream orders the copy there instead of on the legacy stream; only raw
+// lanes carry one.
 static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
                                  uint64_t destination, const void *source,
-                                 size_t bytes, bool to_host) {
+                                 size_t bytes, bool to_host, CUstream stream,
+                                 bool unanswered) {
   static std::atomic<uint64_t> next_copy_id{1};
   // A flush to host memory may run in a host function's acknowledgement,
   // which a copy holding the bulk connections can be waiting for behind the
@@ -4672,59 +5815,45 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
     return to_host ? CUDA_ERROR_NOT_READY : CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   uint64_t copy_id = next_copy_id.fetch_add(1);
-  uint8_t host = to_host ? 1 : 0;
+  uint8_t flags = to_host ? LUPINE_BULK_TO_HOST : 0;
+  uint64_t chunk_size = LUPINE_RPC_TRANSFER_CHUNK_BYTES;
+  CUstream order = stream != nullptr ? stream : CU_STREAM_LEGACY;
+  if (lanes->raw) {
+    flags |= LUPINE_BULK_EXTENDED;
+    chunk_size = lupine_bulk_chunk_for(bytes, lanes->count);
+    // The bytes are in the sockets once sent, like an unanswered inline copy.
+    if (!to_host && unanswered) {
+      flags |= LUPINE_BULK_UNANSWERED;
+    }
+  }
+  bool answered = (flags & LUPINE_BULK_UNANSWERED) == 0;
   int request_id = -1;
   if ((to_host
            ? rpc_write_start_request_on(conn, LUPINE_RPC_lupineMemcpyHtoDBulk,
                                         RPC_SCOPE_HOST_WRITES)
            : lupine_rpc_start_on_stream(conn, LUPINE_RPC_lupineMemcpyHtoDBulk,
-                                        nullptr)) < 0 ||
+                                        stream)) < 0 ||
       rpc_write(conn, &copy_id, sizeof(copy_id)) < 0 ||
       rpc_write(conn, &destination, sizeof(destination)) < 0 ||
       rpc_write(conn, &bytes, sizeof(bytes)) < 0 ||
-      rpc_write(conn, &host, sizeof(host)) < 0 ||
-      (rpc_expect_answer(conn), request_id = rpc_write_end(conn)) < 0) {
+      rpc_write(conn, &flags, sizeof(flags)) < 0 ||
+      (lanes->raw && (rpc_write(conn, &chunk_size, sizeof(chunk_size)) < 0 ||
+                      rpc_write(conn, &order, sizeof(order)) < 0)) ||
+      ((answered ? rpc_expect_answer(conn) : void()),
+       request_id = rpc_write_end(conn)) < 0) {
     pthread_mutex_unlock(&lanes->mutex);
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
-  size_t chunks = (bytes + LUPINE_RPC_TRANSFER_CHUNK_BYTES - 1) /
-                  LUPINE_RPC_TRANSFER_CHUNK_BYTES;
-  std::atomic<size_t> next_chunk{0};
-  std::atomic<bool> queued{true};
-  auto feed = [&](unsigned int lane) {
-    const auto *data = static_cast<const unsigned char *>(source);
-    for (size_t chunk = next_chunk.fetch_add(1); chunk < chunks && queued;
-         chunk = next_chunk.fetch_add(1)) {
-      size_t offset = chunk * LUPINE_RPC_TRANSFER_CHUNK_BYTES;
-      size_t chunk_bytes = std::min(
-          static_cast<size_t>(LUPINE_RPC_TRANSFER_CHUNK_BYTES), bytes - offset);
-      lupine_bulk_chunk_header header = {2,
-                                         LUPINE_RPC_lupineBulkChunk,
-                                         ~uint64_t{0},
-                                         copy_id,
-                                         bytes,
-                                         offset,
-                                         chunk_bytes};
-      rpc_write_cursor cursors[] = {{&header, sizeof(header)},
-                                    {data + offset, chunk_bytes}};
-      if (rpc_http2_write_stream(lanes->conn[lane], lanes->stream[lane],
-                                 cursors, 2) < 0) {
-        queued = false;
-      }
-    }
-  };
-  std::vector<std::thread> feeders;
-  for (unsigned int lane = 1; lane < lanes->count; ++lane) {
-    feeders.emplace_back(feed, lane);
-  }
-  feed(0);
-  for (auto &feeder : feeders) {
-    feeder.join();
-  }
+  bool queued = lupine_push_chunks(lanes, copy_id,
+                                   static_cast<const unsigned char *>(source),
+                                   bytes, chunk_size);
   if (!queued) {
     lanes->failed = true;
   }
   pthread_mutex_unlock(&lanes->mutex);
+  if (!answered) {
+    return queued ? CUDA_SUCCESS : CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
 
   CUresult return_value = CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (rpc_read_start(conn, request_id) < 0 ||
@@ -4788,6 +5917,59 @@ static bool lupine_send_htod_rpc(conn_t *conn, int rpc_op, CUdeviceptr &dst,
                                 rpc_read_end(conn) >= 0);
 }
 
+// A pageable source on this host: its bytes go into shared staging, which the
+// server copies from as its own page-locked memory. The call returns once they
+// are staged, as it does natively.
+static bool lupine_staged_htod(conn_t *conn, int rpc_op, CUdeviceptr dstDevice,
+                               const void *srcHost, size_t bytes,
+                               const CUstream *stream,
+                               const lupine_htod_routing_info &routing,
+                               lupine_htod_wire_state state, CUresult *out) {
+  if (!conn || state.pushed_bytes != bytes ||
+      !lupine_shared_staging_fits(bytes)) {
+    return false;
+  }
+  auto staging = lupine_shared_staging_for(conn);
+  std::lock_guard<std::mutex> lock(staging->mutex);
+  if (!lupine_shared_staging_ready_locked(conn, *staging)) {
+    return false;
+  }
+  state.is_server_authoritative = true;
+  state.pushed_bytes = 0;
+  bool fire_and_forget =
+      routing.dst_allocation_covers && !state.host.dst_tracked_host;
+  size_t offset = 0;
+  *out = lupine_shared_staging_room_locked(*staging, bytes, &offset);
+  if (*out != CUDA_SUCCESS) {
+    return true;
+  }
+  // A later piece can fail while the GPU is still reading an earlier one.
+  // Reserve the entire span before issuing any asynchronous piece.
+  if (fire_and_forget || stream != nullptr) {
+    CUcontext context = nullptr;
+    (void)cuCtxGetCurrent(&context);
+    staging->used.push_back(
+        {offset, stream ? *stream : CU_STREAM_LEGACY, context});
+    staging->head = offset + ((bytes + 255) & ~size_t{255});
+  }
+  const auto *source = static_cast<const unsigned char *>(srcHost);
+  size_t piece = kLupineSharedStagingPiece;
+  for (size_t done = 0; done < bytes && *out == CUDA_SUCCESS; done += piece) {
+    size_t count = std::min(piece, bytes - done);
+    lupine_stream_copy_for_dma(staging->view + offset + done, source + done,
+                               count);
+    state.wire_source =
+        reinterpret_cast<const void *>(staging->server + offset + done);
+    CUdeviceptr dst = dstDevice + done;
+    if (!lupine_send_htod_rpc(conn, rpc_op, dst, source + done, count, stream,
+                              state, fire_and_forget, out)) {
+      *out = CUDA_ERROR_DEVICE_UNAVAILABLE;
+      return true;
+    }
+  }
+  return true;
+}
+
 // A synchronous host-to-device copy this client can answer without the
 // server's reply.
 //
@@ -4830,23 +6012,29 @@ extern "C" CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
   conn_t *conn = lupine_route_remote_conn(route);
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
-  lupine_bulk_lanes *lanes = (state.pushed_bytes == ByteCount &&
-                              ByteCount >= LUPINE_BULK_COPY_MIN_BYTES)
-                                 ? lupine_client_transport_bulk_lanes(conn)
+  if (lupine_staged_htod(conn, RPC_cuMemcpyHtoD_v2, dstDevice, srcHost,
+                         ByteCount, nullptr, routing, state, &return_value)) {
+    return return_value == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
+                                        : return_value;
+  }
+  lupine_bulk_lanes *lanes = state.pushed_bytes == ByteCount
+                                 ? lupine_bulk_lanes_for(conn, ByteCount)
                                  : nullptr;
   // A striped copy still waits: its chunks travel on the bulk connections.
   // Otherwise the ticket of a copy sent without waiting keeps it in
   // submission order against work issued on other lanes, which is the
   // ordering the reply used to provide.
-  bool fire_and_forget =
-      lanes == nullptr && state.pushed_bytes == ByteCount && ByteCount != 0 &&
+  bool unanswered =
+      state.pushed_bytes == ByteCount && ByteCount != 0 &&
       lupine_active_stream_captures.load(std::memory_order_relaxed) == 0 &&
       routing.dst_allocation_covers && !state.host.dst_tracked_host;
+  bool fire_and_forget = lanes == nullptr && unanswered;
   if (lanes != nullptr) {
-    return_value = lupine_prepare_rpc(conn) < 0
-                       ? CUDA_ERROR_DEVICE_UNAVAILABLE
-                       : lupine_bulk_push(conn, lanes, dstDevice, srcHost,
-                                          ByteCount, false);
+    return_value =
+        lupine_prepare_rpc(conn) < 0
+            ? CUDA_ERROR_DEVICE_UNAVAILABLE
+            : lupine_bulk_push(conn, lanes, dstDevice, srcHost, ByteCount,
+                               false, nullptr, unanswered);
   } else if (!lupine_send_htod_rpc(conn, RPC_cuMemcpyHtoD_v2, dstDevice,
                                    srcHost, ByteCount, nullptr, state,
                                    fire_and_forget, &return_value)) {
@@ -4898,6 +6086,28 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
   }
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
+  CUresult staged = CUDA_SUCCESS;
+  if (lupine_staged_htod(lupine_route_remote_conn(route),
+                         RPC_cuMemcpyHtoDAsync_v2, dstDevice, srcHost,
+                         ByteCount, &hStream, routing, state, &staged)) {
+    return staged;
+  }
+  // A pageable source too large to travel inline stripes over raw lanes,
+  // ordered on hStream; it waits for its stream either way.
+  if (state.pushed_bytes == ByteCount && ByteCount > LUPINE_INLINE_HTOD_BYTES &&
+      lupine_active_stream_captures.load(std::memory_order_relaxed) == 0) {
+    conn_t *conn = lupine_route_remote_conn(route);
+    lupine_bulk_lanes *lanes = lupine_bulk_lanes_for(conn, ByteCount);
+    if (lanes != nullptr && lanes->raw) {
+      return lupine_prepare_rpc(conn) < 0
+                 ? CUDA_ERROR_DEVICE_UNAVAILABLE
+                 : lupine_bulk_push(
+                       conn, lanes, dstDevice, srcHost, ByteCount, false,
+                       hStream != nullptr ? hStream : CU_STREAM_LEGACY,
+                       routing.dst_allocation_covers &&
+                           !state.host.dst_tracked_host);
+    }
+  }
   bool inline_pageable =
       state.pushed_bytes == ByteCount && ByteCount <= LUPINE_INLINE_HTOD_BYTES;
   bool fire_and_forget =
@@ -5096,10 +6306,6 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
     return cuMemcpyDtoH_v2(dstHost, srcDevice, ByteCount);
   }
   if (lupine_route_is_local(route)) {
-    if (ByteCount != 0 && lupine_dtoh_blocks(dstHost, ByteCount, hStream)) {
-      return lupine_call_real_cuda_fn("cuMemcpyDtoH_v2", dstHost, srcDevice,
-                                      ByteCount);
-    }
     return lupine_call_real_cuda_fn("cuMemcpyDtoHAsync_v2", dstHost, srcDevice,
                                     ByteCount, hStream);
   }
@@ -5108,8 +6314,10 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
   void *client_alias = nullptr;
   void *server_host = nullptr;
   bool page_locked = false;
-  bool pinned_destination = lupine_pinned_dtoh_destination(
-      conn, dstHost, ByteCount, &page_locked, &client_alias, &server_host);
+  bool shared = false;
+  bool pinned_destination =
+      lupine_pinned_dtoh_destination(conn, dstHost, ByteCount, &page_locked,
+                                     &client_alias, &server_host, &shared);
 
   // "API synchronization behavior" lets the driver make this copy synchronous
   // when the destination is pageable, and every driver does. Callers rely on it
@@ -5125,19 +6333,12 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
 
   void *client_dst =
       pinned_destination && client_alias != nullptr ? client_alias : dstHost;
-  uint8_t refresh = pinned_destination && client_alias == nullptr ? 1 : 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, hStream) < 0 ||
-      rpc_write(conn, &client_dst, sizeof(client_dst)) < 0 ||
-      rpc_write(conn, &server_host, sizeof(server_host)) < 0 ||
-      rpc_write(conn, &refresh, sizeof(refresh)) < 0 ||
-      rpc_write(conn, &srcDevice, sizeof(srcDevice)) < 0 ||
-      rpc_write(conn, &ByteCount, sizeof(ByteCount)) < 0 ||
-      rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-      rpc_write_end(conn) < 0) {
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  }
-  return CUDA_SUCCESS;
+  // 2: the server's copy is this memory, so there is nothing to deliver.
+  uint8_t refresh = !pinned_destination || client_alias != nullptr ? 0
+                    : shared                                       ? 2
+                                                                   : 1;
+  return lupine_send_dtoh_rpc(conn, client_dst, server_host, refresh, srcDevice,
+                              ByteCount, hStream);
 }
 
 struct lupine_memcpy3d_api {
@@ -5321,22 +6522,7 @@ static CUresult lupine_memcpy3d(CUDA_MEMCPY3D copy, CUstream hStream,
         rpc_write_end(conn) < 0) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
     }
-    if (!blocks) {
-      return CUDA_SUCCESS;
-    }
-    if (lupine_prepare_rpc(conn) < 0 ||
-        lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, hStream) <
-            0 ||
-        rpc_write(conn, &hStream, sizeof(hStream)) < 0 ||
-        rpc_wait_for_response(conn) < 0 ||
-        lupine_read_dtoh_watermark(conn) < 0 ||
-        lupine_read_captured_stdout(conn) < 0 ||
-        rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-        rpc_read_end(conn) < 0) {
-      return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
-    return return_value == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
-                                        : return_value;
+    return blocks ? lupine_finish_dtoh(conn, hStream) : CUDA_SUCCESS;
   }
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, api.op, hStream) < 0 ||
@@ -5445,4 +6631,10 @@ extern "C" CUresult cuMemcpy3DPeer(const CUDA_MEMCPY3D_PEER *pCopy) {
 extern "C" CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
                                         CUstream hStream) {
   return lupine_memcpy3d_ptr(pCopy, hStream, lupine_memcpy3d_peer_async_api);
+}
+
+bool lupine_side_effect_source_is_device(const void *source) {
+  auto pointer = reinterpret_cast<CUdeviceptr>(source);
+  return pointer != 0 && lupine_deviceptr_is_tracked(pointer) &&
+         !lupine_copy_pointer_is_host(pointer);
 }
