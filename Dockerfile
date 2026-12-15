@@ -313,8 +313,9 @@ ARG OPENSSL_SHA256=d80c34f5cf902dccf1f1b5df5ebb86d0392e37049e5d73df1b3abae72e4ff
 # Declared glibc ceiling; check_static_client.sh fails the build if the linked
 # result references anything newer (e.g. someone swaps in a newer base).
 ARG MAX_GLIBC=2.28
-# Set to a gcc-toolset package name (e.g. gcc-toolset-13) when this CUDA
-# version's nvcc rejects the system gcc 8.5. Empty = system gcc.
+# Set to a gcc-toolset package name (e.g. gcc-toolset-13). The client needs one
+# on every CUDA version: system gcc 8.5 does not declare _mm_clflushopt in
+# <immintrin.h>, which dma_evict.h relies on. Empty = system gcc.
 ARG GCC_TOOLSET=
 # Needed by the cudart gate below (FROM consumes the global ARG, RUN does not).
 ARG CUDA_VERSION

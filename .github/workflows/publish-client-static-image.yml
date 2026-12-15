@@ -49,14 +49,17 @@ jobs:
           # Latest release per CUDA major, mirroring upstream ci (#563). The
           # client<=server rule keeps these usable against any server at the
           # same or newer version within the wire-compat window.
-          # gcc_toolset: empty = the rocky8 system gcc 8.5 (accepted by nvcc
-          # 11.x/12.x); CUDA 13 requires a newer host compiler.
+          # Every client lane needs a gcc-toolset: since v2.3.3 the client uses
+          # _mm_clflushopt through <immintrin.h> (dma_evict.h), which the
+          # rocky8 system gcc 8.5 declares only in <x86intrin.h>. Lanes match
+          # the server's: the newest toolset that CUDA version's nvcc accepts
+          # as host compiler (11.8 caps at gcc 11).
           - version: 13.3.1
             gcc_toolset: gcc-toolset-13
           - version: 12.9.1
-            gcc_toolset: ""
+            gcc_toolset: gcc-toolset-13
           - version: 11.8.0
-            gcc_toolset: ""
+            gcc_toolset: gcc-toolset-11
         platform:
           - arch: amd64
             docker_platform: linux/amd64
